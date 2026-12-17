@@ -1,0 +1,838 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import chokidar from 'chokidar';
+import {
+  parseNoteDocument,
+  serializeNoteDocument,
+  tokenizeQuery,
+  stripCodeForExtraction,
+} from './markdownParser.js';
+
+const IGNORED_DIRS = new Set(['_assets', '.trash', '.git', 'node_modules']);
+const TEMPLATE_DIR = '_templates';
+
+const PARA_LABELS = {
+  '00-Inbox-灵感收件箱': { label: '灵感收件箱', short: 'Inbox', color: '#f59e0b' },
+  '01-Projects-当前项目': { label: '当前项目', short: 'Projects', color: '#3b82f6' },
+  '02-Areas-长期领域': { label: '长期领域', short: 'Areas', color: '#10b981' },
+  '03-Resources-知识资源': { label: '知识资源', short: 'Resources', color: '#8b5cf6' },
+  '04-Zettelkasten-永久卡片': { label: '永久卡片', short: 'Zettelkasten', color: '#ec4899' },
+  '05-Daily-日记复盘': { label: '日记复盘', short: 'Daily', color: '#06b6d4' },
+  '06-Archives-归档库': { label: '归档库', short: 'Archives', color: '#6b7280' },
+};
+
+export function toPosix(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+export function formatLocalDate(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function sanitizeFilename(name) {
+  return String(name || '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/\.+$/g, '')
+    .slice(0, 120);
+}
+
+export class VaultService {
+  constructor(vaultDir) {
+    this.vaultDir = path.resolve(vaultDir);
+    this.notes = new Map(); // id (posix relpath) -> full note record
+    this.templates = []; // templates inside _templates/
+    this.folders = []; // sorted posix folder paths (excluding ignored and _templates)
+    this.backlinks = new Map(); // targetNoteId -> Array<{ sourceId, sourceTitle, line, snippet }>
+    this.tags = new Map(); // tag -> Array<noteId>
+    this.watcher = null;
+    this.internalWriteLockUntil = 0;
+  }
+
+  resolveSafePath(relPath, allowRoot = false) {
+    const cleaned = toPosix(relPath);
+    if (!cleaned) {
+      if (allowRoot) return this.vaultDir;
+      throw new Error('路径不能为空');
+    }
+    if (cleaned.includes('..') || path.isAbsolute(cleaned)) {
+      throw new Error('非法路径');
+    }
+    const resolved = path.resolve(this.vaultDir, cleaned);
+    const relative = path.relative(this.vaultDir, resolved);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error('路径越界');
+    }
+    return resolved;
+  }
+
+  async ensureVaultStructure() {
+    await fs.mkdir(this.vaultDir, { recursive: true });
+    await fs.mkdir(path.join(this.vaultDir, '_assets'), { recursive: true });
+    await fs.mkdir(path.join(this.vaultDir, TEMPLATE_DIR), { recursive: true });
+  }
+
+  async rebuildIndex() {
+    await this.ensureVaultStructure();
+
+    const nextNotes = new Map();
+    const nextTemplates = [];
+    const nextFolders = new Set();
+
+    const walk = async (absDir, relDir) => {
+      const entries = await fs.readdir(absDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name.startsWith('.') && entry.name !== '.gitkeep') continue;
+        const absChild = path.join(absDir, entry.name);
+        const relChild = relDir ? `${relDir}/${entry.name}` : entry.name;
+
+        if (entry.isDirectory()) {
+          if (IGNORED_DIRS.has(entry.name)) continue;
+          if (relChild === TEMPLATE_DIR) {
+            await walkTemplates(absChild, relChild);
+            continue;
+          }
+          nextFolders.add(relChild);
+          await walk(absChild, relChild);
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          const stat = await fs.stat(absChild);
+          const rawContent = await fs.readFile(absChild, 'utf8');
+          const baseName = entry.name.replace(/\.md$/i, '');
+          const parsed = parseNoteDocument(rawContent, baseName);
+          const folder = relDir || '';
+          const topCategory = folder.split('/')[0] || '根目录';
+
+          nextNotes.set(relChild, {
+            id: relChild,
+            fileName: entry.name,
+            baseName,
+            folder,
+            topCategory,
+            mtimeMs: stat.mtimeMs,
+            mtimeIso: stat.mtime.toISOString(),
+            ...parsed,
+          });
+        }
+      }
+    };
+
+    const walkTemplates = async (absDir, relDir) => {
+      const entries = await fs.readdir(absDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+        const absChild = path.join(absDir, entry.name);
+        const relChild = `${relDir}/${entry.name}`;
+        const rawContent = await fs.readFile(absChild, 'utf8');
+        const baseName = entry.name.replace(/\.md$/i, '');
+        const parsed = parseNoteDocument(rawContent, baseName);
+        nextTemplates.push({
+          id: relChild,
+          name: baseName.replace(/^\d+-/, ''),
+          fileName: entry.name,
+          title: parsed.title,
+          rawContent,
+          type: parsed.type,
+        });
+      }
+    };
+
+    await walk(this.vaultDir, '');
+
+    // Build fast lookup tables for wikilink resolution
+    const byIdNoExtLower = new Map();
+    const byBaseLower = new Map();
+    const byTitleLower = new Map();
+
+    for (const note of nextNotes.values()) {
+      const idNoExt = note.id.replace(/\.md$/i, '').toLowerCase();
+      byIdNoExtLower.set(idNoExt, note.id);
+      if (!byBaseLower.has(note.baseName.toLowerCase())) {
+        byBaseLower.set(note.baseName.toLowerCase(), note.id);
+      }
+      if (!byTitleLower.has(note.title.toLowerCase())) {
+        byTitleLower.set(note.title.toLowerCase(), note.id);
+      }
+    }
+
+    const resolveTarget = (target) => {
+      const normalized = toPosix(target).replace(/\.md$/i, '').toLowerCase();
+      if (!normalized) return null;
+      return (
+        byIdNoExtLower.get(normalized) ||
+        byBaseLower.get(normalized) ||
+        byTitleLower.get(normalized) ||
+        null
+      );
+    };
+
+    const nextBacklinks = new Map();
+    const nextTags = new Map();
+
+    for (const note of nextNotes.values()) {
+      const resolvedOutgoing = [];
+      const seenOutTargets = new Set();
+
+      for (const link of note.links) {
+        const targetId = resolveTarget(link.target);
+        resolvedOutgoing.push({
+          ...link,
+          targetId,
+          resolved: Boolean(targetId),
+        });
+
+        if (targetId && targetId !== note.id) {
+          if (!nextBacklinks.has(targetId)) nextBacklinks.set(targetId, []);
+          nextBacklinks.get(targetId).push({
+            sourceId: note.id,
+            sourceTitle: note.title,
+            sourceFolder: note.folder,
+            line: link.line,
+            snippet: link.snippet,
+          });
+        }
+        seenOutTargets.add(targetId || link.target);
+      }
+
+      note.outgoingLinks = resolvedOutgoing;
+
+      for (const tag of note.tags) {
+        if (!nextTags.has(tag)) nextTags.set(tag, []);
+        nextTags.get(tag).push(note.id);
+      }
+    }
+
+    nextTemplates.sort((a, b) => a.fileName.localeCompare(b.fileName, 'zh-CN'));
+
+    this.notes = nextNotes;
+    this.templates = nextTemplates;
+    this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    this.backlinks = nextBacklinks;
+    this.tags = nextTags;
+  }
+
+  toSummary(note) {
+    const backlinkCount = (this.backlinks.get(note.id) || []).length;
+    const outgoingCount = note.outgoingLinks.filter((l) => l.resolved).length;
+    return {
+      id: note.id,
+      fileName: note.fileName,
+      baseName: note.baseName,
+      folder: note.folder,
+      topCategory: note.topCategory,
+      title: note.title,
+      tags: note.tags,
+      type: note.type,
+      status: note.status,
+      pinned: note.pinned,
+      created: note.created,
+      updated: note.updated,
+      mtimeMs: note.mtimeMs,
+      mtimeIso: note.mtimeIso,
+      excerpt: note.excerpt,
+      charCount: note.charCount,
+      taskStats: note.taskStats,
+      backlinkCount,
+      outgoingCount,
+    };
+  }
+
+  getOverview() {
+    const notes = Array.from(this.notes.values()).map((n) => this.toSummary(n));
+    notes.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.mtimeMs - a.mtimeMs;
+    });
+
+    const tags = Array.from(this.tags.entries())
+      .map(([name, ids]) => ({ name, count: ids.length, noteIds: ids }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+
+    const categoryCounts = {};
+    for (const folder of this.folders) {
+      const top = folder.split('/')[0];
+      if (!(top in categoryCounts)) categoryCounts[top] = 0;
+    }
+    for (const note of notes) {
+      categoryCounts[note.topCategory] = (categoryCounts[note.topCategory] || 0) + 1;
+    }
+
+    const categories = Object.entries(categoryCounts).map(([key, count]) => ({
+      key,
+      label: PARA_LABELS[key]?.label || key,
+      short: PARA_LABELS[key]?.short || key,
+      color: PARA_LABELS[key]?.color || '#64748b',
+      count,
+    }));
+
+    const statusCounts = { seed: 0, growing: 0, evergreen: 0, archived: 0 };
+    let totalTasks = 0;
+    let doneTasks = 0;
+    let totalLinks = 0;
+
+    for (const n of notes) {
+      if (n.status in statusCounts) statusCounts[n.status] += 1;
+      totalTasks += n.taskStats.total;
+      doneTasks += n.taskStats.done;
+      totalLinks += n.outgoingCount;
+    }
+
+    const evergreenPool = notes.filter((n) => n.status === 'evergreen' || n.type === 'permanent');
+    const reviewPool = evergreenPool.length > 0 ? evergreenPool : notes;
+    const randomReview =
+      reviewPool.length > 0 ? reviewPool[Math.floor(Math.random() * reviewPool.length)] : null;
+
+    return {
+      folders: this.folders,
+      notes,
+      tags,
+      templates: this.templates.map(({ id, name, title, type }) => ({ id, name, title, type })),
+      stats: {
+        totalNotes: notes.length,
+        totalTags: tags.length,
+        totalLinks,
+        totalTasks,
+        doneTasks,
+        statusCounts,
+        categories,
+      },
+      randomReview,
+    };
+  }
+
+  getNote(id) {
+    const cleanId = toPosix(id);
+    const note = this.notes.get(cleanId);
+    if (!note) return null;
+
+    const backlinks = this.backlinks.get(note.id) || [];
+
+    // Find unlinked mentions (other notes mentioning this note's title without [[...]])
+    const unlinkedMentions = [];
+    if (note.title && note.title.length >= 2) {
+      const titleLower = note.title.toLowerCase();
+      const linkedSourceIds = new Set(backlinks.map((b) => b.sourceId));
+      for (const other of this.notes.values()) {
+        if (other.id === note.id || linkedSourceIds.has(other.id)) continue;
+        const stripped = stripCodeForExtraction(other.body).replace(/\[\[[^\]]+\]\]/g, '');
+        const idx = stripped.toLowerCase().indexOf(titleLower);
+        if (idx !== -1) {
+          const start = Math.max(0, idx - 35);
+          const end = Math.min(stripped.length, idx + note.title.length + 55);
+          unlinkedMentions.push({
+            sourceId: other.id,
+            sourceTitle: other.title,
+            snippet: stripped.slice(start, end).replace(/\s+/g, ' ').trim(),
+          });
+        }
+      }
+    }
+
+    // Related notes sharing tags
+    const relatedNotes = [];
+    if (note.tags.length > 0) {
+      const noteTagSet = new Set(note.tags);
+      for (const other of this.notes.values()) {
+        if (other.id === note.id) continue;
+        const shared = other.tags.filter((t) => noteTagSet.has(t));
+        if (shared.length > 0) {
+          relatedNotes.push({
+            id: other.id,
+            title: other.title,
+            folder: other.folder,
+            sharedTags: shared,
+          });
+        }
+      }
+      relatedNotes.sort((a, b) => b.sharedTags.length - a.sharedTags.length);
+    }
+
+    return {
+      ...this.toSummary(note),
+      frontmatter: note.frontmatter,
+      body: note.body,
+      rawContent: note.rawContent,
+      headings: note.headings,
+      outgoingLinks: note.outgoingLinks,
+      backlinks,
+      unlinkedMentions: unlinkedMentions.slice(0, 8),
+      relatedNotes: relatedNotes.slice(0, 8),
+    };
+  }
+
+  markInternalWrite() {
+    this.internalWriteLockUntil = Date.now() + 800;
+  }
+
+  async createNote({ folder = '', title = '未命名笔记', content, templateId, frontmatter = {} }) {
+    const cleanTitle = sanitizeFilename(title) || '未命名笔记';
+    const cleanFolder = toPosix(folder);
+    if (cleanFolder) {
+      const absFolder = this.resolveSafePath(cleanFolder);
+      await fs.mkdir(absFolder, { recursive: true });
+    }
+
+    const today = formatLocalDate();
+    let initialRaw = content;
+
+    if (!initialRaw && templateId) {
+      const tpl = this.templates.find((t) => t.id === toPosix(templateId));
+      if (tpl) {
+        initialRaw = tpl.rawContent
+          .replace(/\{\{title\}\}/g, cleanTitle)
+          .replace(/\{\{date\}\}/g, today);
+      }
+    }
+
+    if (!initialRaw) {
+      initialRaw = serializeNoteDocument(
+        {
+          title: cleanTitle,
+          type: frontmatter.type || 'note',
+          status: frontmatter.status || 'seed',
+          tags: Array.isArray(frontmatter.tags) ? frontmatter.tags : [],
+          created: today,
+          updated: today,
+          ...frontmatter,
+        },
+        `\n# ${cleanTitle}\n\n`
+      );
+    }
+
+    // Deduplicate filename if it already exists
+    let fileBase = cleanTitle;
+    let relPath = cleanFolder ? `${cleanFolder}/${fileBase}.md` : `${fileBase}.md`;
+    let counter = 2;
+    while (this.notes.has(relPath)) {
+      fileBase = `${cleanTitle}-${counter}`;
+      relPath = cleanFolder ? `${cleanFolder}/${fileBase}.md` : `${fileBase}.md`;
+      counter += 1;
+    }
+
+    const absFile = this.resolveSafePath(relPath);
+    this.markInternalWrite();
+    await fs.writeFile(absFile, initialRaw, 'utf8');
+    await this.rebuildIndex();
+    return this.getNote(relPath);
+  }
+
+  async updateNote(id, { rawContent, frontmatter, body }) {
+    const cleanId = toPosix(id);
+    if (!this.notes.has(cleanId)) {
+      throw new Error(`笔记不存在: ${cleanId}`);
+    }
+    const absFile = this.resolveSafePath(cleanId);
+    let nextRaw;
+
+    if (typeof rawContent === 'string') {
+      nextRaw = rawContent;
+    } else {
+      const existing = this.notes.get(cleanId);
+      const nextFm = {
+        ...existing.frontmatter,
+        ...(frontmatter || {}),
+        updated: formatLocalDate(),
+      };
+      const nextBody = typeof body === 'string' ? body : existing.body;
+      nextRaw = serializeNoteDocument(nextFm, nextBody);
+    }
+
+    this.markInternalWrite();
+    await fs.writeFile(absFile, nextRaw, 'utf8');
+    await this.rebuildIndex();
+    return this.getNote(cleanId);
+  }
+
+  async renameOrMoveNote(id, { newTitle, newFolder }) {
+    const oldId = toPosix(id);
+    const existing = this.notes.get(oldId);
+    if (!existing) {
+      throw new Error(`笔记不存在: ${oldId}`);
+    }
+
+    const targetFolder = newFolder !== undefined ? toPosix(newFolder) : existing.folder;
+    const sanitizedTitle = newTitle ? sanitizeFilename(newTitle) : existing.baseName;
+    if (!sanitizedTitle) {
+      throw new Error('新名称不能为空');
+    }
+
+    const nextId = targetFolder ? `${targetFolder}/${sanitizedTitle}.md` : `${sanitizedTitle}.md`;
+
+    if (nextId !== oldId && this.notes.has(nextId)) {
+      throw new Error(`目标位置已存在同名笔记: ${nextId}`);
+    }
+
+    if (targetFolder) {
+      const absTargetFolder = this.resolveSafePath(targetFolder);
+      await fs.mkdir(absTargetFolder, { recursive: true });
+    }
+
+    const absOld = this.resolveSafePath(oldId);
+    const absNew = this.resolveSafePath(nextId);
+
+    // Update frontmatter title if note was renamed
+    let updatedRaw = existing.rawContent;
+    if (newTitle && newTitle.trim()) {
+      const nextFm = {
+        ...existing.frontmatter,
+        title: newTitle.trim(),
+        updated: formatLocalDate(),
+      };
+      updatedRaw = serializeNoteDocument(nextFm, existing.body);
+    }
+
+    this.markInternalWrite();
+    if (nextId !== oldId) {
+      await fs.writeFile(absNew, updatedRaw, 'utf8');
+      await fs.unlink(absOld);
+    } else {
+      await fs.writeFile(absOld, updatedRaw, 'utf8');
+    }
+
+    // Rewrite [[wikilinks]] in all other notes pointing to old note
+    const oldIdNoExt = oldId.replace(/\.md$/i, '');
+    const newTargetName = newTitle?.trim() || sanitizedTitle;
+    const oldCandidates = new Set(
+      [oldId, oldIdNoExt, existing.baseName, existing.title]
+        .filter(Boolean)
+        .map((s) => s.toLowerCase())
+    );
+
+    let updatedLinksCount = 0;
+    if (sanitizedTitle !== existing.baseName || newTargetName !== existing.title) {
+      for (const other of this.notes.values()) {
+        if (other.id === oldId) continue;
+        let changed = false;
+        const rewritten = rewriteWikiLinksOutsideCode(other.rawContent, (target, alias) => {
+          const cleanTarget = toPosix(target).replace(/\.md$/i, '').toLowerCase();
+          if (oldCandidates.has(cleanTarget)) {
+            changed = true;
+            updatedLinksCount += 1;
+            return alias ? `[[${newTargetName}|${alias}]]` : `[[${newTargetName}]]`;
+          }
+          return null;
+        });
+
+        if (changed) {
+          const absOther = this.resolveSafePath(other.id);
+          await fs.writeFile(absOther, rewritten, 'utf8');
+        }
+      }
+    }
+
+    await this.rebuildIndex();
+    return {
+      note: this.getNote(nextId),
+      updatedLinksCount,
+    };
+  }
+
+  async deleteNote(id) {
+    const cleanId = toPosix(id);
+    if (!this.notes.has(cleanId)) {
+      throw new Error(`笔记不存在: ${cleanId}`);
+    }
+    const absFile = this.resolveSafePath(cleanId);
+    this.markInternalWrite();
+    await fs.unlink(absFile);
+    await this.rebuildIndex();
+    return { deletedId: cleanId };
+  }
+
+  async createFolder(folderPath) {
+    const cleanFolder = toPosix(folderPath);
+    if (!cleanFolder) throw new Error('文件夹路径不能为空');
+    const segments = cleanFolder.split('/').map(sanitizeFilename).filter(Boolean);
+    if (segments.length === 0) throw new Error('无效的文件夹名称');
+    const safeRel = segments.join('/');
+    if (IGNORED_DIRS.has(segments[0]) || segments[0] === TEMPLATE_DIR) {
+      throw new Error('不能使用系统保留目录名');
+    }
+    const absFolder = this.resolveSafePath(safeRel);
+    this.markInternalWrite();
+    await fs.mkdir(absFolder, { recursive: true });
+    await this.rebuildIndex();
+    return { folder: safeRel, folders: this.folders };
+  }
+
+  async ensureDailyNote(dateStr = formatLocalDate(), dailyFolder = '05-Daily-日记复盘') {
+    const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : formatLocalDate();
+    const expectedId = `${toPosix(dailyFolder)}/${cleanDate}.md`;
+    if (this.notes.has(expectedId)) {
+      return { note: this.getNote(expectedId), created: false };
+    }
+
+    const created = await this.createNote({
+      folder: dailyFolder,
+      title: cleanDate,
+      templateId: `${TEMPLATE_DIR}/06-每日复盘.md`,
+      frontmatter: {
+        title: `${cleanDate} 日记与复盘`,
+        type: 'daily',
+        status: 'seed',
+        tags: ['日记'],
+      },
+    });
+    return { note: created, created: true };
+  }
+
+  search(query = '', filters = {}) {
+    const { tag, folder, status, type } = filters;
+    const terms = tokenizeQuery(query);
+    const results = [];
+
+    for (const note of this.notes.values()) {
+      if (tag && !note.tags.includes(tag)) continue;
+      if (folder && !(note.folder === folder || note.folder.startsWith(`${folder}/`))) continue;
+      if (status && note.status !== status) continue;
+      if (type && note.type !== type) continue;
+
+      if (terms.length === 0) {
+        results.push({
+          ...this.toSummary(note),
+          score: note.pinned ? 10 : 1,
+          matchSnippet: note.excerpt,
+        });
+        continue;
+      }
+
+      const titleLower = note.title.toLowerCase();
+      const tagsLower = note.tags.join(' ').toLowerCase();
+      const folderLower = note.folder.toLowerCase();
+      const headingsLower = note.headings.map((h) => h.text).join(' ').toLowerCase();
+      const bodyLower = note.plainText.toLowerCase();
+
+      let score = 0;
+      let matchedAll = true;
+      let firstMatchPos = -1;
+
+      // Exact phrase bonus
+      const fullQuery = query.trim().toLowerCase();
+      if (fullQuery) {
+        if (titleLower.includes(fullQuery)) score += 20;
+        if (bodyLower.includes(fullQuery)) score += 6;
+      }
+
+      for (const term of terms) {
+        let termHits = 0;
+        if (titleLower.includes(term)) {
+          score += 10;
+          termHits++;
+        }
+        if (tagsLower.includes(term)) {
+          score += 6;
+          termHits++;
+        }
+        if (headingsLower.includes(term)) {
+          score += 5;
+          termHits++;
+        }
+        if (folderLower.includes(term)) {
+          score += 2;
+          termHits++;
+        }
+        const idx = bodyLower.indexOf(term);
+        if (idx !== -1) {
+          score += 3;
+          termHits++;
+          if (firstMatchPos === -1) firstMatchPos = idx;
+        }
+        if (termHits === 0) {
+          matchedAll = false;
+        }
+      }
+
+      if (score > 0 && (matchedAll || score >= 8)) {
+        let matchSnippet = note.excerpt;
+        if (firstMatchPos !== -1) {
+          const start = Math.max(0, firstMatchPos - 40);
+          const end = Math.min(note.plainText.length, firstMatchPos + 120);
+          matchSnippet =
+            (start > 0 ? '...' : '') +
+            note.plainText.slice(start, end) +
+            (end < note.plainText.length ? '...' : '');
+        }
+        results.push({
+          ...this.toSummary(note),
+          score,
+          matchSnippet,
+        });
+      }
+    }
+
+    results.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+    return results;
+  }
+
+  findRelevantNotesForQuery(query, limit = 6, priorityNoteId = null) {
+    const ranked = this.search(query);
+    const chosen = [];
+    const seen = new Set();
+
+    if (priorityNoteId && this.notes.has(priorityNoteId)) {
+      const pNote = this.notes.get(priorityNoteId);
+      chosen.push(pNote);
+      seen.add(pNote.id);
+    }
+
+    for (const item of ranked) {
+      if (chosen.length >= limit) break;
+      if (seen.has(item.id)) continue;
+      const full = this.notes.get(item.id);
+      if (full) {
+        chosen.push(full);
+        seen.add(item.id);
+      }
+    }
+
+    // Fallback: if no search hit, include recent pinned/evergreen notes for context
+    if (chosen.length === 0) {
+      const fallback = Array.from(this.notes.values())
+        .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.mtimeMs - a.mtimeMs)
+        .slice(0, limit);
+      return fallback;
+    }
+
+    return chosen;
+  }
+
+  getGraphData() {
+    const nodes = [];
+    const nodeIds = new Set();
+    const links = [];
+    const edgeSeen = new Set();
+    const phantomNodes = new Map();
+
+    for (const note of this.notes.values()) {
+      const backlinkCount = (this.backlinks.get(note.id) || []).length;
+      const outResolved = note.outgoingLinks.filter((l) => l.resolved).length;
+      nodes.push({
+        id: note.id,
+        title: note.title,
+        folder: note.folder,
+        topCategory: note.topCategory,
+        color: PARA_LABELS[note.topCategory]?.color || '#64748b',
+        status: note.status,
+        type: note.type,
+        tags: note.tags,
+        degree: backlinkCount + outResolved,
+        isPhantom: false,
+      });
+      nodeIds.add(note.id);
+    }
+
+    for (const note of this.notes.values()) {
+      for (const link of note.outgoingLinks) {
+        if (link.resolved && link.targetId && link.targetId !== note.id) {
+          const edgeKey = `${note.id}-->${link.targetId}`;
+          if (!edgeSeen.has(edgeKey)) {
+            edgeSeen.add(edgeKey);
+            links.push({
+              source: note.id,
+              target: link.targetId,
+              kind: 'wikilink',
+            });
+          }
+        } else if (!link.resolved && link.target) {
+          const phantomId = `__missing__:${link.target}`;
+          if (!phantomNodes.has(phantomId)) {
+            phantomNodes.set(phantomId, {
+              id: phantomId,
+              title: link.target,
+              folder: '未创建笔记',
+              topCategory: 'missing',
+              color: '#94a3b8',
+              status: 'seed',
+              type: 'missing',
+              tags: [],
+              degree: 1,
+              isPhantom: true,
+            });
+          } else {
+            phantomNodes.get(phantomId).degree += 1;
+          }
+          const edgeKey = `${note.id}-->${phantomId}`;
+          if (!edgeSeen.has(edgeKey)) {
+            edgeSeen.add(edgeKey);
+            links.push({
+              source: note.id,
+              target: phantomId,
+              kind: 'unresolved',
+            });
+          }
+        }
+      }
+    }
+
+    for (const pNode of phantomNodes.values()) {
+      nodes.push(pNode);
+    }
+
+    return { nodes, links };
+  }
+
+  startWatcher(onExternalChange) {
+    if (this.watcher) return;
+    this.watcher = chokidar.watch(this.vaultDir, {
+      ignored: (filePath) => {
+        const rel = toPosix(path.relative(this.vaultDir, filePath));
+        if (!rel) return false;
+        const top = rel.split('/')[0];
+        return IGNORED_DIRS.has(top) || rel.startsWith('.');
+      },
+      ignoreInitial: true,
+      awaitWriteFinish: {
+        stabilityThreshold: 200,
+        pollInterval: 80,
+      },
+    });
+
+    let timer = null;
+    const scheduleRefresh = (eventName, changedPath) => {
+      if (Date.now() < this.internalWriteLockUntil) return;
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        try {
+          await this.rebuildIndex();
+          onExternalChange?.({ event: eventName, path: toPosix(path.relative(this.vaultDir, changedPath)) });
+        } catch (err) {
+          console.error('[VaultWatcher] Failed to refresh index:', err);
+        }
+      }, 220);
+    };
+
+    this.watcher
+      .on('add', (p) => scheduleRefresh('add', p))
+      .on('change', (p) => scheduleRefresh('change', p))
+      .on('unlink', (p) => scheduleRefresh('unlink', p))
+      .on('addDir', (p) => scheduleRefresh('addDir', p))
+      .on('unlinkDir', (p) => scheduleRefresh('unlinkDir', p));
+  }
+
+  async stopWatcher() {
+    if (this.watcher) {
+      await this.watcher.close();
+      this.watcher = null;
+    }
+  }
+}
+
+/**
+ * Rewrite [[target]] or [[target|alias]] outside fenced code blocks and inline code.
+ */
+function rewriteWikiLinksOutsideCode(markdown, replacer) {
+  const parts = String(markdown || '').split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts
+    .map((part, idx) => {
+      // Odd indices are code blocks / inline code matched by capturing group
+      if (idx % 2 === 1) return part;
+      return part.replace(/\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g, (full, target, alias) => {
+        const replaced = replacer(target.trim(), alias ? alias.trim() : null);
+        return replaced ?? full;
+      });
+    })
+    .join('');
+}

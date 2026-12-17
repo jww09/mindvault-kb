@@ -1,0 +1,23 @@
+{
+  "name": "mindvault-kb",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local-first personal knowledge base with PARA + Zettelkasten, bidirectional links, knowledge graph, and AI assistant",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n API,WEB -c cyan,green \"node server/index.js\" \"npm.cmd --prefix client run dev\"",
+    "build": "npm.cmd --prefix client run build",
+    "start": "node server/index.js",
+    "test": "node --test server/tests/*.test.js"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "chokidar": "^4.0.3",
+    "express": "^5.1.0",
+    "gray-matter": "^4.0.3",
+    "multer": "^2.0.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

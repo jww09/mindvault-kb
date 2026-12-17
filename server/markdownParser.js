@@ -1,0 +1,219 @@
+import matter from 'gray-matter';
+
+/**
+ * Strip fenced code blocks and inline code so tags/wikilinks inside code samples are ignored.
+ */
+export function stripCodeForExtraction(markdown) {
+  return String(markdown || '')
+    .replace(/```[\s\S]*?```/g, '\n')
+    .replace(/`[^`\n]+`/g, ' ');
+}
+
+/**
+ * Extract [[Target]] and [[Target|Alias]] wikilinks along with context snippets.
+ */
+export function extractWikiLinks(content) {
+  const cleaned = stripCodeForExtraction(content);
+  const lines = cleaned.split(/\r?\n/);
+  const links = [];
+  const pattern = /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g;
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
+    pattern.lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(line)) !== null) {
+      const target = match[1].trim();
+      const alias = match[2] ? match[2].trim() : null;
+      if (!target) continue;
+      links.push({
+        raw: match[0],
+        target,
+        alias,
+        line: lineIdx + 1,
+        snippet: line.trim().slice(0, 180),
+      });
+    }
+  }
+  return links;
+}
+
+/**
+ * Extract inline #tags while ignoring Markdown headings (# Title) and hex colors (#fff).
+ */
+export function extractInlineTags(content) {
+  const cleaned = stripCodeForExtraction(content);
+  const tags = new Set();
+  // Match #tag preceded by start-of-line, whitespace, or CJK/opening punctuation
+  const regex = /(?:^|[\s(（【\[。，、；：！？「『])#([\p{L}\p{N}_\-/]*[\p{L}\p{N}_\-])/gu;
+  let match;
+  while ((match = regex.exec(cleaned)) !== null) {
+    const candidate = match[1].trim();
+    // Skip pure numbers or hex color strings
+    if (/^[0-9]+$/.test(candidate)) continue;
+    if (/^[0-9a-fA-F]{3,8}$/.test(candidate)) continue;
+    tags.add(candidate);
+  }
+  return Array.from(tags);
+}
+
+/**
+ * Extract markdown headings for Table of Contents.
+ */
+export function extractHeadings(content) {
+  const lines = String(content || '').split(/\r?\n/);
+  const headings = [];
+  let inCodeBlock = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
+    const match = /^(#{1,4})\s+(.+?)\s*#*$/.exec(line);
+    if (match) {
+      const text = match[2].replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1');
+      headings.push({
+        level: match[1].length,
+        text,
+        line: i + 1,
+        slug: slugifyHeading(text),
+      });
+    }
+  }
+  return headings;
+}
+
+export function slugifyHeading(text) {
+  return String(text || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-');
+}
+
+/**
+ * Extract checklist progress (- [ ] and - [x]) in note body.
+ */
+export function extractTaskStats(content) {
+  const cleaned = stripCodeForExtraction(content);
+  const totalMatches = cleaned.match(/^\s*[-*+]\s+\[[ xX]\]/gm) || [];
+  const doneMatches = cleaned.match(/^\s*[-*+]\s+\[[xX]\]/gm) || [];
+  return {
+    total: totalMatches.length,
+    done: doneMatches.length,
+  };
+}
+
+/**
+ * Produce plain-text excerpt for previews and search snippets.
+ */
+export function toPlainText(markdown) {
+  return String(markdown || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/^>\s*(\[![A-Z]+\]\s*)?/gm, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_~>-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parse a raw markdown file string into normalized metadata and body.
+ */
+export function parseNoteDocument(rawContent, fallbackTitle = '未命名笔记') {
+  let parsed;
+  try {
+    parsed = matter(rawContent || '');
+  } catch {
+    parsed = { data: {}, content: rawContent || '' };
+  }
+
+  const data = parsed.data && typeof parsed.data === 'object' ? { ...parsed.data } : {};
+  const body = parsed.content || '';
+  const headings = extractHeadings(body);
+
+  let title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : '';
+  if (!title && headings.length > 0 && headings[0].level === 1) {
+    title = headings[0].text;
+  }
+  if (!title) {
+    title = fallbackTitle;
+  }
+
+  const fmTags = Array.isArray(data.tags)
+    ? data.tags.map((t) => String(t).trim()).filter(Boolean)
+    : typeof data.tags === 'string'
+      ? data.tags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+      : [];
+  const inlineTags = extractInlineTags(body);
+  const tags = Array.from(new Set([...fmTags, ...inlineTags]));
+
+  const links = extractWikiLinks(body);
+  const plainText = toPlainText(body);
+  const excerpt = plainText.slice(0, 160);
+  const taskStats = extractTaskStats(body);
+  const charCount = body.replace(/\s+/g, '').length;
+
+  return {
+    title,
+    frontmatter: data,
+    body,
+    rawContent: rawContent || '',
+    tags,
+    fmTags,
+    links,
+    headings,
+    excerpt,
+    plainText,
+    taskStats,
+    charCount,
+    type: typeof data.type === 'string' ? data.type : 'note',
+    status: typeof data.status === 'string' ? data.status : 'seed',
+    pinned: Boolean(data.pinned),
+    created: data.created ? String(data.created) : null,
+    updated: data.updated ? String(data.updated) : null,
+  };
+}
+
+/**
+ * Serialize frontmatter and body cleanly using gray-matter, updating `updated` timestamp.
+ */
+export function serializeNoteDocument(frontmatter, body) {
+  const cleanFm = { ...(frontmatter || {}) };
+  for (const key of Object.keys(cleanFm)) {
+    if (cleanFm[key] === undefined) delete cleanFm[key];
+  }
+  return matter.stringify(body ?? '', cleanFm);
+}
+
+/**
+ * Tokenize Chinese and English query text into searchable terms.
+ */
+export function tokenizeQuery(query) {
+  const raw = String(query || '').trim().toLowerCase();
+  if (!raw) return [];
+  const terms = new Set();
+  for (const token of raw.split(/\s+/)) {
+    if (!token) continue;
+    terms.add(token);
+    // For CJK phrases, also include 2-char bigrams for better partial Chinese matching
+    if (/[\u4e00-\u9fff]{3,}/.test(token)) {
+      for (let i = 0; i < token.length - 1; i++) {
+        terms.add(token.slice(i, i + 2));
+      }
+    }
+  }
+  return Array.from(terms);
+}

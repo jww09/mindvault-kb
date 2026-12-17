@@ -1,0 +1,194 @@
+export type NoteStatus = 'seed' | 'growing' | 'evergreen' | 'archived';
+export type NoteType = 'note' | 'fleeting' | 'permanent' | 'project' | 'area' | 'resource' | 'daily' | 'moc';
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai';
+export type EditorLayout = 'edit' | 'split' | 'read';
+
+export interface TaskStats {
+  total: number;
+  done: number;
+}
+
+export interface NoteSummary {
+  id: string;
+  fileName: string;
+  baseName: string;
+  folder: string;
+  topCategory: string;
+  title: string;
+  tags: string[];
+  type: string;
+  status: NoteStatus | string;
+  pinned: boolean;
+  created: string | null;
+  updated: string | null;
+  mtimeMs: number;
+  mtimeIso: string;
+  excerpt: string;
+  charCount: number;
+  taskStats: TaskStats;
+  backlinkCount: number;
+  outgoingCount: number;
+}
+
+export interface HeadingItem {
+  level: number;
+  text: string;
+  line: number;
+  slug: string;
+}
+
+export interface OutgoingLink {
+  raw: string;
+  target: string;
+  alias: string | null;
+  line: number;
+  snippet: string;
+  targetId: string | null;
+  resolved: boolean;
+}
+
+export interface BacklinkItem {
+  sourceId: string;
+  sourceTitle: string;
+  sourceFolder: string;
+  line: number;
+  snippet: string;
+}
+
+export interface UnlinkedMention {
+  sourceId: string;
+  sourceTitle: string;
+  snippet: string;
+}
+
+export interface RelatedNote {
+  id: string;
+  title: string;
+  folder: string;
+  sharedTags: string[];
+}
+
+export interface NoteDetail extends NoteSummary {
+  frontmatter: Record<string, unknown>;
+  body: string;
+  rawContent: string;
+  headings: HeadingItem[];
+  outgoingLinks: OutgoingLink[];
+  backlinks: BacklinkItem[];
+  unlinkedMentions: UnlinkedMention[];
+  relatedNotes: RelatedNote[];
+}
+
+export interface TagInfo {
+  name: string;
+  count: number;
+  noteIds: string[];
+}
+
+export interface TemplateItem {
+  id: string;
+  name: string;
+  title: string;
+  type: string;
+}
+
+export interface CategoryStat {
+  key: string;
+  label: string;
+  short: string;
+  color: string;
+  count: number;
+}
+
+export interface VaultOverview {
+  folders: string[];
+  notes: NoteSummary[];
+  tags: TagInfo[];
+  templates: TemplateItem[];
+  stats: {
+    totalNotes: number;
+    totalTags: number;
+    totalLinks: number;
+    totalTasks: number;
+    doneTasks: number;
+    statusCounts: Record<string, number>;
+    categories: CategoryStat[];
+  };
+  randomReview: NoteSummary | null;
+}
+
+export interface SearchResult extends NoteSummary {
+  score: number;
+  matchSnippet: string;
+}
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  folder: string;
+  topCategory: string;
+  color: string;
+  status: string;
+  type: string;
+  tags: string[];
+  degree: number;
+  isPhantom: boolean;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  fx?: number | null;
+  fy?: number | null;
+}
+
+export interface GraphLink {
+  source: string | GraphNode;
+  target: string | GraphNode;
+  kind: 'wikilink' | 'unresolved';
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  links: GraphLink[];
+}
+
+export interface AiSettings {
+  enabled: boolean;
+  providerName: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  hasApiKey?: boolean;
+  apiKeyPreview?: string;
+  temperature: number;
+  systemPrompt: string;
+}
+
+export interface AppSettings {
+  kbName: string;
+  kbSubtitle: string;
+  theme: ThemeMode;
+  defaultFolder: string;
+  dailyFolder: string;
+  dailyTemplate: string;
+  ai: AiSettings;
+}
+
+export interface AiSourceRef {
+  id: string;
+  title: string;
+  folder: string;
+  tags: string[];
+  excerpt: string;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  sources?: AiSourceRef[];
+  mode?: string;
+  model?: string;
+  timestamp: number;
+}
