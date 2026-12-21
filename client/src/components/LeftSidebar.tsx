@@ -1,43 +1,44 @@
 import React, { useMemo, useState } from 'react';
 import {
   Archive,
-  BookOpen,
   CalendarDays,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
+  ExternalLink,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
   Hash,
-  Home,
-  Inbox,
-  Layers,
-  Moon,
-  Network,
+  MonitorDown,
   PanelLeftClose,
   Pin,
   Plus,
   Search,
-  Settings,
-  Sparkles,
   Sprout,
-  Sun,
+  Trash2,
   Trees,
   Upload,
+  X,
 } from 'lucide-react';
-import type { NoteSummary, ThemeMode, VaultOverview, ViewMode } from '../types';
+import type { NoteSummary, VaultOverview, ViewMode } from '../types';
+import {
+  formatFolderDisplayName,
+  noteMatchesSpace,
+  type ResolvedSpace,
+} from '../spaces';
 
 interface LeftSidebarProps {
   overview: VaultOverview | null;
-  kbName: string;
+  activeSpace: ResolvedSpace;
+  allSpaces: ResolvedSpace[];
   activeView: ViewMode;
   activeNoteId: string | null;
   selectedTag: string | null;
-  theme: ThemeMode;
-  isDark: boolean;
+  onSelectSpace: (spaceId: string) => void;
   onChangeView: (view: ViewMode) => void;
   onSelectNote: (id: string) => void;
   onSelectTag: (tag: string | null) => void;
@@ -46,20 +47,12 @@ interface LeftSidebarProps {
   onOpenCreateFolder: () => void;
   onOpenDailyNote: () => void;
   onOpenImport: () => void;
-  onOpenSettings: () => void;
-  onToggleTheme: () => void;
+  onDuplicateNote: (id: string) => void;
+  onDeleteNote: (id: string) => void;
+  onTogglePinNote: (note: NoteSummary) => void;
+  onDeleteCustomSpace?: (spaceId: string) => void;
   onCollapse: () => void;
 }
-
-const FOLDER_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
-  '00-Inbox-灵感收件箱': Inbox,
-  '01-Projects-当前项目': Layers,
-  '02-Areas-长期领域': BookOpen,
-  '03-Resources-知识资源': FileText,
-  '04-Zettelkasten-永久卡片': Sparkles,
-  '05-Daily-日记复盘': CalendarDays,
-  '06-Archives-归档库': Archive,
-};
 
 const STATUS_ITEMS = [
   { key: 'seed', label: '萌芽 Seed', Icon: Sprout, color: 'text-amber-500' },
@@ -70,11 +63,12 @@ const STATUS_ITEMS = [
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   overview,
-  kbName,
+  activeSpace,
+  allSpaces,
   activeView,
   activeNoteId,
   selectedTag,
-  isDark,
+  onSelectSpace,
   onChangeView,
   onSelectNote,
   onSelectTag,
@@ -83,83 +77,184 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onOpenCreateFolder,
   onOpenDailyNote,
   onOpenImport,
-  onOpenSettings,
-  onToggleTheme,
+  onDuplicateNote,
+  onDeleteNote,
+  onTogglePinNote,
+  onDeleteCustomSpace,
   onCollapse,
 }) => {
   const [sidebarTab, setSidebarTab] = useState<'tree' | 'tags' | 'status'>('tree');
-  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({
-    '00-Inbox-灵感收件箱': true,
-    '01-Projects-当前项目': true,
-    '02-Areas-长期领域': true,
-    '03-Resources-知识资源': true,
-    '04-Zettelkasten-永久卡片': true,
-    '05-Daily-日记复盘': true,
-    '06-Archives-归档库': false,
-  });
+  const [filterText, setFilterText] = useState('');
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string | null>(null);
+
+  const isSingleSpaceMode = activeSpace.id !== 'all';
+
+  const scopedNotes = useMemo(() => {
+    if (!overview) return [];
+    let list = overview.notes.filter((n) => noteMatchesSpace(n.folder, activeSpace));
+    const q = filterText.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (n) =>
+          n.title.toLowerCase().includes(q) ||
+          n.tags.some((t) => t.toLowerCase().includes(q)) ||
+          n.excerpt.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }, [overview, activeSpace, filterText]);
+
+  const scopedFolders = useMemo(() => {
+    if (!overview) return [];
+    return overview.folders.filter((f) => noteMatchesSpace(f, activeSpace));
+  }, [overview, activeSpace]);
 
   const notesByFolder = useMemo(() => {
     const map = new Map<string, NoteSummary[]>();
-    if (!overview) return map;
-    for (const folder of overview.folders) {
+    for (const folder of scopedFolders) {
       map.set(folder, []);
     }
-    for (const note of overview.notes) {
+    for (const note of scopedNotes) {
       const key = note.folder || '';
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(note);
     }
     return map;
-  }, [overview]);
+  }, [scopedFolders, scopedNotes]);
 
   const toggleFolder = (folder: string) => {
-    setExpandedFolders((prev) => ({ ...prev, [folder]: !prev[folder] }));
+    setExpandedFolders((prev) => ({
+      ...prev,
+      [folder]: !(prev[folder] ?? (isSingleSpaceMode || folder.startsWith('00-') || folder.startsWith('01-'))),
+    }));
+  };
+
+  const isFolderExpanded = (folder: string) => {
+    if (filterText.trim()) return true;
+    if (folder in expandedFolders) return expandedFolders[folder];
+    return isSingleSpaceMode || folder.startsWith('00-') || folder.startsWith('01-');
+  };
+
+  const findSpaceIdForFolder = (folder: string): string | null => {
+    const top = folder.split('/')[0];
+    const found = allSpaces.find((s) => s.id !== 'all' && s.folders.includes(top));
+    return found?.id || null;
+  };
+
+  const openStandaloneWindow = () => {
+    const url = `/?space=${encodeURIComponent(activeSpace.id)}&standalone=1`;
+    window.open(url, `mindvault_${activeSpace.id}`, 'popup=yes,width=1260,height=820');
   };
 
   const tagFilteredNotes = useMemo(() => {
-    if (!overview || !selectedTag) return [];
-    return overview.notes.filter((n) => n.tags.includes(selectedTag));
-  }, [overview, selectedTag]);
+    if (!selectedTag) return [];
+    return scopedNotes.filter((n) => n.tags.includes(selectedTag));
+  }, [scopedNotes, selectedTag]);
 
   const statusFilteredNotes = useMemo(() => {
-    if (!overview) return [];
-    if (!selectedStatusFilter) return overview.notes.filter((n) => n.pinned);
-    return overview.notes.filter((n) => n.status === selectedStatusFilter);
-  }, [overview, selectedStatusFilter]);
+    if (!selectedStatusFilter) return scopedNotes.filter((n) => n.pinned);
+    return scopedNotes.filter((n) => n.status === selectedStatusFilter);
+  }, [scopedNotes, selectedStatusFilter]);
 
-  const rootNotes = notesByFolder.get('') || [];
-  const allFolders = overview?.folders || [];
+  const renderNoteRow = (note: NoteSummary, indentPx = 10) => {
+    const isActive = activeView === 'note' && activeNoteId === note.id;
+    return (
+      <div
+        key={note.id}
+        style={{ paddingLeft: `${indentPx}px` }}
+        className={`group flex items-center justify-between pr-1.5 py-1.5 rounded-lg transition-colors ${
+          isActive
+            ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectNote(note.id)}
+          className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+        >
+          <FileText className="w-3.5 h-3.5 shrink-0 opacity-60" />
+          <span className="truncate text-[13px]">{note.title}</span>
+        </button>
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          {note.pinned && (
+            <Pin className="w-3 h-3 text-amber-500 rotate-45 group-hover:hidden mr-1" />
+          )}
+          <div className="hidden group-hover:flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => onTogglePinNote(note)}
+              title={note.pinned ? '取消置顶' : '置顶'}
+              className="p-1 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-amber-500 cursor-pointer"
+            >
+              <Pin className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onDuplicateNote(note.id)}
+              title="创建副本"
+              className="p-1 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onDeleteNote(note.id)}
+              title="移至回收站"
+              className="p-1 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <aside className="w-[272px] shrink-0 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
-      {/* Top Brand Header */}
+    <aside className="w-[248px] shrink-0 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
+      {/* Focused Space Header */}
       <div className="h-12 px-3 flex items-center justify-between border-b border-[var(--border-subtle)] shrink-0">
         <button
           type="button"
           onClick={() => onChangeView('dashboard')}
           className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
         >
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center text-xs font-bold shadow-sm shrink-0">
-            知
-          </div>
-          <span className="font-semibold text-[13.5px] truncate text-[var(--text-primary)] group-hover:text-[var(--accent)] transition-colors">
-            {kbName}
+          <span
+            className="w-2.5 h-2.5 rounded-full shrink-0"
+            style={{ backgroundColor: activeSpace.color }}
+          />
+          <span className="font-semibold text-[13.5px] truncate text-[var(--text-primary)] group-hover:text-[var(--accent)]">
+            {activeSpace.name}
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)] shrink-0">
+            {scopedNotes.length}
           </span>
         </button>
+
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
-            onClick={() => onOpenCreateNote()}
-            title="新建笔记"
+            onClick={() => onOpenCreateNote(activeSpace.defaultFolder)}
+            title={`在「${activeSpace.name}」新建笔记`}
             className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
           >
             <FilePlus2 className="w-4 h-4" />
           </button>
           <button
             type="button"
+            onClick={openStandaloneWindow}
+            title={`以独立客户端窗口打开「${activeSpace.name}」`}
+            className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={onCollapse}
-            title="收起侧边栏"
+            title="收起侧边栏 (Ctrl+\)"
             className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
           >
             <PanelLeftClose className="w-4 h-4" />
@@ -167,222 +262,220 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         </div>
       </div>
 
-      {/* Quick Search Button */}
-      <div className="px-3 pt-2.5 pb-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenCommandPalette}
-          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)] transition-colors text-xs cursor-pointer shadow-2xs"
-        >
-          <span className="flex items-center gap-2">
-            <Search className="w-3.5 h-3.5" />
-            <span>搜索笔记、标签或命令...</span>
-          </span>
-          <kbd className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] font-mono">
-            Ctrl K
-          </kbd>
-        </button>
-      </div>
-
-      {/* Primary Workspace Nav */}
-      <div className="px-2.5 py-1 space-y-0.5 shrink-0">
-        <button
-          type="button"
-          onClick={() => onChangeView('dashboard')}
-          className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
-            activeView === 'dashboard'
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-          }`}
-        >
-          <Home className="w-4 h-4 shrink-0" />
-          <span>工作台概览</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenDailyNote}
-          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-2.5">
-            <CalendarDays className="w-4 h-4 shrink-0 text-cyan-500" />
-            <span>今日日记与复盘</span>
-          </span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-muted)]">
-            Daily
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onChangeView('graph')}
-          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
-            activeView === 'graph'
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-          }`}
-        >
-          <span className="flex items-center gap-2.5">
-            <Network className="w-4 h-4 shrink-0 text-pink-500" />
-            <span>知识关系图谱</span>
-          </span>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            {overview?.stats.totalLinks ?? 0} 连线
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onChangeView('ai')}
-          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
-            activeView === 'ai'
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-          }`}
-        >
-          <span className="flex items-center gap-2.5">
-            <Sparkles className="w-4 h-4 shrink-0 text-violet-500" />
-            <span>AI 知识库问答</span>
-          </span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-600 dark:text-violet-400">
-            RAG
-          </span>
-        </button>
-      </div>
-
-      {/* Explorer Mode Switcher */}
-      <div className="px-3 pt-2 pb-1 shrink-0">
-        <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-xs">
-          {[
-            { id: 'tree', label: '目录' },
-            { id: 'tags', label: `标签 (${overview?.tags.length ?? 0})` },
-            { id: 'status', label: '状态' },
-          ].map((tab) => (
+      {/* Inline Filter + Global Command Trigger */}
+      <div className="px-2.5 pt-2.5 pb-1.5 space-y-2 shrink-0">
+        <div className="relative flex items-center">
+          <Search className="w-3.5 h-3.5 absolute left-2.5 text-[var(--text-muted)] pointer-events-none" />
+          <input
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder={isSingleSpaceMode ? `筛选 ${activeSpace.shortName} 笔记...` : '筛选目录或笔记...'}
+            className="w-full pl-8 pr-7 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+          />
+          {filterText ? (
             <button
-              key={tab.id}
               type="button"
-              onClick={() => setSidebarTab(tab.id as 'tree' | 'tags' | 'status')}
-              className={`py-1 rounded-md font-medium transition-colors cursor-pointer ${
-                sidebarTab === tab.id
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-              }`}
+              onClick={() => setFilterText('')}
+              className="absolute right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              {tab.label}
+              <X className="w-3.5 h-3.5" />
             </button>
-          ))}
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              title="打开全库命令搜索面板 (Ctrl+K)"
+              className="absolute right-1.5 px-1.5 py-0.5 text-[10px] rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              ⌘K
+            </button>
+          )}
         </div>
+
+        {/* Daily Space Quick Action OR All-Space Filter Tabs */}
+        {activeSpace.id === 'daily' ? (
+          <button
+            type="button"
+            onClick={onOpenDailyNote}
+            className="w-full py-1.5 px-3 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium hover:opacity-90 flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+            <span>打开 / 新建今日日记</span>
+          </button>
+        ) : !isSingleSpaceMode ? (
+          <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-[11px]">
+            {[
+              { id: 'tree', label: '目录' },
+              { id: 'tags', label: `标签 (${overview?.tags.length ?? 0})` },
+              { id: 'status', label: '状态' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSidebarTab(tab.id as 'tree' | 'tags' | 'status')}
+                className={`py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                  sidebarTab === tab.id
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
 
-      {/* Scrollable Explorer Body */}
+      {/* Scrollable Note List */}
       <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5">
-        {sidebarTab === 'tree' && (
-          <div className="space-y-0.5">
-            <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-              <span>PARA 笔记目录 ({overview?.stats.totalNotes ?? 0})</span>
-              <button
-                type="button"
-                onClick={onOpenCreateFolder}
-                title="新建文件夹"
-                className="p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {allFolders.map((folder) => {
-              const isOpen = Boolean(expandedFolders[folder]);
-              const folderNotes = notesByFolder.get(folder) || [];
-              const depth = folder.split('/').length - 1;
-              const displayName = folder.split('/').pop() || folder;
-              const FolderIcon = FOLDER_ICONS[folder] || (isOpen ? FolderOpen : Folder);
-
-              return (
-                <div key={folder}>
-                  <div
-                    style={{ paddingLeft: `${8 + depth * 12}px` }}
-                    className="group flex items-center justify-between pr-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-[12.5px] text-[var(--text-secondary)]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleFolder(folder)}
-                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
-                    >
-                      {isOpen ? (
-                        <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+        {(isSingleSpaceMode || sidebarTab === 'tree') && (
+          <div className="space-y-1">
+            {isSingleSpaceMode ? (
+              <div className="space-y-1">
+                {scopedFolders.map((folder) => {
+                  const notesInFolder = notesByFolder.get(folder) || [];
+                  const isTopLevelOfSpace = activeSpace.folders.includes(folder);
+                  if (isTopLevelOfSpace) {
+                    return (
+                      <div key={folder} className="space-y-0.5">
+                        {notesInFolder.map((n) => renderNoteRow(n, 8))}
+                      </div>
+                    );
+                  }
+                  const isOpen = isFolderExpanded(folder);
+                  const subName = folder.split('/').pop() || folder;
+                  return (
+                    <div key={folder} className="pt-1">
+                      <div className="group flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)]">
+                        <button
+                          type="button"
+                          onClick={() => toggleFolder(folder)}
+                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer font-medium"
+                        >
+                          {isOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                          )}
+                          {isOpen ? (
+                            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                          ) : (
+                            <Folder className="w-3.5 h-3.5 text-[var(--accent)]" />
+                          )}
+                          <span className="truncate">{subName}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenCreateNote(folder)}
+                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-muted)] cursor-pointer"
+                          title="新建子笔记"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {isOpen && (
+                        <div className="space-y-0.5 mt-0.5">
+                          {notesInFolder.map((n) => renderNoteRow(n, 22))}
+                        </div>
                       )}
-                      <FolderIcon className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
-                      <span className="truncate font-medium">{displayName}</span>
-                    </button>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span className="text-[11px] text-[var(--text-muted)] px-1">
-                        {folderNotes.length}
-                      </span>
+                    </div>
+                  );
+                })}
+
+                {scopedNotes.length === 0 && (
+                  <div className="px-3 py-8 text-center space-y-3">
+                    <p className="text-xs text-[var(--text-muted)]">
+                      {filterText ? '没有匹配的笔记' : `「${activeSpace.name}」暂时空空如也`}
+                    </p>
+                    {!filterText && (
                       <button
                         type="button"
-                        onClick={() => onOpenCreateNote(folder)}
-                        title={`在 ${displayName} 中新建笔记`}
-                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-opacity"
+                        onClick={() => onOpenCreateNote(activeSpace.defaultFolder)}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white text-xs font-medium cursor-pointer"
                       >
-                        <Plus className="w-3.5 h-3.5" />
+                        + 写第一篇笔记
                       </button>
-                    </div>
+                    )}
                   </div>
-
-                  {isOpen && folderNotes.length > 0 && (
-                    <div className="space-y-0.5 mt-0.5 mb-1">
-                      {folderNotes.map((note) => {
-                        const isActive = activeView === 'note' && activeNoteId === note.id;
-                        return (
-                          <button
-                            key={note.id}
-                            type="button"
-                            onClick={() => onSelectNote(note.id)}
-                            style={{ paddingLeft: `${26 + depth * 12}px` }}
-                            className={`w-full flex items-center justify-between pr-2 py-1.5 rounded-lg text-left text-[12.5px] transition-colors cursor-pointer ${
-                              isActive
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5 min-w-0">
-                              <FileText className="w-3.5 h-3.5 shrink-0 opacity-60" />
-                              <span className="truncate">{note.title}</span>
-                            </span>
-                            {note.pinned && (
-                              <Pin className="w-3 h-3 shrink-0 text-amber-500 rotate-45" />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span>全部目录</span>
+                  <button
+                    type="button"
+                    onClick={onOpenCreateFolder}
+                    title="新建文件夹"
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-              );
-            })}
 
-            {rootNotes.length > 0 && (
-              <div className="pt-1 space-y-0.5">
-                {rootNotes.map((note) => {
-                  const isActive = activeView === 'note' && activeNoteId === note.id;
+                {scopedFolders.map((folder) => {
+                  const isOpen = isFolderExpanded(folder);
+                  const folderNotes = notesByFolder.get(folder) || [];
+                  const depth = folder.split('/').length - 1;
+                  const cleanName = formatFolderDisplayName(folder);
+                  const targetSpaceId = findSpaceIdForFolder(folder);
+
                   return (
-                    <button
-                      key={note.id}
-                      type="button"
-                      onClick={() => onSelectNote(note.id)}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left text-[12.5px] transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <FileText className="w-3.5 h-3.5 shrink-0 opacity-60" />
-                        <span className="truncate">{note.title}</span>
-                      </span>
-                    </button>
+                    <div key={folder}>
+                      <div
+                        style={{ paddingLeft: `${8 + depth * 12}px` }}
+                        className="group flex items-center justify-between pr-1.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[12.5px] text-[var(--text-secondary)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleFolder(folder)}
+                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          {isOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                          )}
+                          {isOpen ? (
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
+                          ) : (
+                            <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
+                          )}
+                          <span className="truncate font-medium">{cleanName}</span>
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[11px] text-[var(--text-muted)] px-1 group-hover:hidden">
+                            {folderNotes.length}
+                          </span>
+                          <div className="hidden group-hover:flex items-center gap-0.5">
+                            {targetSpaceId && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectSpace(targetSpaceId)}
+                                title="只看此空间（隐藏其它目录）"
+                                className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[10px] text-[var(--accent)] border border-[var(--border-subtle)] cursor-pointer"
+                              >
+                                聚焦
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenCreateNote(folder)}
+                              title={`在 ${cleanName} 新建笔记`}
+                              className="p-0.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {isOpen && folderNotes.length > 0 && (
+                        <div className="space-y-0.5 mt-0.5 mb-1">
+                          {folderNotes.map((note) => renderNoteRow(note, 24 + depth * 12))}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -390,7 +483,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           </div>
         )}
 
-        {sidebarTab === 'tags' && (
+        {!isSingleSpaceMode && sidebarTab === 'tags' && (
           <div className="space-y-2 px-1">
             <div className="flex flex-wrap gap-1.5 pt-1">
               {(overview?.tags || []).map((t) => {
@@ -412,37 +505,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   </button>
                 );
               })}
-              {overview?.tags.length === 0 && (
-                <p className="text-xs text-[var(--text-muted)] p-2">暂无标签，在笔记中使用 #标签 即可自动归集。</p>
-              )}
             </div>
 
             {selectedTag && (
               <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
                 <div className="text-[11px] font-medium text-[var(--text-muted)] px-1">
-                  标签「#{selectedTag}」下的笔记 ({tagFilteredNotes.length})
+                  #{selectedTag} ({tagFilteredNotes.length})
                 </div>
-                {tagFilteredNotes.map((n) => (
-                  <button
-                    key={n.id}
-                    type="button"
-                    onClick={() => onSelectNote(n.id)}
-                    className={`w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
-                      activeNoteId === n.id && activeView === 'note'
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                        : 'hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    <div className="truncate font-medium">{n.title}</div>
-                    <div className="truncate text-[10px] text-[var(--text-muted)]">{n.folder}</div>
-                  </button>
-                ))}
+                {tagFilteredNotes.map((n) => renderNoteRow(n, 8))}
               </div>
             )}
           </div>
         )}
 
-        {sidebarTab === 'status' && (
+        {!isSingleSpaceMode && sidebarTab === 'status' && (
           <div className="space-y-2 px-1">
             <div className="space-y-1 pt-1">
               <button
@@ -458,7 +534,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <Pin className="w-3.5 h-3.5 text-amber-500" />
                   <span>置顶收藏</span>
                 </span>
-                <span>{overview?.notes.filter((n) => n.pinned).length ?? 0}</span>
+                <span>{scopedNotes.filter((n) => n.pinned).length}</span>
               </button>
 
               {STATUS_ITEMS.map((item) => {
@@ -486,66 +562,54 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </div>
 
             <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
-              {statusFilteredNotes.map((n) => (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => onSelectNote(n.id)}
-                  className={`w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
-                    activeNoteId === n.id && activeView === 'note'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                      : 'hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]'
-                  }`}
-                >
-                  <div className="truncate font-medium">{n.title}</div>
-                  <div className="truncate text-[10px] text-[var(--text-muted)]">{n.folder}</div>
-                </button>
-              ))}
-              {statusFilteredNotes.length === 0 && (
-                <p className="text-xs text-[var(--text-muted)] px-2 py-2">该筛选下暂无笔记</p>
-              )}
+              {statusFilteredNotes.map((n) => renderNoteRow(n, 8))}
             </div>
           </div>
         )}
       </div>
 
       {/* Bottom Utilities Footer */}
-      <div className="p-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-1 shrink-0">
-        <div className="flex items-center gap-0.5">
+      <div className="px-2.5 py-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-1 shrink-0 text-[11px] text-[var(--text-secondary)]">
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={onOpenImport}
-            title="批量导入 Markdown (.md)"
-            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+            title="批量导入 .md"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
           >
-            <Upload className="w-4 h-4" />
+            <Upload className="w-3.5 h-3.5" />
+            <span>导入</span>
           </button>
           <a
             href="/api/export/zip"
-            title="一键打包备份整个知识库 (.zip)"
-            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            title="导出整库 .zip 备份"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-hover)]"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5" />
+            <span>备份</span>
           </a>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            title="知识库与 AI 设置"
-            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          title={isDark ? '切换到浅色模式' : '切换到深色模式'}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-        >
-          {isDark ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5" />}
-          <span>{isDark ? '浅色' : '深色'}</span>
-        </button>
+        <div className="flex items-center gap-1">
+          <a
+            href={`/api/spaces/launcher?space=${encodeURIComponent(activeSpace.id)}&name=${encodeURIComponent(activeSpace.name)}`}
+            title={`下载「${activeSpace.name}」Windows 独立客户端启动器 (.bat)`}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent)]"
+          >
+            <MonitorDown className="w-3.5 h-3.5" />
+            <span>客户端</span>
+          </a>
+          {activeSpace.isCustom && onDeleteCustomSpace && (
+            <button
+              type="button"
+              onClick={() => onDeleteCustomSpace(activeSpace.id)}
+              title="移除此自定义空间（保留笔记文件）"
+              className="p-1 rounded-md hover:bg-rose-500/10 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
     </aside>
   );

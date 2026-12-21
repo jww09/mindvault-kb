@@ -49,8 +49,32 @@ export class VaultService {
     this.folders = []; // sorted posix folder paths (excluding ignored and _templates)
     this.backlinks = new Map(); // targetNoteId -> Array<{ sourceId, sourceTitle, line, snippet }>
     this.tags = new Map(); // tag -> Array<noteId>
+    this.trashCount = 0;
     this.watcher = null;
     this.internalWriteLockUntil = 0;
+  }
+
+  getTrashDir() {
+    return path.join(this.vaultDir, '.trash');
+  }
+
+  getTrashManifestPath() {
+    return path.join(this.getTrashDir(), '.manifest.json');
+  }
+
+  async readTrashManifest() {
+    try {
+      const raw = await fs.readFile(this.getTrashManifestPath(), 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async writeTrashManifest(items) {
+    await fs.mkdir(this.getTrashDir(), { recursive: true });
+    await fs.writeFile(this.getTrashManifestPath(), JSON.stringify(items, null, 2), 'utf8');
   }
 
   resolveSafePath(relPath, allowRoot = false) {
@@ -212,6 +236,8 @@ export class VaultService {
     this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
     this.backlinks = nextBacklinks;
     this.tags = nextTags;
+    const trashManifest = await this.readTrashManifest();
+    this.trashCount = trashManifest.length;
   }
 
   toSummary(note) {
@@ -298,6 +324,7 @@ export class VaultService {
         doneTasks,
         statusCounts,
         categories,
+        trashCount: this.trashCount,
       },
       randomReview,
     };
@@ -530,16 +557,191 @@ export class VaultService {
     };
   }
 
-  async deleteNote(id) {
+  async duplicateNote(id) {
     const cleanId = toPosix(id);
-    if (!this.notes.has(cleanId)) {
+    const existing = this.notes.get(cleanId);
+    if (!existing) {
+      throw new Error(`笔记不存在: ${cleanId}`);
+    }
+    const today = formatLocalDate();
+    const copyTitle = `${existing.title} 副本`;
+    const nextFm = {
+      ...existing.frontmatter,
+      title: copyTitle,
+      pinned: false,
+      created: today,
+      updated: today,
+    };
+    const content = serializeNoteDocument(nextFm, existing.body);
+    return this.createNote({
+      folder: existing.folder,
+      title: copyTitle,
+      content,
+    });
+  }
+
+  async linkMention({ sourceId, targetTitle }) {
+    const cleanSource = toPosix(sourceId);
+    const source = this.notes.get(cleanSource);
+    if (!source) {
+      throw new Error(`源笔记不存在: ${cleanSource}`);
+    }
+    const cleanTarget = String(targetTitle || '').trim();
+    if (!cleanTarget) {
+      throw new Error('目标标题不能为空');
+    }
+
+    let replaced = false;
+    const segments = source.rawContent.split(/(```[\s\S]*?```|`[^`\n]+`|\[\[[^\]]+\]\])/g);
+    const lowerTarget = cleanTarget.toLowerCase();
+    const updatedRaw = segments
+      .map((seg, idx) => {
+        if (idx % 2 === 1 || replaced) return seg;
+        const pos = seg.toLowerCase().indexOf(lowerTarget);
+        if (pos === -1) return seg;
+        replaced = true;
+        return `${seg.slice(0, pos)}[[${cleanTarget}]]${seg.slice(pos + cleanTarget.length)}`;
+      })
+      .join('');
+
+    if (!replaced) {
+      throw new Error(`在笔记中未找到可转换的「${cleanTarget}」文本`);
+    }
+
+    const absSource = this.resolveSafePath(cleanSource);
+    this.markInternalWrite();
+    await fs.writeFile(absSource, updatedRaw, 'utf8');
+    await this.rebuildIndex();
+    return { updated: true, sourceId: cleanSource };
+  }
+
+  async deleteNote(id, { permanent = false } = {}) {
+    const cleanId = toPosix(id);
+    const existing = this.notes.get(cleanId);
+    if (!existing) {
       throw new Error(`笔记不存在: ${cleanId}`);
     }
     const absFile = this.resolveSafePath(cleanId);
     this.markInternalWrite();
+
+    if (permanent) {
+      await fs.unlink(absFile);
+      await this.rebuildIndex();
+      return { deletedId: cleanId, trashed: false };
+    }
+
+    await fs.mkdir(this.getTrashDir(), { recursive: true });
+    const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const trashFileName = `${trashId}--${existing.fileName}`;
+    const absTrashFile = path.join(this.getTrashDir(), trashFileName);
+    await fs.writeFile(absTrashFile, existing.rawContent, 'utf8');
     await fs.unlink(absFile);
+
+    const manifest = await this.readTrashManifest();
+    manifest.unshift({
+      trashId,
+      trashFileName,
+      originalId: cleanId,
+      title: existing.title,
+      folder: existing.folder,
+      excerpt: existing.excerpt,
+      deletedAt: new Date().toISOString(),
+    });
+    await this.writeTrashManifest(manifest);
     await this.rebuildIndex();
-    return { deletedId: cleanId };
+    return { deletedId: cleanId, trashed: true, trashId };
+  }
+
+  async listTrash() {
+    const manifest = await this.readTrashManifest();
+    const valid = [];
+    for (const item of manifest) {
+      const absFile = path.join(this.getTrashDir(), item.trashFileName);
+      try {
+        await fs.access(absFile);
+        valid.push(item);
+      } catch {
+        // skip missing files
+      }
+    }
+    if (valid.length !== manifest.length) {
+      await this.writeTrashManifest(valid);
+      this.trashCount = valid.length;
+    }
+    return valid;
+  }
+
+  async restoreFromTrash(trashId) {
+    const manifest = await this.readTrashManifest();
+    const idx = manifest.findIndex((m) => m.trashId === trashId);
+    if (idx === -1) {
+      throw new Error('回收站中找不到该笔记');
+    }
+    const entry = manifest[idx];
+    const absTrashFile = path.join(this.getTrashDir(), entry.trashFileName);
+    const rawContent = await fs.readFile(absTrashFile, 'utf8');
+
+    let targetId = entry.originalId;
+    if (this.notes.has(targetId)) {
+      const dir = path.posix.dirname(targetId);
+      const base = path.posix.basename(targetId, '.md');
+      targetId = dir === '.' ? `${base}-恢复.md` : `${dir}/${base}-恢复.md`;
+    }
+
+    const parentRel = path.posix.dirname(targetId);
+    if (parentRel && parentRel !== '.') {
+      await fs.mkdir(this.resolveSafePath(parentRel), { recursive: true });
+    }
+
+    const absTarget = this.resolveSafePath(targetId);
+    this.markInternalWrite();
+    await fs.writeFile(absTarget, rawContent, 'utf8');
+    await fs.unlink(absTrashFile).catch(() => {});
+
+    manifest.splice(idx, 1);
+    await this.writeTrashManifest(manifest);
+    await this.rebuildIndex();
+    return this.getNote(targetId);
+  }
+
+  async deleteTrashItem(trashId) {
+    const manifest = await this.readTrashManifest();
+    const idx = manifest.findIndex((m) => m.trashId === trashId);
+    if (idx === -1) {
+      throw new Error('回收站项目不存在');
+    }
+    const entry = manifest[idx];
+    const absTrashFile = path.join(this.getTrashDir(), entry.trashFileName);
+    await fs.unlink(absTrashFile).catch(() => {});
+    manifest.splice(idx, 1);
+    await this.writeTrashManifest(manifest);
+    this.trashCount = manifest.length;
+    return { deletedTrashId: trashId };
+  }
+
+  async emptyTrash() {
+    const manifest = await this.readTrashManifest();
+    for (const item of manifest) {
+      const absTrashFile = path.join(this.getTrashDir(), item.trashFileName);
+      await fs.unlink(absTrashFile).catch(() => {});
+    }
+    await this.writeTrashManifest([]);
+    this.trashCount = 0;
+    return { cleared: manifest.length };
+  }
+
+  async deleteFolder(folderPath) {
+    const cleanFolder = toPosix(folderPath);
+    if (!cleanFolder) throw new Error('文件夹路径不能为空');
+    const absFolder = this.resolveSafePath(cleanFolder);
+    const entries = await fs.readdir(absFolder);
+    if (entries.length > 0) {
+      throw new Error('文件夹内仍有内容，请先移出或删除其中的笔记与子目录');
+    }
+    this.markInternalWrite();
+    await fs.rmdir(absFolder);
+    await this.rebuildIndex();
+    return { deletedFolder: cleanFolder, folders: this.folders };
   }
 
   async createFolder(folderPath) {

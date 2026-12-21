@@ -1,6 +1,22 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, FolderPlus, Loader2, Upload, X } from 'lucide-react';
-import type { AppSettings, NoteDetail, TemplateItem, ThemeMode } from '../types';
+import {
+  CheckCircle2,
+  FolderPlus,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  CustomSpace,
+  NoteDetail,
+  TemplateItem,
+  ThemeMode,
+  TrashItem,
+} from '../types';
 import { api } from '../api';
 
 /* -------------------- Create Note Modal -------------------- */
@@ -692,6 +708,288 @@ export const SettingsModal: React.FC<{
           </button>
           <button type="submit" disabled={saving} className="px-4 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-medium cursor-pointer">
             {saving ? '保存中...' : '保存设置'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+/* -------------------- Trash Modal -------------------- */
+export const TrashModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  onRestored: (note: NoteDetail) => void;
+  onChanged: () => void;
+}> = ({ open, onClose, onRestored, onChanged }) => {
+  const [items, setItems] = useState<TrashItem[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadTrash = async () => {
+    setLoading(true);
+    try {
+      const res = await api.listTrash();
+      setItems(res.items);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open) void loadTrash();
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleRestore = async (trashId: string) => {
+    const res = await api.restoreTrash(trashId);
+    await loadTrash();
+    onChanged();
+    onRestored(res.note);
+    onClose();
+  };
+
+  const handleDeleteForever = async (trashId: string) => {
+    await api.deleteTrashItem(trashId);
+    await loadTrash();
+    onChanged();
+  };
+
+  const handleEmptyAll = async () => {
+    await api.deleteTrashItem();
+    await loadTrash();
+    onChanged();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 shadow-2xl space-y-4 max-h-[80vh] flex flex-col"
+      >
+        <div className="flex items-center justify-between shrink-0">
+          <h3 className="text-base font-semibold flex items-center gap-2">
+            <Trash2 className="w-4 h-4 text-rose-500" />
+            <span>回收站 ({items.length})</span>
+          </h3>
+          <div className="flex items-center gap-2">
+            {items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleEmptyAll()}
+                className="px-2.5 py-1 rounded-lg text-xs text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+              >
+                清空回收站
+              </button>
+            )}
+            <button type="button" onClick={onClose} className="p-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto space-y-2 text-xs">
+          {loading ? (
+            <div className="py-10 flex justify-center text-[var(--text-muted)]">
+              <Loader2 className="w-5 h-5 animate-spin" />
+            </div>
+          ) : items.length === 0 ? (
+            <div className="py-12 text-center text-[var(--text-muted)]">
+              回收站是空的。删除的笔记会先暂存在这里，支持随时恢复。
+            </div>
+          ) : (
+            items.map((item) => (
+              <div
+                key={item.trashId}
+                className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] flex items-start justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-sm text-[var(--text-primary)] truncate">
+                    {item.title}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5 truncate">
+                    原目录：{item.folder || '根目录'} · 删除于 {item.deletedAt.slice(0, 16).replace('T', ' ')}
+                  </div>
+                  {item.excerpt && (
+                    <p className="text-[11px] text-[var(--text-secondary)] mt-1 line-clamp-1">
+                      {item.excerpt}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleRestore(item.trashId)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-medium cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>恢复</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteForever(item.trashId)}
+                    title="彻底删除"
+                    className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* -------------------- Create Custom Space / Client Modal -------------------- */
+const SPACE_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4'];
+const SPACE_ICONS = [
+  { id: 'code', label: '💻 技术开发' },
+  { id: 'briefcase', label: '💼 工作项目' },
+  { id: 'book', label: '📖 阅读学习' },
+  { id: 'sparkles', label: '✨ 灵感创作' },
+  { id: 'folder', label: '📁 通用空间' },
+];
+
+export const CreateSpaceModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  onCreateSpace: (space: CustomSpace, openInNewWindow: boolean) => Promise<void>;
+}> = ({ open, onClose, onCreateSpace }) => {
+  const [name, setName] = useState('');
+  const [icon, setIcon] = useState('code');
+  const [color, setColor] = useState('#2563eb');
+  const [openWindow, setOpenWindow] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setName('');
+      setIcon('code');
+      setColor('#2563eb');
+      setOpenWindow(false);
+      setError('');
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = name.trim();
+    if (!clean) {
+      setError('请输入空间名称');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const folderName = `10-Space-${clean.replace(/[<>:"/\\|?*]/g, '-')}`;
+      await api.createFolder(folderName);
+      const space: CustomSpace = {
+        id: `space-${Date.now()}`,
+        name: clean,
+        icon,
+        color,
+        folders: [folderName],
+      };
+      await onCreateSpace(space, openWindow);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建空间失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4" onClick={onClose}>
+      <form
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleSubmit}
+        className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 shadow-2xl space-y-4"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[var(--accent)]" />
+            <span>新建专属空间 / 独立客户端</span>
+          </h3>
+          <button type="button" onClick={onClose} className="p-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <p className="text-[var(--text-muted)]">
+            每个空间拥有独立目录与界面视图，切换后完全屏蔽其他空间内容，还可作为独立客户端窗口运行。
+          </p>
+
+          <div>
+            <label className="block font-medium text-[var(--text-secondary)] mb-1">空间名称</label>
+            <input
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="例如：技术开发 / 考研复习 / 工作日志"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">图标风格</label>
+              <select
+                value={icon}
+                onChange={(e) => setIcon(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+              >
+                {SPACE_ICONS.map((ic) => (
+                  <option key={ic.id} value={ic.id}>
+                    {ic.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">标识颜色</label>
+              <div className="flex items-center gap-2 h-9">
+                {SPACE_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setColor(c)}
+                    style={{ backgroundColor: c }}
+                    className={`w-5 h-5 rounded-full cursor-pointer transition-transform ${
+                      color === c ? 'scale-125 ring-2 ring-offset-2 ring-[var(--text-primary)]' : ''
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={openWindow}
+              onChange={(e) => setOpenWindow(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            <span className="text-[var(--text-secondary)]">创建后立即以独立桌面窗口打开此空间</span>
+          </label>
+
+          {error && <p className="text-rose-500">{error}</p>}
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button type="button" onClick={onClose} className="px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] text-xs cursor-pointer">
+            取消
+          </button>
+          <button type="submit" disabled={busy} className="px-4 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-medium cursor-pointer">
+            {busy ? '创建中...' : '创建空间'}
           </button>
         </div>
       </form>

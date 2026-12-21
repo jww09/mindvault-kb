@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS = {
   defaultFolder: '00-Inbox-灵感收件箱',
   dailyFolder: '05-Daily-日记复盘',
   dailyTemplate: '_templates/06-每日复盘.md',
+  customSpaces: [], // Array<{ id, name, icon, color, folders: string[] }>
   ai: {
     enabled: true,
     providerName: 'OpenAI 兼容接口',

@@ -4,7 +4,6 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
-import mermaid from 'mermaid';
 import {
   AlertTriangle,
   Check,
@@ -86,6 +85,7 @@ const MermaidDiagram: React.FC<{ chart: string; isDark: boolean }> = ({ chart, i
     let cancelled = false;
     const render = async () => {
       try {
+        const { default: mermaid } = await import('mermaid');
         mermaid.initialize({
           startOnLoad: false,
           theme: isDark ? 'dark' : 'default',
@@ -300,32 +300,45 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
             </CodeBlockWrapper>
           ),
           blockquote: ({ children }) => {
-            const rawText = extractTextFromReactNode(children).trim();
-            const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/m.exec(rawText);
+            const nonEmpty = React.Children.toArray(children).filter(
+              (c) => !(typeof c === 'string' && !c.trim())
+            );
+            const rawText = extractTextFromReactNode(nonEmpty[0] ?? children).trim();
+            const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*([^\n]*)(?:\n([\s\S]*))?$/i.exec(
+              rawText
+            );
             if (calloutMatch) {
-              const kind = calloutMatch[1];
+              const kind = calloutMatch[1].toUpperCase();
               const style = CALLOUT_STYLES[kind] || CALLOUT_STYLES.NOTE;
               const IconComp = style.Icon;
-              const childArray = React.Children.toArray(children);
-              // Render cleaned callout header + remaining content
-              const firstPara = childArray[0];
-              let headerText = kind;
-              let bodyNodes = childArray;
+              const headerText = calloutMatch[2]?.trim() || kind;
+              const firstPara = nonEmpty[0];
 
-              if (React.isValidElement<{ children?: React.ReactNode }>(firstPara)) {
-                const firstText = extractTextFromReactNode(firstPara.props.children);
-                const lines = firstText.split('\n');
-                const firstLineMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/.exec(
-                  lines[0].trim()
-                );
-                if (firstLineMatch) {
-                  headerText = firstLineMatch[2]?.trim() || kind;
-                  const restFirst = lines.slice(1).join('\n').trim();
-                  bodyNodes = restFirst
-                    ? [<p key="rest">{restFirst}</p>, ...childArray.slice(1)]
-                    : childArray.slice(1);
+              // Strip only the leading `[!KIND] Title\n?` prefix from the first text leaf while preserving bold/code/link JSX
+              let strippedFirst = false;
+              const stripLeadingLine = (node: React.ReactNode): React.ReactNode => {
+                if (strippedFirst) return node;
+                if (typeof node === 'string') {
+                  strippedFirst = true;
+                  return node.replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][^\n]*\n?/i, '');
                 }
-              }
+                if (Array.isArray(node)) {
+                  return node.map((item, i) => (i === 0 || !strippedFirst ? stripLeadingLine(item) : item));
+                }
+                if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+                  return React.cloneElement(node, {
+                    children: stripLeadingLine(node.props.children),
+                  });
+                }
+                return node;
+              };
+
+              const cleanedFirst = firstPara ? stripLeadingLine(firstPara) : null;
+              const firstHasContent = extractTextFromReactNode(cleanedFirst).trim().length > 0;
+              const bodyNodes = [
+                ...(firstHasContent && cleanedFirst ? [cleanedFirst] : []),
+                ...nonEmpty.slice(1),
+              ];
 
               return (
                 <div className={`my-4 rounded-xl border ${style.border} ${style.bg} px-4 py-3`}>
@@ -333,9 +346,11 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
                     <IconComp className="w-4 h-4 shrink-0" />
                     <span>{headerText}</span>
                   </div>
-                  <div className="text-[14.5px] text-[var(--text-secondary)] [&>p]:my-1">
-                    {bodyNodes}
-                  </div>
+                  {bodyNodes.length > 0 && (
+                    <div className="text-[14.5px] text-[var(--text-secondary)] [&>p]:my-1">
+                      {bodyNodes}
+                    </div>
+                  )}
                 </div>
               );
             }

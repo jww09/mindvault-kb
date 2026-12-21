@@ -1,8 +1,10 @@
 import type {
+  AiSourceRef,
   AppSettings,
   GraphData,
   NoteDetail,
   SearchResult,
+  TrashItem,
   VaultOverview,
 } from './types';
 
@@ -58,10 +60,37 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteNote: (id: string) =>
-    requestJson<{ deletedId: string }>(`/api/notes?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+  deleteNote: (id: string, permanent = false) =>
+    requestJson<{ deletedId: string; trashed: boolean; trashId?: string }>(
+      `/api/notes?id=${encodeURIComponent(id)}${permanent ? '&permanent=true' : ''}`,
+      { method: 'DELETE' }
+    ),
+
+  duplicateNote: (id: string) =>
+    requestJson<NoteDetail>('/api/notes/duplicate', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
     }),
+
+  linkMention: (sourceId: string, targetTitle: string) =>
+    requestJson<{ updated: boolean; sourceId: string }>('/api/notes/link-mention', {
+      method: 'POST',
+      body: JSON.stringify({ sourceId, targetTitle }),
+    }),
+
+  listTrash: () => requestJson<{ items: TrashItem[] }>('/api/trash'),
+
+  restoreTrash: (trashId: string) =>
+    requestJson<{ note: NoteDetail }>('/api/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ trashId }),
+    }),
+
+  deleteTrashItem: (trashId?: string) =>
+    requestJson<{ deletedTrashId?: string; cleared?: number }>(
+      trashId ? `/api/trash?trashId=${encodeURIComponent(trashId)}` : '/api/trash',
+      { method: 'DELETE' }
+    ),
 
   ensureDailyNote: (date?: string) =>
     requestJson<{ note: NoteDetail; created: boolean }>('/api/notes/daily', {
@@ -74,6 +103,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ folderPath }),
     }),
+
+  deleteFolder: (folderPath: string) =>
+    requestJson<{ deletedFolder: string; folders: string[] }>(
+      `/api/folders?folderPath=${encodeURIComponent(folderPath)}`,
+      { method: 'DELETE' }
+    ),
 
   search: (params: { q?: string; tag?: string; folder?: string; status?: string; type?: string }) => {
     const qs = new URLSearchParams();
@@ -135,7 +170,57 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  aiNoteAction: (payload: { noteId: string; action: 'summarize' | 'suggest' | 'polish' | 'flashcards' }) =>
+  aiChatStream: async (
+    payload: {
+      messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+      currentNoteId?: string | null;
+      scope?: 'vault' | 'note';
+    },
+    handlers: {
+      onSources?: (sources: AiSourceRef[], mode: string, model?: string) => void;
+      onDelta?: (text: string) => void;
+      onDone?: (mode: string, model?: string) => void;
+      onError?: (error: string) => void;
+    }
+  ) => {
+    const res = await fetch('/api/ai/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`流式请求失败 (${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        try {
+          const evt = JSON.parse(trimmed.slice(5).trim());
+          if (evt.type === 'sources') handlers.onSources?.(evt.sources || [], evt.mode, evt.model);
+          else if (evt.type === 'delta') handlers.onDelta?.(evt.text || '');
+          else if (evt.type === 'done') handlers.onDone?.(evt.mode, evt.model);
+          else if (evt.type === 'error') handlers.onError?.(evt.error || '请求失败');
+        } catch {
+          // ignore malformed chunks
+        }
+      }
+    }
+  },
+
+  aiNoteAction: (payload: {
+    noteId: string;
+    action: 'summarize' | 'suggest' | 'polish' | 'flashcards' | 'rewrite_selection' | 'expand_selection';
+    selectedText?: string;
+  }) =>
     requestJson<{ reply: string; model?: string }>('/api/ai/note-action', {
       method: 'POST',
       body: JSON.stringify(payload),

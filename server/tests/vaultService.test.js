@@ -220,3 +220,46 @@ test('aiService normalizes Gemini OpenAI-compatible and native Gemini endpoints'
     globalThis.fetch = originalFetch;
   }
 });
+
+test('VaultService supports soft-delete trash, restore, duplicate, and linkMention', async () => {
+  const dir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir);
+    const target = await vault.createNote({
+      folder: '04-Zettelkasten-永久卡片',
+      title: '系统思维',
+      content: `---\ntitle: "系统思维"\n---\n\n核心概念`,
+    });
+    const source = await vault.createNote({
+      folder: '00-Inbox-灵感收件箱',
+      title: '草稿',
+      content: `---\ntitle: "草稿"\n---\n\n今天学习了系统思维，准备深入看看。`,
+    });
+
+    await vault.linkMention({ sourceId: source.id, targetTitle: '系统思维' });
+    const updatedSource = vault.getNote(source.id);
+    assert.match(updatedSource.body, /\[\[系统思维\]\]/);
+
+    const copy = await vault.duplicateNote(target.id);
+    assert.equal(copy.title, '系统思维 副本');
+
+    const delRes = await vault.deleteNote(copy.id);
+    assert.equal(delRes.trashed, true);
+    assert.equal(vault.getNote(copy.id), null);
+
+    const trashItems = await vault.listTrash();
+    assert.equal(trashItems.length, 1);
+    assert.equal(trashItems[0].title, '系统思维 副本');
+
+    const restored = await vault.restoreFromTrash(trashItems[0].trashId);
+    assert.equal(restored.title, '系统思维 副本');
+    assert.equal((await vault.listTrash()).length, 0);
+
+    await assert.rejects(() => vault.deleteFolder('04-Zettelkasten-永久卡片'), /文件夹内仍有内容/);
+    await vault.createFolder('99-Empty');
+    await vault.deleteFolder('99-Empty');
+    assert.ok(!vault.folders.includes('99-Empty'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

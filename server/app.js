@@ -11,7 +11,7 @@ import {
   createSettingsStore,
 } from './config.js';
 import { VaultService, sanitizeFilename, toPosix } from './vaultService.js';
-import { chatWithVault, runNoteAiAction, testAiConnection } from './aiService.js';
+import { chatWithVault, runNoteAiAction, streamChatWithVault, testAiConnection } from './aiService.js';
 
 export async function createApp(options = {}) {
   const vaultDir = path.resolve(options.vaultDir || DEFAULT_VAULT_DIR);
@@ -153,12 +153,70 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Delete note
+  // Delete note (moves to .trash by default; pass ?permanent=true to delete permanently)
   app.delete('/api/notes', async (req, res, next) => {
     try {
       const id = String(req.query.id || req.body?.id || '');
+      const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const result = await vaultService.deleteNote(id);
+      const result = await vaultService.deleteNote(id, { permanent });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Duplicate note
+  app.post('/api/notes/duplicate', async (req, res, next) => {
+    try {
+      const { id } = req.body || {};
+      if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
+      const note = await vaultService.duplicateNote(id);
+      res.status(201).json(note);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Convert unlinked mention to [[wikilink]]
+  app.post('/api/notes/link-mention', async (req, res, next) => {
+    try {
+      const { sourceId, targetTitle } = req.body || {};
+      if (!sourceId || !targetTitle) return res.status(400).json({ error: '缺少源笔记或目标标题' });
+      const result = await vaultService.linkMention({ sourceId, targetTitle });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Trash management
+  app.get('/api/trash', async (_req, res, next) => {
+    try {
+      const items = await vaultService.listTrash();
+      res.json({ items });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/trash/restore', async (req, res, next) => {
+    try {
+      const { trashId } = req.body || {};
+      if (!trashId) return res.status(400).json({ error: '缺少回收站 ID' });
+      const note = await vaultService.restoreFromTrash(trashId);
+      res.json({ note });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/trash', async (req, res, next) => {
+    try {
+      const trashId = req.query.trashId ? String(req.query.trashId) : null;
+      const result = trashId
+        ? await vaultService.deleteTrashItem(trashId)
+        : await vaultService.emptyTrash();
       res.json(result);
     } catch (err) {
       next(err);
@@ -177,12 +235,23 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Create folder
+  // Create / delete folder
   app.post('/api/folders', async (req, res, next) => {
     try {
       const { folderPath } = req.body || {};
       const result = await vaultService.createFolder(folderPath);
       res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/folders', async (req, res, next) => {
+    try {
+      const folderPath = String(req.query.folderPath || req.body?.folderPath || '');
+      if (!folderPath) return res.status(400).json({ error: '缺少文件夹路径' });
+      const result = await vaultService.deleteFolder(folderPath);
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -330,19 +399,71 @@ export async function createApp(options = {}) {
     }
   });
 
+  app.post('/api/ai/chat/stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (obj) => {
+      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    };
+
+    try {
+      const settings = await settingsStore.loadSettings();
+      const { messages, currentNoteId, scope } = req.body || {};
+      await streamChatWithVault({
+        messages,
+        currentNoteId,
+        scope,
+        vaultService,
+        settings,
+        onEvent: sendEvent,
+      });
+    } catch (err) {
+      sendEvent({ type: 'error', error: err.message || 'AI 流式请求失败' });
+    } finally {
+      res.end();
+    }
+  });
+
   app.post('/api/ai/note-action', async (req, res) => {
     try {
       const settings = await settingsStore.loadSettings();
-      const { noteId, action } = req.body || {};
+      const { noteId, action, selectedText } = req.body || {};
       const note = vaultService.getNote(noteId);
       if (!note) {
         return res.status(404).json({ error: '笔记不存在' });
       }
-      const result = await runNoteAiAction({ action, note, vaultService, settings });
+      const result = await runNoteAiAction({ action, note, selectedText, vaultService, settings });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
+  });
+
+  // Generate a standalone Windows Desktop App (.bat) launcher for a specific Space
+  app.get('/api/spaces/launcher', (req, res) => {
+    const spaceId = String(req.query.space || 'all').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, '');
+    const spaceName = String(req.query.name || '知识库').replace(/[<>:"/\\|?*\r\n]/g, '-');
+    const port = Number(process.env.PORT || 3456);
+    const targetUrl = `http://127.0.0.1:${port}/?space=${encodeURIComponent(spaceId)}`;
+    const rootDir = path.resolve(vaultDir, '..');
+    const batLines = [
+      '@echo off',
+      'chcp 65001 >nul',
+      `cd /d "${rootDir}"`,
+      `powershell -NoProfile -Command "if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port ${port} -InformationLevel Quiet -WarningAction SilentlyContinue)) { Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList 'server/index.js' -WorkingDirectory '${rootDir}'; Start-Sleep -Seconds 2 }"`,
+      `where msedge >nul 2>nul && (start "" msedge --app="${targetUrl}") || (where chrome >nul 2>nul && (start "" chrome --app="${targetUrl}") || start "" "${targetUrl}")`,
+      'exit /b 0',
+    ].join('\r\n');
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent(`知屿-${spaceName}独立客户端.bat`)}`
+    );
+    res.send(Buffer.from(batLines, 'utf8'));
   });
 
   // Error handler for API

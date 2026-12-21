@@ -1,6 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookOpen, Loader2, Send, Settings, Sparkles, Trash2 } from 'lucide-react';
-import type { AiChatMessage, AppSettings, NoteSummary } from '../types';
+import type { AiChatMessage, AiSourceRef, AppSettings, NoteSummary } from '../types';
 import { api } from '../api';
 import { MarkdownPreview } from './MarkdownPreview';
 
@@ -13,6 +13,8 @@ interface AiVaultViewProps {
   onSelectTag: (tag: string) => void;
   onOpenSettings: () => void;
 }
+
+const STORAGE_KEY = 'mindvault-ai-chat-history';
 
 const SUGGESTED_QUESTIONS = [
   '我的知识库里有哪些关于卡片盒笔记法和费曼学习法的核心思路？',
@@ -29,10 +31,25 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
   onSelectTag,
   onOpenSettings,
 }) => {
-  const [messages, setMessages] = useState<AiChatMessage[]>([]);
+  const [messages, setMessages] = useState<AiChatMessage[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      return saved ? (JSON.parse(saved) as AiChatMessage[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-30)));
+    } catch {
+      // ignore storage quota
+    }
+  }, [messages]);
 
   const hasRemoteKey = Boolean(settings?.ai?.hasApiKey);
   const isLocalUrl = Boolean(
@@ -51,37 +68,70 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
       content: q,
       timestamp: Date.now(),
     };
+    const assistantId = `a-${Date.now()}`;
+    const placeholderAssistant: AiChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+    };
+
     const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    setMessages([...nextHistory, placeholderAssistant]);
     setInput('');
     setLoading(true);
 
+    let streamedContent = '';
+    let streamedSources: AiSourceRef[] = [];
+    let streamedMode = 'llm';
+    let streamedModel: string | undefined;
+
+    const updateAssistant = (patch: Partial<AiChatMessage>) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m))
+      );
+    };
+
     try {
-      const res = await api.aiChat({
-        messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-        scope: 'vault',
-      });
-      const assistantMsg: AiChatMessage = {
-        id: `a-${Date.now()}`,
-        role: 'assistant',
-        content: res.reply,
-        sources: res.sources,
-        mode: res.mode,
-        model: res.model,
-        timestamp: Date.now(),
-      };
-      setMessages([...nextHistory, assistantMsg]);
-      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
-    } catch (err) {
-      setMessages([
-        ...nextHistory,
+      await api.aiChatStream(
         {
-          id: `err-${Date.now()}`,
-          role: 'assistant',
-          content: `请求失败：${err instanceof Error ? err.message : '未知错误'}`,
-          timestamp: Date.now(),
+          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+          scope: 'vault',
         },
-      ]);
+        {
+          onSources: (sources, mode, model) => {
+            streamedSources = sources;
+            streamedMode = mode;
+            streamedModel = model;
+            updateAssistant({ sources, mode, model });
+          },
+          onDelta: (delta) => {
+            streamedContent += delta;
+            updateAssistant({ content: streamedContent });
+            bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+          },
+          onDone: (mode, model) => {
+            updateAssistant({
+              content: streamedContent,
+              sources: streamedSources,
+              mode: mode || streamedMode,
+              model: model || streamedModel,
+            });
+          },
+          onError: (errMsg) => {
+            updateAssistant({
+              content: streamedContent
+                ? `${streamedContent}\n\n> ⚠️ ${errMsg}`
+                : `请求失败：${errMsg}`,
+            });
+          },
+        }
+      );
+      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+    } catch (err) {
+      updateAssistant({
+        content: `请求失败：${err instanceof Error ? err.message : '未知错误'}`,
+      });
     } finally {
       setLoading(false);
     }
@@ -89,7 +139,6 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
 
   return (
     <div className="h-full flex flex-col">
-      {/* Header */}
       <header className="h-12 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
           <Sparkles className="w-4 h-4 text-violet-500" />
@@ -129,7 +178,6 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
         </div>
       </header>
 
-      {/* Conversation Area */}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6">
         <div className="max-w-3xl mx-auto space-y-5">
           {messages.length === 0 && (
@@ -139,9 +187,9 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                   <Sparkles className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-semibold">向你的整个知识库提问</h3>
+                  <h3 className="text-base font-semibold">向你的整个知识库提问（支持流式回答与引用持久化）</h3>
                   <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
-                    系统会自动在本地 {notes.length} 篇 Markdown 笔记中检索最相关的上下文作为依据。支持接入 OpenAI、DeepSeek、硅基流动、Kimi 或本地 Ollama。即使暂未填写 API Key，也会自动使用本地检索模式列出匹配笔记片段。
+                    系统会自动从本地 {notes.length} 篇 Markdown 笔记中检索最相关的上下文作为回答依据。点击下方引用笔记跳转查看后，对话记录会自动保留不会丢失。
                   </p>
                 </div>
               </div>
@@ -180,14 +228,21 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                   <div className="whitespace-pre-wrap">{msg.content}</div>
                 ) : (
                   <div className="space-y-3">
-                    <MarkdownPreview
-                      content={msg.content}
-                      isDark={isDark}
-                      notes={notes}
-                      onOpenWikiLink={onOpenWikiLink}
-                      onSelectTag={onSelectTag}
-                      className="!text-[14.5px]"
-                    />
+                    {msg.content ? (
+                      <MarkdownPreview
+                        content={msg.content}
+                        isDark={isDark}
+                        notes={notes}
+                        onOpenWikiLink={onOpenWikiLink}
+                        onSelectTag={onSelectTag}
+                        className="!text-[14.5px]"
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-violet-500 py-1">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>正在检索本地知识库并实时生成...</span>
+                      </div>
+                    )}
                     {msg.sources && msg.sources.length > 0 && (
                       <div className="pt-3 border-t border-[var(--border-subtle)]">
                         <div className="text-[11px] font-medium text-[var(--text-muted)] mb-2 flex items-center gap-1.5">
@@ -213,18 +268,10 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
               </div>
             </div>
           ))}
-
-          {loading && (
-            <div className="flex items-center gap-2 text-xs text-violet-500 px-2">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>正在检索本地知识库并生成回答...</span>
-            </div>
-          )}
           <div ref={bottomRef} />
         </div>
       </div>
 
-      {/* Input Bar */}
       <div className="p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] shrink-0">
         <form
           onSubmit={(e) => {
@@ -236,7 +283,7 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="输入问题，基于你的本地笔记库进行提问与总结..."
+            placeholder="输入问题，基于你的本地笔记库进行流式提问与总结..."
             className="flex-1 bg-transparent text-sm focus:outline-none"
           />
           <button

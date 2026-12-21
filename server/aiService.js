@@ -271,7 +271,189 @@ export async function chatWithVault({ messages, currentNoteId, scope = 'vault', 
   };
 }
 
-export async function runNoteAiAction({ action, note, vaultService, settings }) {
+function buildVaultChatPrompt({ messages, currentNoteId, scope, vaultService, settings }) {
+  const lastUserMsg = [...(messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
+  const limit = scope === 'note' ? 1 : 6;
+  const relevantNotes = vaultService.findRelevantNotesForQuery(lastUserMsg, limit, currentNoteId);
+  const sources = relevantNotes.map((n) => ({
+    id: n.id,
+    title: n.title,
+    folder: n.folder,
+    tags: n.tags,
+    excerpt: n.excerpt,
+  }));
+
+  const aiConfig = settings.ai || {};
+  const contextBlocks = relevantNotes.map((n, idx) => {
+    const trimmedBody = n.body.slice(0, 3200);
+    return `### 参考笔记 ${idx + 1}：[[${n.title}]]\n路径：${n.id}\n标签：${n.tags.join(', ') || '无'}\n内容：\n${trimmedBody}`;
+  });
+
+  const systemContent = [
+    aiConfig.systemPrompt ||
+      '你是用户的个人知识库 AI 助手。请基于提供的本地笔记上下文回答问题，并在引用笔记时使用 [[笔记标题]] 格式标注出处。',
+    '',
+    '以下是与用户问题最相关的本地笔记内容：',
+    contextBlocks.join('\n\n---\n\n'),
+  ].join('\n');
+
+  const conversation = (messages || [])
+    .slice(-10)
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m.content || ''),
+    }));
+
+  return { sources, systemContent, conversation, aiConfig };
+}
+
+export async function streamChatWithVault({
+  messages,
+  currentNoteId,
+  scope = 'vault',
+  vaultService,
+  settings,
+  onEvent,
+}) {
+  const { sources, systemContent, conversation, aiConfig } = buildVaultChatPrompt({
+    messages,
+    currentNoteId,
+    scope,
+    vaultService,
+    settings,
+  });
+
+  const hasKey = Boolean(aiConfig.apiKey?.trim()) || isLocalEndpoint(aiConfig.baseUrl);
+  if (!hasKey) {
+    onEvent({ type: 'sources', sources, mode: 'local-retrieval' });
+    const lines = [
+      '你尚未配置远程 AI API Key（或本地 Ollama 地址），已为你自动启用 **本地检索问答模式**，从你的笔记库中匹配到以下最相关内容：',
+      '',
+    ];
+    if (sources.length === 0) {
+      lines.push('暂未在笔记库中匹配到与该问题直接相关的笔记。');
+    } else {
+      for (const s of sources) {
+        lines.push(`- **[[${s.title}]]**（目录：\`${s.folder || '根目录'}\`）`);
+        if (s.excerpt) lines.push(`  > ${s.excerpt}`);
+      }
+    }
+    lines.push('');
+    lines.push('💡 点击左下角 **「设置」→「AI 助手配置」** 填入 API Key（如 Google Gemini / DeepSeek）或本地 Ollama 地址，即可启用实时流式大模型问答。');
+    onEvent({ type: 'delta', text: lines.join('\n') });
+    onEvent({ type: 'done', mode: 'local-retrieval' });
+    return;
+  }
+
+  onEvent({ type: 'sources', sources, mode: 'llm', model: aiConfig.model });
+
+  const allMessages = [{ role: 'system', content: systemContent }, ...conversation];
+  const apiKey = (aiConfig.apiKey || '').trim();
+
+  if (isNativeGeminiEndpoint(aiConfig.baseUrl)) {
+    const base = String(aiConfig.baseUrl || 'https://generativelanguage.googleapis.com/v1beta')
+      .trim()
+      .replace(/\/+$/, '');
+    const model = (aiConfig.model || 'gemini-3.5-flash-lite').replace(/^models\//, '');
+    const endpoint = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+    const contents = conversation.map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemContent }] },
+        contents,
+        generationConfig: { temperature: aiConfig.temperature ?? 0.4 },
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(formatUpstreamError(response.status, errText, 'Gemini 接口'));
+    }
+
+    await consumeSseStream(response.body, (dataStr) => {
+      try {
+        const chunk = JSON.parse(dataStr);
+        const text = (chunk?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+        if (text) onEvent({ type: 'delta', text });
+      } catch {
+        // ignore partial lines
+      }
+    });
+    onEvent({ type: 'done', mode: 'llm', model });
+    return;
+  }
+
+  const endpoint = normalizeChatEndpoint(aiConfig.baseUrl);
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: aiConfig.model || 'gpt-4o-mini',
+      messages: allMessages,
+      temperature: aiConfig.temperature ?? 0.4,
+      stream: true,
+    }),
+    signal: AbortSignal.timeout(60000),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(formatUpstreamError(response.status, errText, 'AI 接口'));
+  }
+
+  await consumeSseStream(response.body, (dataStr) => {
+    if (dataStr === '[DONE]') return;
+    try {
+      const chunk = JSON.parse(dataStr);
+      const delta = chunk?.choices?.[0]?.delta?.content;
+      if (delta) onEvent({ type: 'delta', text: delta });
+    } catch {
+      // ignore keepalives
+    }
+  });
+  onEvent({ type: 'done', mode: 'llm', model: aiConfig.model });
+}
+
+async function consumeSseStream(readableStream, onData) {
+  if (!readableStream) return;
+  const reader = readableStream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('data:')) {
+        const dataStr = trimmed.slice(5).trim();
+        if (dataStr) onData(dataStr);
+      }
+    }
+  }
+  if (buffer.trim().startsWith('data:')) {
+    const dataStr = buffer.trim().slice(5).trim();
+    if (dataStr) onData(dataStr);
+  }
+}
+
+export async function runNoteAiAction({ action, note, selectedText = '', vaultService, settings }) {
   const aiConfig = settings.ai || {};
   const allTitles = Array.from(vaultService.notes.values())
     .filter((n) => n.id !== note.id)
@@ -291,6 +473,8 @@ export async function runNoteAiAction({ action, note, vaultService, settings }) 
 ${note.body.slice(0, 4500)}`,
     polish: `请帮我把这篇笔记润色整理为更清晰、原子化的 Zettelkasten 永久卡片风格 Markdown（保留原有信息与 [[双链]]，优化标题层级与表达清晰度，不要编造事实）：\n\n${note.body.slice(0, 5000)}`,
     flashcards: `请根据以下笔记内容，提炼 3-5 组可用于主动回忆复盘的「问题 -> 答案」问答卡片（使用 Markdown 列表输出）：\n\n标题：${note.title}\n\n${note.body.slice(0, 5000)}`,
+    rewrite_selection: `请直接改写润色以下选中的笔记片段，使其表达更精炼准确（只返回改写后的 Markdown 正文，不要加多余解释或前后引号）：\n\n${String(selectedText).slice(0, 3000)}`,
+    expand_selection: `请顺着以下选中的笔记片段思路，补充展开 1-2 段有深度的说明或举例（只返回可直接替换或接续的 Markdown 内容）：\n\n${String(selectedText).slice(0, 3000)}`,
   };
 
   const prompt = prompts[action];

@@ -3,6 +3,7 @@ client/node_modules/
 client/dist/
 *.tsbuildinfo
 data/
+vault/.trash/
 .DS_Store
 Thumbs.db
 *.log

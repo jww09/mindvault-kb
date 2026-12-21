@@ -2,7 +2,7 @@ export type NoteStatus = 'seed' | 'growing' | 'evergreen' | 'archived';
 export type NoteType = 'note' | 'fleeting' | 'permanent' | 'project' | 'area' | 'resource' | 'daily' | 'moc';
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai';
-export type EditorLayout = 'edit' | 'split' | 'read';
+export type EditorLayout = 'live' | 'split' | 'read';
 
 export interface TaskStats {
   total: number;
@@ -114,8 +114,19 @@ export interface VaultOverview {
     doneTasks: number;
     statusCounts: Record<string, number>;
     categories: CategoryStat[];
+    trashCount?: number;
   };
   randomReview: NoteSummary | null;
+}
+
+export interface TrashItem {
+  trashId: string;
+  trashFileName: string;
+  originalId: string;
+  title: string;
+  folder: string;
+  excerpt: string;
+  deletedAt: string;
 }
 
 export interface SearchResult extends NoteSummary {
@@ -165,6 +176,14 @@ export interface AiSettings {
   systemPrompt: string;
 }
 
+export interface CustomSpace {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  folders: string[];
+}
+
 export interface AppSettings {
   kbName: string;
   kbSubtitle: string;
@@ -172,6 +191,7 @@ export interface AppSettings {
   defaultFolder: string;
   dailyFolder: string;
   dailyTemplate: string;
+  customSpaces?: CustomSpace[];
   ai: AiSettings;
 }
 

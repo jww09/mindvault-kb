@@ -1,27 +1,43 @@
-import { useCallback, useEffect, useState } from 'react';
-import { PanelLeftOpen } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Loader2, PanelLeftOpen } from 'lucide-react';
 import type {
   AppSettings,
+  CustomSpace,
   EditorLayout,
   NoteDetail,
+  NoteSummary,
   ThemeMode,
   VaultOverview,
   ViewMode,
 } from './types';
 import { api } from './api';
+import { resolveAllSpaces } from './spaces';
+import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard } from './components/HomeDashboard';
 import { NoteWorkspace } from './components/NoteWorkspace';
-import { GraphView } from './components/GraphView';
-import { AiVaultView } from './components/AiVaultView';
 import { CommandPalette } from './components/CommandPalette';
 import {
   CreateFolderModal,
   CreateNoteModal,
+  CreateSpaceModal,
   ImportModal,
   RenameMoveModal,
   SettingsModal,
+  TrashModal,
 } from './components/Modals';
+
+const GraphView = lazy(() =>
+  import('./components/GraphView').then((m) => ({ default: m.GraphView }))
+);
+const AiVaultView = lazy(() =>
+  import('./components/AiVaultView').then((m) => ({ default: m.AiVaultView }))
+);
+
+interface NoteTab {
+  id: string;
+  title: string;
+}
 
 export default function App() {
   const [overview, setOverview] = useState<VaultOverview | null>(null);
@@ -30,11 +46,27 @@ export default function App() {
     window.matchMedia('(prefers-color-scheme: dark)').matches
   );
 
+  // Space & Standalone Client URL support (?space=projects&standalone=1)
+  const [activeSpaceId, setActiveSpaceId] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('space') || 'all';
+  });
+  const isStandaloneWindow = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('standalone') === '1';
+  }, []);
+
   const [activeView, setActiveView] = useState<ViewMode>('dashboard');
   const [activeNote, setActiveNote] = useState<NoteDetail | null>(null);
-  const [editorLayout, setEditorLayout] = useState<EditorLayout>('split');
+  const [editorLayout, setEditorLayout] = useState<EditorLayout>('live');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+
+  // Open Tabs & Navigation History
+  const [openTabs, setOpenTabs] = useState<NoteTab[]>([]);
+  const [historyStack, setHistoryStack] = useState<string[]>([]);
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
 
   // Modals
   const [commandOpen, setCommandOpen] = useState(false);
@@ -45,6 +77,8 @@ export default function App() {
   }>({ open: false });
   const [renameOpen, setRenameOpen] = useState(false);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
+  const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -60,7 +94,6 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Listen to system dark mode preference
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
@@ -75,20 +108,34 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
+  const allSpaces = useMemo(
+    () => resolveAllSpaces(settings?.customSpaces || []),
+    [settings?.customSpaces]
+  );
+
+  const activeSpace = useMemo(
+    () => allSpaces.find((s) => s.id === activeSpaceId) || allSpaces[0],
+    [allSpaces, activeSpaceId]
+  );
+
+  useEffect(() => {
+    const baseName = settings?.kbName || '知屿 · MindVault';
+    document.title =
+      activeSpace.id !== 'all' ? `${activeSpace.name} · ${baseName}` : baseName;
+  }, [activeSpace, settings?.kbName]);
+
   const refreshOverview = useCallback(async () => {
     const data = await api.getOverview();
     setOverview(data);
     return data;
   }, []);
 
-  // Initial load & SSE subscription
   useEffect(() => {
     void (async () => {
       try {
         const [ov, st] = await Promise.all([api.getOverview(), api.getSettings()]);
         setOverview(ov);
         setSettings(st);
-        document.title = st.kbName || '知屿 · MindVault';
       } catch (err) {
         showToast(err instanceof Error ? err.message : '加载知识库失败');
       }
@@ -108,37 +155,86 @@ export default function App() {
     return unsubscribe;
   }, [refreshOverview, showToast]);
 
+  const registerNoteInTabsAndHistory = useCallback(
+    (detail: NoteDetail, pushHistory = true) => {
+      setOpenTabs((prev) => {
+        const exists = prev.some((t) => t.id === detail.id);
+        if (exists) {
+          return prev.map((t) => (t.id === detail.id ? { id: detail.id, title: detail.title } : t));
+        }
+        return [...prev.slice(-5), { id: detail.id, title: detail.title }];
+      });
+      if (pushHistory) {
+        setHistoryStack((prev) => {
+          const sliced = prev.slice(0, historyIdx + 1);
+          if (sliced[sliced.length - 1] === detail.id) return sliced;
+          const next = [...sliced, detail.id];
+          setHistoryIdx(next.length - 1);
+          return next;
+        });
+      }
+    },
+    [historyIdx]
+  );
+
+  const openNoteById = useCallback(
+    async (id: string, pushHistory = true) => {
+      try {
+        const detail = await api.getNote(id);
+        setActiveNote(detail);
+        setActiveView('note');
+        registerNoteInTabsAndHistory(detail, pushHistory);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打开笔记失败');
+      }
+    },
+    [registerNoteInTabsAndHistory, showToast]
+  );
+
+  const canGoBack = historyIdx > 0;
+  const canGoForward = historyIdx >= 0 && historyIdx < historyStack.length - 1;
+
+  const handleGoBack = useCallback(() => {
+    if (!canGoBack) return;
+    const nextIdx = historyIdx - 1;
+    setHistoryIdx(nextIdx);
+    void openNoteById(historyStack[nextIdx], false);
+  }, [canGoBack, historyIdx, historyStack, openNoteById]);
+
+  const handleGoForward = useCallback(() => {
+    if (!canGoForward) return;
+    const nextIdx = historyIdx + 1;
+    setHistoryIdx(nextIdx);
+    void openNoteById(historyStack[nextIdx], false);
+  }, [canGoForward, historyIdx, historyStack, openNoteById]);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandOpen((o) => !o);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
         if (activeView === 'note') {
           e.preventDefault();
           setEditorLayout((prev) =>
-            prev === 'split' ? 'read' : prev === 'read' ? 'edit' : 'split'
+            prev === 'live' ? 'split' : prev === 'split' ? 'read' : 'live'
           );
         }
+      } else if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleGoBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleGoForward();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView]);
-
-  const openNoteById = useCallback(
-    async (id: string) => {
-      try {
-        const detail = await api.getNote(id);
-        setActiveNote(detail);
-        setActiveView('note');
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '打开笔记失败');
-      }
-    },
-    [showToast]
-  );
+  }, [activeView, handleGoBack, handleGoForward]);
 
   const handleOpenWikiLink = useCallback(
     async (target: string) => {
@@ -156,11 +252,10 @@ export default function App() {
         return;
       }
 
-      // Create missing note seamlessly
       const titleOnly = target.split('/').pop() || target;
       const folder = target.includes('/')
         ? target.split('/').slice(0, -1).join('/')
-        : settings?.defaultFolder || '00-Inbox-灵感收件箱';
+        : activeSpace.defaultFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱';
       try {
         const created = await api.createNote({
           folder,
@@ -170,12 +265,21 @@ export default function App() {
         await refreshOverview();
         setActiveNote(created);
         setActiveView('note');
+        registerNoteInTabsAndHistory(created, true);
         showToast(`已创建并打开双链笔记：${created.title}`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '创建双链笔记失败');
       }
     },
-    [overview?.notes, openNoteById, refreshOverview, settings?.defaultFolder, showToast]
+    [
+      overview?.notes,
+      openNoteById,
+      activeSpace.defaultFolder,
+      settings?.defaultFolder,
+      refreshOverview,
+      registerNoteInTabsAndHistory,
+      showToast,
+    ]
   );
 
   const handleOpenDailyNote = useCallback(async () => {
@@ -184,14 +288,15 @@ export default function App() {
       await refreshOverview();
       setActiveNote(res.note);
       setActiveView('note');
+      registerNoteInTabsAndHistory(res.note, true);
       if (res.created) showToast('已为你创建今日日记模板');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '打开今日日记失败');
     }
-  }, [refreshOverview, showToast]);
+  }, [refreshOverview, registerNoteInTabsAndHistory, showToast]);
 
   const handleQuickCapture = useCallback(
-    async (text: string) => {
+    async (text: string, targetFolder?: string) => {
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
       const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
@@ -201,12 +306,12 @@ export default function App() {
       const title = firstLine || `闪念-${stamp.replace(/[: ]/g, '-')}`;
 
       const created = await api.createNote({
-        folder: settings?.defaultFolder || '00-Inbox-灵感收件箱',
+        folder: targetFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
         title,
         content: `---\ntitle: "${title.replace(/"/g, '\\"')}"\ntype: fleeting\nstatus: seed\ntags:\n  - 闪念\ncreated: "${stamp.slice(0, 10)}"\nupdated: "${stamp.slice(0, 10)}"\n---\n\n# ${title}\n\n${text}\n`,
       });
       await refreshOverview();
-      showToast(`已存入收件箱：${created.title}`);
+      showToast(`已记录：${created.title}`);
     },
     [refreshOverview, settings?.defaultFolder, showToast]
   );
@@ -216,14 +321,107 @@ export default function App() {
       try {
         await api.deleteNote(id);
         await refreshOverview();
-        setActiveNote(null);
-        setActiveView('dashboard');
-        showToast('笔记已删除');
+        setOpenTabs((prev) => prev.filter((t) => t.id !== id));
+        if (activeNote?.id === id) {
+          setActiveNote(null);
+          setActiveView('dashboard');
+        }
+        showToast('已移至回收站（可随时恢复）');
       } catch (err) {
         showToast(err instanceof Error ? err.message : '删除失败');
       }
     },
-    [refreshOverview, showToast]
+    [activeNote?.id, refreshOverview, showToast]
+  );
+
+  const handleDuplicateNote = useCallback(
+    async (id: string) => {
+      try {
+        const copy = await api.duplicateNote(id);
+        await refreshOverview();
+        setActiveNote(copy);
+        setActiveView('note');
+        registerNoteInTabsAndHistory(copy, true);
+        showToast(`已创建副本：${copy.title}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '复制失败');
+      }
+    },
+    [refreshOverview, registerNoteInTabsAndHistory, showToast]
+  );
+
+  const handleTogglePinNote = useCallback(
+    async (note: NoteSummary) => {
+      try {
+        const full = await api.getNote(note.id);
+        const updated = await api.updateNote({
+          id: note.id,
+          frontmatter: { ...full.frontmatter, pinned: !note.pinned },
+          body: full.body,
+        });
+        if (activeNote?.id === note.id) setActiveNote(updated);
+        await refreshOverview();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '操作失败');
+      }
+    },
+    [activeNote?.id, refreshOverview, showToast]
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      setOpenTabs((prev) => {
+        const next = prev.filter((t) => t.id !== tabId);
+        if (activeNote?.id === tabId && next.length > 0) {
+          void openNoteById(next[next.length - 1].id);
+        }
+        return next;
+      });
+    },
+    [activeNote?.id, openNoteById]
+  );
+
+  const handleSelectSpace = useCallback(
+    (spaceId: string) => {
+      setActiveSpaceId(spaceId);
+      setSidebarCollapsed(false);
+      setFocusMode(false);
+      if (activeView === 'graph' || activeView === 'ai') {
+        setActiveView('dashboard');
+      }
+    },
+    [activeView]
+  );
+
+  const handleCreateCustomSpace = useCallback(
+    async (space: CustomSpace, openInNewWindow: boolean) => {
+      const nextCustom = [...(settings?.customSpaces || []), space];
+      const saved = await api.saveSettings({ customSpaces: nextCustom });
+      setSettings(saved);
+      await refreshOverview();
+      setActiveSpaceId(space.id);
+      setActiveView('dashboard');
+      showToast(`已创建专属空间：${space.name}`);
+      if (openInNewWindow) {
+        window.open(
+          `/?space=${encodeURIComponent(space.id)}&standalone=1`,
+          `mindvault_${space.id}`,
+          'popup=yes,width=1260,height=820'
+        );
+      }
+    },
+    [refreshOverview, settings?.customSpaces, showToast]
+  );
+
+  const handleDeleteCustomSpace = useCallback(
+    async (spaceId: string) => {
+      const nextCustom = (settings?.customSpaces || []).filter((s) => s.id !== spaceId);
+      const saved = await api.saveSettings({ customSpaces: nextCustom });
+      setSettings(saved);
+      setActiveSpaceId('all');
+      showToast('已移除空间视图（原文件夹与笔记均完整保留）');
+    },
+    [settings?.customSpaces, showToast]
   );
 
   const handleToggleTheme = useCallback(async () => {
@@ -238,19 +436,37 @@ export default function App() {
 
   const kbName = settings?.kbName || '知屿 · MindVault';
   const kbSubtitle = settings?.kbSubtitle || '你的本地个人第二大脑';
+  const showSidebar = !sidebarCollapsed && !focusMode;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[var(--bg-app)] text-[var(--text-primary)]">
-      {/* Left Navigation Sidebar */}
-      {!sidebarCollapsed && (
+      {/* Slim Left Space Rail (hidden in focusMode or standalone dedicated space) */}
+      {!focusMode && !isStandaloneWindow && (
+        <SpaceRail
+          spaces={allSpaces}
+          activeSpaceId={activeSpaceId}
+          activeView={activeView}
+          trashCount={overview?.stats.trashCount ?? 0}
+          isDark={isDark}
+          onSelectSpace={handleSelectSpace}
+          onOpenCreateSpace={() => setCreateSpaceOpen(true)}
+          onChangeView={setActiveView}
+          onOpenTrash={() => setTrashOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onToggleTheme={() => void handleToggleTheme()}
+        />
+      )}
+
+      {/* Focused Space Sidebar */}
+      {showSidebar && (
         <LeftSidebar
           overview={overview}
-          kbName={kbName}
+          activeSpace={activeSpace}
+          allSpaces={allSpaces}
           activeView={activeView}
           activeNoteId={activeNote?.id || null}
           selectedTag={selectedTag}
-          theme={themeMode}
-          isDark={isDark}
+          onSelectSpace={handleSelectSpace}
           onChangeView={setActiveView}
           onSelectNote={(id) => void openNoteById(id)}
           onSelectTag={(tag) => setSelectedTag(tag)}
@@ -258,25 +474,30 @@ export default function App() {
           onOpenCreateNote={(folder) =>
             setCreateNoteState({
               open: true,
-              folder: folder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
+              folder: folder || activeSpace.defaultFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
             })
           }
           onOpenCreateFolder={() => setCreateFolderOpen(true)}
           onOpenDailyNote={() => void handleOpenDailyNote()}
           onOpenImport={() => setImportOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onToggleTheme={() => void handleToggleTheme()}
+          onDuplicateNote={(id) => void handleDuplicateNote(id)}
+          onDeleteNote={(id) => void handleDeleteNote(id)}
+          onTogglePinNote={(note) => void handleTogglePinNote(note)}
+          onDeleteCustomSpace={(id) => void handleDeleteCustomSpace(id)}
           onCollapse={() => setSidebarCollapsed(true)}
         />
       )}
 
       {/* Main Content Workspace */}
       <main className="relative flex-1 min-w-0 h-full overflow-hidden">
-        {sidebarCollapsed && (
+        {!showSidebar && (
           <button
             type="button"
-            onClick={() => setSidebarCollapsed(false)}
-            title="展开侧边栏"
+            onClick={() => {
+              setFocusMode(false);
+              setSidebarCollapsed(false);
+            }}
+            title="展开侧边栏 (Ctrl+\)"
             className="fixed left-3 bottom-3 z-30 p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] shadow-md hover:bg-[var(--bg-hover)] cursor-pointer"
           >
             <PanelLeftOpen className="w-4 h-4" />
@@ -286,14 +507,16 @@ export default function App() {
         {activeView === 'dashboard' && (
           <HomeDashboard
             overview={overview}
+            activeSpace={activeSpace}
             kbName={kbName}
             kbSubtitle={kbSubtitle}
             onQuickCapture={handleQuickCapture}
             onSelectNote={(id) => void openNoteById(id)}
+            onSelectSpace={handleSelectSpace}
             onOpenCreateNote={(folder, templateId) =>
               setCreateNoteState({
                 open: true,
-                folder: folder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
+                folder: folder || activeSpace.defaultFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
                 templateId,
               })
             }
@@ -307,46 +530,80 @@ export default function App() {
           <NoteWorkspace
             note={activeNote}
             notes={overview?.notes || []}
+            openTabs={openTabs}
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            focusMode={focusMode}
             isDark={isDark}
             layout={editorLayout}
             onChangeLayout={setEditorLayout}
+            onToggleFocusMode={() => setFocusMode((f) => !f)}
+            onGoBack={handleGoBack}
+            onGoForward={handleGoForward}
+            onCloseTab={handleCloseTab}
             onNoteUpdated={(updated) => {
               setActiveNote(updated);
+              setOpenTabs((prev) =>
+                prev.map((t) => (t.id === updated.id ? { id: updated.id, title: updated.title } : t))
+              );
               void refreshOverview();
             }}
             onOpenNote={(id) => void openNoteById(id)}
             onOpenWikiLink={(target) => void handleOpenWikiLink(target)}
             onSelectTag={(tag) => {
+              setActiveSpaceId('all');
               setSelectedTag(tag);
               setSidebarCollapsed(false);
+              setFocusMode(false);
             }}
             onOpenRenameModal={() => setRenameOpen(true)}
+            onDuplicateNote={(id) => void handleDuplicateNote(id)}
             onDeleteNote={(id) => void handleDeleteNote(id)}
             onToast={showToast}
           />
         )}
 
         {activeView === 'graph' && (
-          <GraphView
-            isDark={isDark}
-            onOpenNote={(id) => void openNoteById(id)}
-            onCreateMissingNote={(title) => void handleOpenWikiLink(title)}
-          />
+          <Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>正在加载知识图谱引擎...</span>
+              </div>
+            }
+          >
+            <GraphView
+              isDark={isDark}
+              onOpenNote={(id) => void openNoteById(id)}
+              onCreateMissingNote={(title) => void handleOpenWikiLink(title)}
+            />
+          </Suspense>
         )}
 
         {activeView === 'ai' && (
-          <AiVaultView
-            isDark={isDark}
-            notes={overview?.notes || []}
-            settings={settings}
-            onOpenNote={(id) => void openNoteById(id)}
-            onOpenWikiLink={(target) => void handleOpenWikiLink(target)}
-            onSelectTag={(tag) => {
-              setSelectedTag(tag);
-              setSidebarCollapsed(false);
-            }}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
+          <Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>正在加载 AI 知识库助手...</span>
+              </div>
+            }
+          >
+            <AiVaultView
+              isDark={isDark}
+              notes={overview?.notes || []}
+              settings={settings}
+              onOpenNote={(id) => void openNoteById(id)}
+              onOpenWikiLink={(target) => void handleOpenWikiLink(target)}
+              onSelectTag={(tag) => {
+                setActiveSpaceId('all');
+                setSelectedTag(tag);
+                setSidebarCollapsed(false);
+                setFocusMode(false);
+              }}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -360,7 +617,7 @@ export default function App() {
         onOpenCreateNote={() =>
           setCreateNoteState({
             open: true,
-            folder: settings?.defaultFolder || '00-Inbox-灵感收件箱',
+            folder: activeSpace.defaultFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
           })
         }
         onOpenDailyNote={() => void handleOpenDailyNote()}
@@ -371,13 +628,14 @@ export default function App() {
         open={createNoteState.open}
         folders={overview?.folders || []}
         templates={overview?.templates || []}
-        defaultFolder={createNoteState.folder || '00-Inbox-灵感收件箱'}
+        defaultFolder={createNoteState.folder || activeSpace.defaultFolder || '00-Inbox-灵感收件箱'}
         defaultTemplateId={createNoteState.templateId}
         onClose={() => setCreateNoteState({ open: false })}
         onCreated={(created) => {
           void refreshOverview();
           setActiveNote(created);
           setActiveView('note');
+          registerNoteInTabsAndHistory(created, true);
           showToast(`已创建笔记：${created.title}`);
         }}
       />
@@ -389,6 +647,7 @@ export default function App() {
         onClose={() => setRenameOpen(false)}
         onRenamed={(updated, updatedLinksCount) => {
           setActiveNote(updated);
+          registerNoteInTabsAndHistory(updated, false);
           void refreshOverview();
           showToast(
             updatedLinksCount > 0
@@ -407,6 +666,24 @@ export default function App() {
         }}
       />
 
+      <CreateSpaceModal
+        open={createSpaceOpen}
+        onClose={() => setCreateSpaceOpen(false)}
+        onCreateSpace={handleCreateCustomSpace}
+      />
+
+      <TrashModal
+        open={trashOpen}
+        onClose={() => setTrashOpen(false)}
+        onRestored={(note) => {
+          setActiveNote(note);
+          setActiveView('note');
+          registerNoteInTabsAndHistory(note, true);
+          showToast(`已恢复笔记：${note.title}`);
+        }}
+        onChanged={() => void refreshOverview()}
+      />
+
       <ImportModal
         open={importOpen}
         folders={overview?.folders || []}
@@ -423,12 +700,10 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onSaved={(next) => {
           setSettings(next);
-          document.title = next.kbName || '知屿 · MindVault';
           showToast('设置已保存');
         }}
       />
 
-      {/* Toast Notification */}
       {toast && (
         <div className="fixed right-5 bottom-5 z-50 px-4 py-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-primary)] shadow-xl">
           {toast}
