@@ -4,35 +4,65 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg-app: #ffffff;
-  --bg-sidebar: #f7f8fa;
-  --bg-elevated: #ffffff;
-  --bg-muted: #f1f3f5;
-  --bg-hover: #eceff3;
-  --border-subtle: #e5e7eb;
-  --border-strong: #d1d5db;
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.1);
-  --code-bg: #f6f8fa;
+  /* East Blue Nautical Chart (Warm Parchment Light Theme) */
+  --bg-app: #fcfaf4;
+  --bg-sidebar: #f4ede0;
+  --bg-elevated: #fffdf8;
+  --bg-muted: #efe6d5;
+  --bg-hover: #e6d9c2;
+  --border-subtle: #e2d5be;
+  --border-strong: #c8b592;
+  --text-primary: #18263b;
+  --text-secondary: #3b4d68;
+  --text-muted: #6c727f;
+  --accent: #c8372d; /* Straw Hat Crimson */
+  --accent-soft: rgba(200, 55, 45, 0.1);
+  --gold: #b88212;
+  --gold-soft: rgba(217, 155, 22, 0.14);
+  --ocean: #0284c7;
+  --code-bg: #f3ecdd;
 }
 
 .dark {
-  --bg-app: #111318;
-  --bg-sidebar: #161920;
-  --bg-elevated: #1b1f27;
-  --bg-muted: #222732;
-  --bg-hover: #282e3b;
-  --border-subtle: #262b36;
-  --border-strong: #374151;
-  --text-primary: #f3f4f6;
+  /* New World Night Sea (Deep Midnight Ocean Dark Theme) */
+  --bg-app: #0b1422;
+  --bg-sidebar: #0f1b2e;
+  --bg-elevated: #142338;
+  --bg-muted: #1a2d47;
+  --bg-hover: #213756;
+  --border-subtle: #203450;
+  --border-strong: #324e76;
+  --text-primary: #f3efe6;
   --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
-  --accent: #60a5fa;
-  --accent-soft: rgba(96, 165, 250, 0.14);
-  --code-bg: #161b22;
+  --text-muted: #8ea0ba;
+  --accent: #f0b429; /* Grand Line Gold */
+  --accent-soft: rgba(240, 180, 41, 0.15);
+  --gold: #f5c451;
+  --gold-soft: rgba(245, 196, 81, 0.16);
+  --ocean: #38bdf8;
+  --code-bg: #101d31;
+}
+
+/* Subtle nautical chart dot grid for dashboard */
+.op-chart-bg {
+  background-image: radial-gradient(rgba(184, 130, 18, 0.1) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.dark .op-chart-bg {
+  background-image: radial-gradient(rgba(240, 180, 41, 0.08) 1px, transparent 1px);
+  background-size: 26px 26px;
+}
+
+/* Tasteful WANTED Poster Card */
+.op-wanted-card {
+  background: linear-gradient(155deg, #fbf3df 0%, #f1e2bf 100%);
+  border: 2px solid #8c6a3e;
+  box-shadow: 0 6px 20px rgba(120, 82, 34, 0.12), inset 0 0 0 3px #fbf3df, inset 0 0 0 4px #b89866;
+}
+.dark .op-wanted-card {
+  background: linear-gradient(155deg, #16263f 0%, #101d31 100%);
+  border: 2px solid #a1792a;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), inset 0 0 0 3px #142338, inset 0 0 0 4px rgba(240, 180, 41, 0.45);
 }
 
 html,

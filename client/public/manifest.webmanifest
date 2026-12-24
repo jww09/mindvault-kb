@@ -1,11 +1,11 @@
 {
-  "name": "知屿 · MindVault 个人知识库",
-  "short_name": "知屿 MindVault",
-  "description": "本地 Markdown 驱动的个人第二大脑与多空间知识工作台",
+  "name": "伟大航路 · 个人工作与技能库",
+  "short_name": "伟大航路",
+  "description": "海贼王主题的本地个人工作项目、悬赏问题排障与霸气技能沉淀库",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
-  "theme_color": "#2563eb",
+  "background_color": "#fcfaf4",
+  "theme_color": "#c8372d",
   "icons": [
     {
       "src": "/icon.svg",

@@ -6,6 +6,7 @@ import type {
   SearchResult,
   TrashItem,
   VaultOverview,
+  WeeklyReportResult,
 } from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -76,6 +77,18 @@ export const api = {
     requestJson<{ updated: boolean; sourceId: string }>('/api/notes/link-mention', {
       method: 'POST',
       body: JSON.stringify({ sourceId, targetTitle }),
+    }),
+
+  promoteIssueToSkill: (issueId: string) =>
+    requestJson<{ skillNote: NoteDetail }>('/api/issues/promote-skill', {
+      method: 'POST',
+      body: JSON.stringify({ issueId }),
+    }),
+
+  generateWeeklyReport: (payload: { days?: number; useAi?: boolean }) =>
+    requestJson<WeeklyReportResult>('/api/reports/weekly', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   listTrash: () => requestJson<{ items: TrashItem[] }>('/api/trash'),

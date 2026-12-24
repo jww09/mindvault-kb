@@ -12,14 +12,34 @@ const IGNORED_DIRS = new Set(['_assets', '.trash', '.git', 'node_modules']);
 const TEMPLATE_DIR = '_templates';
 
 const PARA_LABELS = {
-  '00-Inbox-灵感收件箱': { label: '灵感收件箱', short: 'Inbox', color: '#f59e0b' },
-  '01-Projects-当前项目': { label: '当前项目', short: 'Projects', color: '#3b82f6' },
+  '00-Inbox-灵感收件箱': { label: '电话虫速记', short: 'Inbox', color: '#f59e0b' },
+  '01-Projects-当前项目': { label: '航路项目', short: 'Projects', color: '#0284c7' },
+  '07-Issues-悬赏问题': { label: '悬赏问题', short: 'Issues', color: '#dc2626' },
+  '08-Skills-技能沉淀': { label: '恶魔果实·技能', short: 'Skills', color: '#7c3aed' },
+  '03-Resources-知识资源': { label: '航海手册·资源', short: 'Resources', color: '#8b5cf6' },
   '02-Areas-长期领域': { label: '长期领域', short: 'Areas', color: '#10b981' },
-  '03-Resources-知识资源': { label: '知识资源', short: 'Resources', color: '#8b5cf6' },
-  '04-Zettelkasten-永久卡片': { label: '永久卡片', short: 'Zettelkasten', color: '#ec4899' },
-  '05-Daily-日记复盘': { label: '日记复盘', short: 'Daily', color: '#06b6d4' },
-  '06-Archives-归档库': { label: '归档库', short: 'Archives', color: '#6b7280' },
+  '04-Zettelkasten-永久卡片': { label: '历史正文·复盘', short: 'Poneglyph', color: '#d97706' },
+  '05-Daily-日记复盘': { label: '航海日志', short: 'Logbook', color: '#0891b2' },
+  '06-Archives-归档库': { label: '藏宝箱·归档', short: 'Archives', color: '#64748b' },
 };
+
+const ISSUE_BOUNTY_MAP = {
+  P0: 1_000_000_000,
+  P1: 300_000_000,
+  P2: 100_000_000,
+  P3: 30_000_000,
+};
+
+const BOUNTY_RANKS = [
+  { min: 0, title: '东海见习船员', nextAt: 50_000_000, color: '#64748b' },
+  { min: 50_000_000, title: '东海悬赏新秀', nextAt: 100_000_000, color: '#0284c7' },
+  { min: 100_000_000, title: '极恶世代 · 超新星', nextAt: 300_000_000, color: '#10b981' },
+  { min: 300_000_000, title: '新世界船长', nextAt: 700_000_000, color: '#f59e0b' },
+  { min: 700_000_000, title: '王下七武海级', nextAt: 1_500_000_000, color: '#8b5cf6' },
+  { min: 1_500_000_000, title: '四皇皇副级', nextAt: 3_000_000_000, color: '#ec4899' },
+  { min: 3_000_000_000, title: '新世界四皇', nextAt: 5_000_000_000, color: '#dc2626' },
+  { min: 5_000_000_000, title: '海贼王 · 拉夫德鲁', nextAt: 5_600_000_000, color: '#ca8a04' },
+];
 
 export function toPosix(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -263,6 +283,12 @@ export class VaultService {
       taskStats: note.taskStats,
       backlinkCount,
       outgoingCount,
+      priority: note.priority,
+      project: note.project,
+      issueStatus: note.issueStatus,
+      skillLevel: note.skillLevel,
+      due: note.due,
+      outcome: note.outcome,
     };
   }
 
@@ -295,18 +321,83 @@ export class VaultService {
     }));
 
     const statusCounts = { seed: 0, growing: 0, evergreen: 0, archived: 0 };
+    const workStats = {
+      activeProjects: 0,
+      completedProjects: 0,
+      openIssues: 0,
+      investigatingIssues: 0,
+      resolvedIssues: 0,
+      skillsCount: 0,
+      skillLevelCounts: { kenbun: 0, buso: 0, haoshoku: 0 },
+      projectsList: [],
+    };
+    const projectNameSet = new Set();
     let totalTasks = 0;
     let doneTasks = 0;
     let totalLinks = 0;
+    let bountyAmount = 10_000_000; // Initial crew bounty
 
     for (const n of notes) {
       if (n.status in statusCounts) statusCounts[n.status] += 1;
       totalTasks += n.taskStats.total;
       doneTasks += n.taskStats.done;
       totalLinks += n.outgoingCount;
+      bountyAmount += n.taskStats.done * 5_000_000;
+
+      const isProject = n.type === 'project' || n.topCategory === '01-Projects-当前项目';
+      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
+      const isSkill =
+        n.type === 'skill' ||
+        n.topCategory === '08-Skills-技能沉淀' ||
+        n.topCategory === '03-Resources-知识资源';
+
+      if (isProject) {
+        projectNameSet.add(n.title);
+        if (n.status === 'evergreen' || n.status === 'archived') {
+          workStats.completedProjects += 1;
+          bountyAmount += 150_000_000;
+        } else {
+          workStats.activeProjects += 1;
+          bountyAmount += 50_000_000;
+        }
+      }
+      if (n.project) projectNameSet.add(n.project);
+
+      if (isIssue) {
+        const iStatus = n.issueStatus || (n.status === 'evergreen' || n.status === 'archived' ? 'resolved' : 'open');
+        if (iStatus === 'resolved' || iStatus === 'archived') {
+          workStats.resolvedIssues += 1;
+          bountyAmount += ISSUE_BOUNTY_MAP[n.priority || 'P2'] || 100_000_000;
+        } else if (iStatus === 'investigating') {
+          workStats.investigatingIssues += 1;
+          bountyAmount += 20_000_000;
+        } else {
+          workStats.openIssues += 1;
+        }
+      }
+
+      if (isSkill) {
+        workStats.skillsCount += 1;
+        const lvl = n.skillLevel || (n.status === 'evergreen' ? 'haoshoku' : n.status === 'growing' ? 'buso' : 'kenbun');
+        if (lvl in workStats.skillLevelCounts) workStats.skillLevelCounts[lvl] += 1;
+        if (lvl === 'haoshoku') bountyAmount += 200_000_000;
+        else if (lvl === 'buso') bountyAmount += 80_000_000;
+        else bountyAmount += 30_000_000;
+      } else if (!isProject && !isIssue) {
+        bountyAmount += 15_000_000;
+      }
     }
 
-    const evergreenPool = notes.filter((n) => n.status === 'evergreen' || n.type === 'permanent');
+    workStats.projectsList = Array.from(projectNameSet).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+
+    let rank = BOUNTY_RANKS[0];
+    for (const r of BOUNTY_RANKS) {
+      if (bountyAmount >= r.min) rank = r;
+    }
+
+    const evergreenPool = notes.filter(
+      (n) => n.type === 'skill' || n.status === 'evergreen' || n.type === 'permanent'
+    );
     const reviewPool = evergreenPool.length > 0 ? evergreenPool : notes;
     const randomReview =
       reviewPool.length > 0 ? reviewPool[Math.floor(Math.random() * reviewPool.length)] : null;
@@ -325,6 +416,14 @@ export class VaultService {
         statusCounts,
         categories,
         trashCount: this.trashCount,
+        workStats,
+        bounty: {
+          amount: bountyAmount,
+          rankTitle: rank.title,
+          rankColor: rank.color,
+          currentMin: rank.min,
+          nextAt: rank.nextAt,
+        },
       },
       randomReview,
     };
@@ -377,6 +476,29 @@ export class VaultService {
       relatedNotes.sort((a, b) => b.sharedTags.length - a.sharedTags.length);
     }
 
+    // Issues linked to this project (either via frontmatter `project` or matching title)
+    const linkedIssues = [];
+    if (note.type === 'project' || note.topCategory === '01-Projects-当前项目') {
+      const myTitleLower = note.title.toLowerCase();
+      for (const other of this.notes.values()) {
+        if (other.id === note.id) continue;
+        const isIssue = other.type === 'issue' || other.topCategory === '07-Issues-悬赏问题';
+        if (!isIssue) continue;
+        const matchesProject =
+          (other.project && other.project.toLowerCase() === myTitleLower) ||
+          other.outgoingLinks.some((l) => l.targetId === note.id);
+        if (matchesProject) {
+          linkedIssues.push({
+            id: other.id,
+            title: other.title,
+            priority: other.priority || 'P2',
+            issueStatus: other.issueStatus || 'open',
+            updated: other.updated || other.mtimeIso.slice(0, 10),
+          });
+        }
+      }
+    }
+
     return {
       ...this.toSummary(note),
       frontmatter: note.frontmatter,
@@ -385,6 +507,7 @@ export class VaultService {
       headings: note.headings,
       outgoingLinks: note.outgoingLinks,
       backlinks,
+      linkedIssues,
       unlinkedMentions: unlinkedMentions.slice(0, 8),
       relatedNotes: relatedNotes.slice(0, 8),
     };
@@ -613,6 +736,165 @@ export class VaultService {
     await fs.writeFile(absSource, updatedRaw, 'utf8');
     await this.rebuildIndex();
     return { updated: true, sourceId: cleanSource };
+  }
+
+  async promoteIssueToSkill(issueId) {
+    const cleanId = toPosix(issueId);
+    const issue = this.notes.get(cleanId);
+    if (!issue) {
+      throw new Error(`问题笔记不存在: ${cleanId}`);
+    }
+    const today = formatLocalDate();
+    const skillTitle = `${issue.title}-经验沉淀`;
+    const skillTags = Array.from(new Set([...(issue.tags || []), '技能沉淀', '实战经验']));
+    const body = `\n# ${skillTitle}\n\n> [!TIP] 来源悬赏问题\n> 由工作问题 [[${issue.title}]] 实战解决后提炼沉淀${issue.project ? `（所属项目：${issue.project}）` : ''}。\n\n## 一、核心原理与适用场景\n\n- **触发场景**：\n- **本质原因**：\n\n## 二、可复用解决方案 / SOP\n\n${issue.outcome ? `> 核心结论：${issue.outcome}\n\n` : ''}1. \n2. \n\n## 三、常用命令与代码片段\n\n\`\`\`bash\n# 粘贴可复用的排查命令或修复模板\n\`\`\`\n\n## 四、避坑检查清单\n\n- [ ] 下次同类场景先排查的关键点\n\n## 关联记录\n\n- 原始问题：[[${issue.title}]]\n${issue.project ? `- 关联项目：[[${issue.project}]]\n` : ''}`;
+
+    const skillNote = await this.createNote({
+      folder: '08-Skills-技能沉淀',
+      title: skillTitle,
+      content: serializeNoteDocument(
+        {
+          title: skillTitle,
+          type: 'skill',
+          status: 'growing',
+          skillLevel: 'buso',
+          project: issue.project || undefined,
+          tags: skillTags,
+          created: today,
+          updated: today,
+        },
+        body
+      ),
+    });
+
+    // Update the source issue to resolved & append backlink reference if missing
+    if (!issue.body.includes(`[[${skillNote.title}]]`)) {
+      const nextBody = `${issue.body.trimEnd()}\n\n## 沉淀技能\n\n- 已提炼为技能手册：[[${skillNote.title}]]\n`;
+      await this.updateNote(cleanId, {
+        frontmatter: {
+          ...issue.frontmatter,
+          issueStatus: 'resolved',
+          status: 'evergreen',
+        },
+        body: nextBody,
+      });
+    }
+
+    return skillNote;
+  }
+
+  generateWeeklyReport(days = 7) {
+    const safeDays = Math.max(1, Math.min(90, Number(days) || 7));
+    const cutoffMs = Date.now() - safeDays * 24 * 60 * 60 * 1000;
+    const today = formatLocalDate();
+    const startDate = formatLocalDate(new Date(cutoffMs));
+
+    const recentNotes = Array.from(this.notes.values()).filter((n) => {
+      const dateStr = n.updated || n.created;
+      if (dateStr && /^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
+        const parsed = new Date(`${dateStr.slice(0, 10)}T23:59:59`).getTime();
+        if (!Number.isNaN(parsed)) return parsed >= cutoffMs;
+      }
+      return n.mtimeMs >= cutoffMs;
+    });
+
+    const projects = [];
+    const resolvedIssues = [];
+    const activeIssues = [];
+    const skills = [];
+    const logs = [];
+
+    for (const n of recentNotes) {
+      const isProject = n.type === 'project' || n.topCategory === '01-Projects-当前项目';
+      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
+      const isSkill =
+        n.type === 'skill' ||
+        n.topCategory === '08-Skills-技能沉淀' ||
+        n.topCategory === '03-Resources-知识资源';
+      const isDaily = n.type === 'daily' || n.topCategory === '05-Daily-日记复盘';
+
+      if (isProject) projects.push(n);
+      else if (isIssue) {
+        const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
+        if (st === 'resolved' || st === 'archived') resolvedIssues.push(n);
+        else activeIssues.push(n);
+      } else if (isSkill) skills.push(n);
+      else if (isDaily) logs.push(n);
+    }
+
+    const lines = [
+      `# 航海周报（${startDate} ~ ${today}）`,
+      '',
+      `> [!TIP] 本期航行战绩概览`,
+      `> 推进项目 **${projects.length}** 个 · 捕获解决问题 **${resolvedIssues.length}** 个 · 跟进中问题 **${activeIssues.length}** 个 · 沉淀技能/手册 **${skills.length}** 篇 · 航海日志 **${logs.length}** 篇`,
+      '',
+      '## 一、本周项目进展',
+      '',
+    ];
+
+    if (projects.length === 0) {
+      lines.push('- 本周期暂无项目更新');
+    } else {
+      for (const p of projects) {
+        const progress = p.taskStats.total > 0 ? `（待办 ${p.taskStats.done}/${p.taskStats.total}）` : '';
+        const due = p.due ? ` · DDL: ${p.due}` : '';
+        lines.push(`- **[[${p.title}]]**${progress}${due}${p.outcome ? ` — ${p.outcome}` : ''}`);
+      }
+    }
+
+    lines.push('', '## 二、已解决问题与排障战果', '');
+    if (resolvedIssues.length === 0) {
+      lines.push('- 本周期暂无标记为已解决的问题');
+    } else {
+      for (const iss of resolvedIssues) {
+        const prio = iss.priority ? `[${iss.priority}] ` : '';
+        const proj = iss.project ? `（项目：${iss.project}）` : '';
+        lines.push(`- ${prio}**[[${iss.title}]]**${proj}${iss.outcome ? ` — ${iss.outcome}` : ''}`);
+      }
+    }
+
+    lines.push('', '## 三、攻坚中 / 风险阻塞问题', '');
+    if (activeIssues.length === 0) {
+      lines.push('- 当前暂无阻塞中的高优问题');
+    } else {
+      for (const iss of activeIssues) {
+        const prio = iss.priority ? `[${iss.priority}] ` : '';
+        const proj = iss.project ? `（项目：${iss.project}）` : '';
+        lines.push(`- ${prio}**[[${iss.title}]]**${proj}`);
+      }
+    }
+
+    lines.push('', '## 四、个人技能与经验沉淀', '');
+    if (skills.length === 0) {
+      lines.push('- 本周期暂无新增技能卡片');
+    } else {
+      for (const sk of skills) {
+        const levelLabel =
+          sk.skillLevel === 'haoshoku'
+            ? '霸王色·精通'
+            : sk.skillLevel === 'buso'
+              ? '武装色·熟练'
+              : '见闻色·掌握';
+        lines.push(`- **[[${sk.title}]]** \`${levelLabel}\``);
+      }
+    }
+
+    lines.push('', '## 五、下周航向与重点规划', '', '- [ ] \n- [ ] \n');
+
+    return {
+      title: `航海周报 ${startDate} 至 ${today}`,
+      startDate,
+      endDate: today,
+      days: safeDays,
+      counts: {
+        projects: projects.length,
+        resolvedIssues: resolvedIssues.length,
+        activeIssues: activeIssues.length,
+        skills: skills.length,
+        logs: logs.length,
+      },
+      markdown: lines.join('\n'),
+    };
   }
 
   async deleteNote(id, { permanent = false } = {}) {

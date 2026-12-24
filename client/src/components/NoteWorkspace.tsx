@@ -61,23 +61,27 @@ interface NoteWorkspaceProps {
   onOpenRenameModal: () => void;
   onDuplicateNote: (id: string) => void;
   onDeleteNote: (id: string) => void;
+  onPromoteIssueToSkill?: (issueId: string) => void;
+  projectsList?: string[];
   onToast: (msg: string) => void;
 }
 
 const STATUS_OPTIONS = [
-  { value: 'seed', label: '🌱 萌芽', badge: 'bg-amber-500/12 text-amber-600 dark:text-amber-400' },
-  { value: 'growing', label: '🌿 生长', badge: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' },
-  { value: 'evergreen', label: '🌲 常青', badge: 'bg-teal-500/12 text-teal-600 dark:text-teal-400' },
+  { value: 'seed', label: '🧭 筹备/萌芽', badge: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  { value: 'growing', label: '⛵ 进行/攻坚', badge: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
+  { value: 'evergreen', label: '🏆 完成/常青', badge: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
   { value: 'archived', label: '📦 归档', badge: 'bg-gray-500/12 text-gray-500' },
 ];
 
 const TYPE_OPTIONS = [
-  { value: 'fleeting', label: '💡 闪念' },
-  { value: 'permanent', label: '💎 卡片' },
-  { value: 'project', label: '🚀 项目' },
-  { value: 'area', label: '🧭 领域' },
-  { value: 'resource', label: '📚 资源' },
-  { value: 'daily', label: '📅 日记' },
+  { value: 'project', label: '🗺️ 航路项目' },
+  { value: 'issue', label: '⚔️ 悬赏问题' },
+  { value: 'skill', label: '🍇 技能沉淀' },
+  { value: 'daily', label: '⚓ 航海日志' },
+  { value: 'fleeting', label: '🐚 电话虫速记' },
+  { value: 'permanent', label: '💎 历史正文' },
+  { value: 'resource', label: '📚 手册资源' },
+  { value: 'area', label: '🧭 长期领域' },
   { value: 'moc', label: '🗺️ 索引' },
   { value: 'note', label: '📝 笔记' },
 ];
@@ -103,6 +107,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   onOpenRenameModal,
   onDuplicateNote,
   onDeleteNote,
+  onPromoteIssueToSkill,
+  projectsList = [],
   onToast,
 }) => {
   const [bodyDraft, setBodyDraft] = useState(note.body);
@@ -438,6 +444,92 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
             </option>
           ))}
         </select>
+
+        {/* Project / Issue Priority */}
+        {(note.type === 'issue' || note.type === 'project' || note.topCategory === '07-Issues-悬赏问题' || note.topCategory === '01-Projects-当前项目') && (
+          <select
+            value={note.priority || 'P2'}
+            onChange={(e) => void handleFrontmatterUpdate({ priority: e.target.value })}
+            aria-label="悬赏优先级"
+            className="px-2 py-0.5 rounded-full bg-red-500/10 text-red-700 dark:text-red-300 border border-red-500/25 font-semibold cursor-pointer focus:outline-none"
+          >
+            <option value="P0">P0 极危 (10亿฿)</option>
+            <option value="P1">P1 高危 (3亿฿)</option>
+            <option value="P2">P2 中危 (1亿฿)</option>
+            <option value="P3">P3 低危 (3000万฿)</option>
+          </select>
+        )}
+
+        {/* Issue Status + Project Link + Promote to Skill */}
+        {(note.type === 'issue' || note.topCategory === '07-Issues-悬赏问题') && (
+          <>
+            <select
+              value={note.issueStatus || 'open'}
+              onChange={(e) => void handleFrontmatterUpdate({ issueStatus: e.target.value })}
+              aria-label="问题处理状态"
+              className="px-2 py-0.5 rounded-full bg-[var(--bg-muted)] text-[var(--text-primary)] border border-[var(--border-subtle)] cursor-pointer focus:outline-none"
+            >
+              <option value="open">待排查</option>
+              <option value="investigating">攻坚中</option>
+              <option value="resolved">已捕获</option>
+              <option value="archived">已沉淀</option>
+            </select>
+
+            <input
+              list="mv-projects-datalist"
+              defaultValue={note.project || ''}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v !== (note.project || '')) {
+                  void handleFrontmatterUpdate({ project: v || undefined });
+                }
+              }}
+              placeholder="关联项目..."
+              className="w-28 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <datalist id="mv-projects-datalist">
+              {projectsList.map((p) => (
+                <option key={p} value={p} />
+              ))}
+            </datalist>
+
+            {onPromoteIssueToSkill && (
+              <button
+                type="button"
+                onClick={() => onPromoteIssueToSkill(note.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30 font-medium cursor-pointer hover:opacity-85"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>沉淀为技能</span>
+              </button>
+            )}
+          </>
+        )}
+
+        {/* Project Due Date */}
+        {(note.type === 'project' || note.topCategory === '01-Projects-当前项目') && (
+          <input
+            type="date"
+            value={note.due || ''}
+            onChange={(e) => void handleFrontmatterUpdate({ due: e.target.value || undefined })}
+            title="项目目标截止日期"
+            className="px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none"
+          />
+        )}
+
+        {/* Skill Haki Level */}
+        {(note.type === 'skill' || note.topCategory === '08-Skills-技能沉淀') && (
+          <select
+            value={note.skillLevel || 'buso'}
+            onChange={(e) => void handleFrontmatterUpdate({ skillLevel: e.target.value })}
+            aria-label="霸气熟练度"
+            className="px-2 py-0.5 rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/30 font-semibold cursor-pointer focus:outline-none"
+          >
+            <option value="kenbun">见闻色 · 入门</option>
+            <option value="buso">武装色 · 熟练</option>
+            <option value="haoshoku">霸王色 · 精通</option>
+          </select>
+        )}
 
         {note.tags.map((tag) => (
           <span
@@ -838,6 +930,31 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
 
             {inspectorTab === 'links' ? (
               <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-5 text-xs">
+                {note.linkedIssues && note.linkedIssues.length > 0 && (
+                  <section>
+                    <div className="font-semibold text-red-600 dark:text-red-400 uppercase tracking-wider text-[11px] mb-2">
+                      关联悬赏问题 ({note.linkedIssues.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {note.linkedIssues.map((iss) => (
+                        <button
+                          key={iss.id}
+                          type="button"
+                          onClick={() => onOpenNote(iss.id)}
+                          className="w-full text-left p-2 rounded-xl border border-red-500/25 bg-[var(--bg-elevated)] hover:border-red-500/60 flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            [{iss.priority}] {iss.title}
+                          </span>
+                          <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                            {iss.issueStatus === 'resolved' ? '已捕获' : iss.issueStatus === 'investigating' ? '攻坚中' : '待排查'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
                 <section>
                   <div className="font-semibold text-[var(--text-muted)] uppercase tracking-wider text-[11px] mb-2">
                     文档大纲 ({note.headings.length})

@@ -11,7 +11,13 @@ import {
   createSettingsStore,
 } from './config.js';
 import { VaultService, sanitizeFilename, toPosix } from './vaultService.js';
-import { chatWithVault, runNoteAiAction, streamChatWithVault, testAiConnection } from './aiService.js';
+import {
+  callChatCompletion,
+  chatWithVault,
+  runNoteAiAction,
+  streamChatWithVault,
+  testAiConnection,
+} from './aiService.js';
 
 export async function createApp(options = {}) {
   const vaultDir = path.resolve(options.vaultDir || DEFAULT_VAULT_DIR);
@@ -185,6 +191,56 @@ export async function createApp(options = {}) {
       if (!sourceId || !targetTitle) return res.status(400).json({ error: '缺少源笔记或目标标题' });
       const result = await vaultService.linkMention({ sourceId, targetTitle });
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Promote a resolved issue into a reusable Skill / SOP note
+  app.post('/api/issues/promote-skill', async (req, res, next) => {
+    try {
+      const { issueId } = req.body || {};
+      if (!issueId) return res.status(400).json({ error: '缺少问题笔记 ID' });
+      const skillNote = await vaultService.promoteIssueToSkill(issueId);
+      res.status(201).json({ skillNote });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Generate weekly work report from recent projects, resolved issues, skills, and logs
+  app.post('/api/reports/weekly', async (req, res, next) => {
+    try {
+      const { days = 7, useAi = false } = req.body || {};
+      const report = vaultService.generateWeeklyReport(days);
+      if (useAi) {
+        const settings = await settingsStore.loadSettings();
+        const aiConfig = settings.ai || {};
+        if (aiConfig.apiKey?.trim() || (aiConfig.baseUrl && /localhost|127\.0\.0\.1/.test(aiConfig.baseUrl))) {
+          try {
+            const polished = await callChatCompletion({
+              aiConfig,
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    '你是专业的技术/项目周报助理。请把用户近期的原始工作汇总整理为一份结构清晰、重点突出、可直接发给主管或团队的 Markdown 周报。保留所有 [[笔记标题]] 双链和真实数据，不要编造未提及的内容。',
+                },
+                { role: 'user', content: report.markdown },
+              ],
+            });
+            return res.json({ ...report, markdown: polished.reply, aiPolished: true });
+          } catch (err) {
+            return res.json({ ...report, aiPolished: false, aiError: err.message });
+          }
+        }
+        return res.json({
+          ...report,
+          aiPolished: false,
+          aiError: '尚未配置 API Key，已使用本地自动汇总生成',
+        });
+      }
+      res.json({ ...report, aiPolished: false });
     } catch (err) {
       next(err);
     }

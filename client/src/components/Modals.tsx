@@ -463,8 +463,9 @@ export const SettingsModal: React.FC<{
   onClose: () => void;
   onSaved: (next: AppSettings) => void;
 }> = ({ open, settings, onClose, onSaved }) => {
-  const [kbName, setKbName] = useState('知屿 · MindVault');
-  const [kbSubtitle, setKbSubtitle] = useState('你的本地个人第二大脑');
+  const [kbName, setKbName] = useState('伟大航路 · 工作技能库');
+  const [kbSubtitle, setKbSubtitle] = useState('记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀');
+  const [captainName, setCaptainName] = useState('草帽船长');
   const [theme, setTheme] = useState<ThemeMode>('system');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('gpt-4o-mini');
@@ -477,6 +478,7 @@ export const SettingsModal: React.FC<{
     if (open && settings) {
       setKbName(settings.kbName);
       setKbSubtitle(settings.kbSubtitle);
+      setCaptainName(settings.captainName || '草帽船长');
       setTheme(settings.theme);
       setBaseUrl(settings.ai.baseUrl);
       setModel(settings.ai.model);
@@ -492,8 +494,9 @@ export const SettingsModal: React.FC<{
     setSaving(true);
     try {
       const saved = await api.saveSettings({
-        kbName: kbName.trim() || '知屿 · MindVault',
+        kbName: kbName.trim() || '伟大航路 · 工作技能库',
         kbSubtitle: kbSubtitle.trim(),
+        captainName: captainName.trim() || '草帽船长',
         theme,
         ai: {
           ...(settings?.ai || {
@@ -546,7 +549,7 @@ export const SettingsModal: React.FC<{
           <div className="font-semibold text-[var(--text-muted)] uppercase tracking-wider text-[11px]">
             基础个性化
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block font-medium text-[var(--text-secondary)] mb-1">知识库名称</label>
               <input
@@ -556,15 +559,24 @@ export const SettingsModal: React.FC<{
               />
             </div>
             <div>
-              <label className="block font-medium text-[var(--text-secondary)] mb-1">外观主题</label>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">悬赏令船长称号</label>
+              <input
+                value={captainName}
+                onChange={(e) => setCaptainName(e.target.value)}
+                placeholder="例如：你的名字"
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">航海主题</label>
               <select
                 value={theme}
                 onChange={(e) => setTheme(e.target.value as ThemeMode)}
                 className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
               >
                 <option value="system">跟随系统</option>
-                <option value="light">浅色极简模式</option>
-                <option value="dark">深色专注模式</option>
+                <option value="light">东海航海图（浅色）</option>
+                <option value="dark">新世界暗夜（深色）</option>
               </select>
             </div>
           </div>
@@ -993,6 +1005,142 @@ export const CreateSpaceModal: React.FC<{
           </button>
         </div>
       </form>
+    </div>
+  );
+};
+
+/* -------------------- Weekly Work Report Modal -------------------- */
+export const WeeklyReportModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  onSavedNote: (note: NoteDetail) => void;
+  onToast: (msg: string) => void;
+}> = ({ open, onClose, onSavedNote, onToast }) => {
+  const [days, setDays] = useState(7);
+  const [loading, setLoading] = useState(false);
+  const [markdown, setMarkdown] = useState('');
+  const [reportTitle, setReportTitle] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const generate = async (targetDays: number, useAi: boolean) => {
+    setLoading(true);
+    try {
+      const res = await api.generateWeeklyReport({ days: targetDays, useAi });
+      setMarkdown(res.markdown);
+      setReportTitle(res.title);
+      if (res.aiPolished) onToast('AI 副船长已完成周报润色');
+      else if (res.aiError) onToast(res.aiError);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '生成周报失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      void generate(7, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      onToast('周报全文已复制到剪贴板');
+    } catch {
+      onToast('请手动选中复制');
+    }
+  };
+
+  const handleSaveAsNote = async () => {
+    if (!markdown.trim()) return;
+    setSaving(true);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const created = await api.createNote({
+        folder: '05-Daily-日记复盘',
+        title: reportTitle || `航海周报-${today}`,
+        content: `---\ntitle: "${(reportTitle || `航海周报-${today}`).replace(/"/g, '\\"')}"\ntype: daily\nstatus: growing\ntags:\n  - 周报\n  - 复盘\ncreated: "${today}"\nupdated: "${today}"\n---\n\n${markdown}\n`,
+      });
+      onSavedNote(created);
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 shadow-2xl space-y-4 max-h-[86vh] flex flex-col"
+      >
+        <div className="flex items-center justify-between shrink-0">
+          <h3 className="text-base font-bold">📜 一键生成航海工作周报</h3>
+          <button type="button" onClick={onClose} className="p-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div className="flex items-center gap-1.5">
+            {[7, 14, 30].map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => {
+                  setDays(d);
+                  void generate(d, false);
+                }}
+                className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                  days === d
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-sidebar)]'
+                }`}
+              >
+                近 {d} 天
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void generate(days, true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--gold-soft)] border border-amber-500/35 text-[var(--gold)] font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            <span>AI 润色为正式周报</span>
+          </button>
+        </div>
+
+        <textarea
+          value={markdown}
+          onChange={(e) => setMarkdown(e.target.value)}
+          className="flex-1 min-h-[300px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3.5 text-xs font-mono leading-relaxed focus:outline-none focus:border-[var(--accent)] resize-none"
+        />
+
+        <div className="flex justify-end gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            复制全文
+          </button>
+          <button
+            type="button"
+            disabled={saving || !markdown.trim()}
+            onClick={() => void handleSaveAsNote()}
+            className="px-4 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+          >
+            {saving ? '保存中...' : '保存为航海日志笔记'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 };

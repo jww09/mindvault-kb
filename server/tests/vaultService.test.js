@@ -263,3 +263,47 @@ test('VaultService supports soft-delete trash, restore, duplicate, and linkMenti
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('VaultService handles work metadata, bounty calculation, promoteIssueToSkill, and weekly report', async () => {
+  const dir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir);
+    const proj = await vault.createNote({
+      folder: '01-Projects-当前项目',
+      title: '订单服务升级',
+      content: `---\ntitle: "订单服务升级"\ntype: project\nstatus: growing\npriority: P0\ndue: "2026-12-31"\n---\n\n# 订单服务升级\n\n- [x] 完成方案评审\n- [ ] 压测上线\n`,
+    });
+    const issue = await vault.createNote({
+      folder: '07-Issues-悬赏问题',
+      title: '慢SQL排查',
+      content: `---\ntitle: "慢SQL排查"\ntype: issue\nstatus: growing\npriority: P1\nissueStatus: open\nproject: "订单服务升级"\noutcome: "增加联合索引后耗时降至20ms"\n---\n\n# 慢SQL排查\n\n线上查询超时。\n`,
+    });
+
+    const projectDetail = vault.getNote(proj.id);
+    assert.equal(projectDetail.linkedIssues.length, 1);
+    assert.equal(projectDetail.linkedIssues[0].title, '慢SQL排查');
+
+    const skillNote = await vault.promoteIssueToSkill(issue.id);
+    assert.equal(skillNote.type, 'skill');
+    assert.equal(skillNote.folder, '08-Skills-技能沉淀');
+
+    const updatedIssue = vault.getNote(issue.id);
+    assert.equal(updatedIssue.issueStatus, 'resolved');
+    assert.match(updatedIssue.body, /\[\[慢SQL排查-经验沉淀\]\]/);
+
+    const overview = vault.getOverview();
+    assert.equal(overview.stats.workStats.activeProjects, 1);
+    assert.equal(overview.stats.workStats.resolvedIssues, 1);
+    assert.equal(overview.stats.workStats.skillsCount, 1);
+    assert.ok(overview.stats.bounty.amount > 300_000_000);
+
+    const report = vault.generateWeeklyReport(7);
+    assert.equal(report.counts.projects, 1);
+    assert.equal(report.counts.resolvedIssues, 1);
+    assert.equal(report.counts.skills, 1);
+    assert.match(report.markdown, /订单服务升级/);
+    assert.match(report.markdown, /慢SQL排查/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

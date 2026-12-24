@@ -4,6 +4,7 @@ import type {
   AppSettings,
   CustomSpace,
   EditorLayout,
+  IssueStatus,
   NoteDetail,
   NoteSummary,
   ThemeMode,
@@ -14,7 +15,7 @@ import { api } from './api';
 import { resolveAllSpaces } from './spaces';
 import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
-import { HomeDashboard } from './components/HomeDashboard';
+import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -25,6 +26,7 @@ import {
   RenameMoveModal,
   SettingsModal,
   TrashModal,
+  WeeklyReportModal,
 } from './components/Modals';
 
 const GraphView = lazy(() =>
@@ -79,6 +81,7 @@ export default function App() {
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [weeklyReportOpen, setWeeklyReportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -296,24 +299,129 @@ export default function App() {
   }, [refreshOverview, registerNoteInTabsAndHistory, showToast]);
 
   const handleQuickCapture = useCallback(
-    async (text: string, targetFolder?: string) => {
+    async (text: string, kind: QuickCaptureKind, targetFolder?: string) => {
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
-      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
-        now.getHours()
-      )}:${pad(now.getMinutes())}`;
-      const firstLine = text.split(/\r?\n/)[0].replace(/^#+\s*/, '').slice(0, 26);
-      const title = firstLine || `闪念-${stamp.replace(/[: ]/g, '-')}`;
+      const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const firstLine = text.split(/\r?\n/)[0].replace(/^#+\s*/, '').slice(0, 28);
+      const title = firstLine || `记录-${dateStr}`;
 
+      const kindMap: Record<
+        QuickCaptureKind,
+        { folder: string; type: string; tags: string[]; extraFm: Record<string, unknown>; templateBody: string }
+      > = {
+        issue: {
+          folder: targetFolder || '07-Issues-悬赏问题',
+          type: 'issue',
+          tags: ['工作问题', '排障记录'],
+          extraFm: { priority: 'P1', issueStatus: 'open' },
+          templateBody: `\n# ${title}\n\n## 问题现象\n\n${text}\n\n## 根因定位\n\n- \n\n## 解决方案\n\n- \n`,
+        },
+        project: {
+          folder: targetFolder || '01-Projects-当前项目',
+          type: 'project',
+          tags: ['工作项目'],
+          extraFm: { priority: 'P1' },
+          templateBody: `\n# ${title}\n\n## 项目目标\n\n${text}\n\n## 里程碑\n\n- [ ] \n`,
+        },
+        skill: {
+          folder: targetFolder || '08-Skills-技能沉淀',
+          type: 'skill',
+          tags: ['技能沉淀'],
+          extraFm: { skillLevel: 'buso' },
+          templateBody: `\n# ${title}\n\n## 核心要点 / SOP\n\n${text}\n`,
+        },
+        fleeting: {
+          folder: targetFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
+          type: 'fleeting',
+          tags: ['速记'],
+          extraFm: {},
+          templateBody: `\n# ${title}\n\n${text}\n`,
+        },
+      };
+
+      const cfg = kindMap[kind] || kindMap.fleeting;
       const created = await api.createNote({
-        folder: targetFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
+        folder: cfg.folder,
         title,
-        content: `---\ntitle: "${title.replace(/"/g, '\\"')}"\ntype: fleeting\nstatus: seed\ntags:\n  - 闪念\ncreated: "${stamp.slice(0, 10)}"\nupdated: "${stamp.slice(0, 10)}"\n---\n\n# ${title}\n\n${text}\n`,
+        frontmatter: {
+          title,
+          type: cfg.type,
+          status: 'seed',
+          tags: cfg.tags,
+          created: dateStr,
+          updated: dateStr,
+          ...cfg.extraFm,
+        },
+        content: undefined,
+      });
+      await api.updateNote({
+        id: created.id,
+        frontmatter: created.frontmatter,
+        body: cfg.templateBody,
       });
       await refreshOverview();
-      showToast(`已记录：${created.title}`);
+      showToast(`已写入${kind === 'issue' ? '悬赏问题' : kind === 'project' ? '航路项目' : kind === 'skill' ? '技能库' : '电话虫速记'}：${created.title}`);
     },
     [refreshOverview, settings?.defaultFolder, showToast]
+  );
+
+  const handleUpdateProjectStatus = useCallback(
+    async (note: NoteSummary, nextStatus: string) => {
+      try {
+        const full = await api.getNote(note.id);
+        const updated = await api.updateNote({
+          id: note.id,
+          frontmatter: { ...full.frontmatter, status: nextStatus },
+          body: full.body,
+        });
+        if (activeNote?.id === note.id) setActiveNote(updated);
+        await refreshOverview();
+        showToast(nextStatus === 'evergreen' ? `🎉 项目「${note.title}」已达成！悬赏金已提升` : '项目阶段已更新');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新项目状态失败');
+      }
+    },
+    [activeNote?.id, refreshOverview, showToast]
+  );
+
+  const handleUpdateIssueStatus = useCallback(
+    async (note: NoteSummary, nextStatus: IssueStatus) => {
+      try {
+        const full = await api.getNote(note.id);
+        const updated = await api.updateNote({
+          id: note.id,
+          frontmatter: {
+            ...full.frontmatter,
+            issueStatus: nextStatus,
+            status: nextStatus === 'resolved' || nextStatus === 'archived' ? 'evergreen' : 'growing',
+          },
+          body: full.body,
+        });
+        if (activeNote?.id === note.id) setActiveNote(updated);
+        await refreshOverview();
+        showToast(nextStatus === 'resolved' ? `⚔️ 悬赏捕获「${note.title}」！赏金已到账` : '问题状态已更新');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新问题状态失败');
+      }
+    },
+    [activeNote?.id, refreshOverview, showToast]
+  );
+
+  const handlePromoteIssueToSkill = useCallback(
+    async (issueId: string) => {
+      try {
+        const res = await api.promoteIssueToSkill(issueId);
+        await refreshOverview();
+        setActiveNote(res.skillNote);
+        setActiveView('note');
+        registerNoteInTabsAndHistory(res.skillNote, true);
+        showToast(`已沉淀为技能卡片：${res.skillNote.title}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '提炼技能失败');
+      }
+    },
+    [refreshOverview, registerNoteInTabsAndHistory, showToast]
   );
 
   const handleDeleteNote = useCallback(
@@ -434,8 +542,9 @@ export default function App() {
     }
   }, [isDark]);
 
-  const kbName = settings?.kbName || '知屿 · MindVault';
-  const kbSubtitle = settings?.kbSubtitle || '你的本地个人第二大脑';
+  const kbName = settings?.kbName || '伟大航路 · 工作技能库';
+  const kbSubtitle = settings?.kbSubtitle || '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀';
+  const captainName = settings?.captainName || '草帽船长';
   const showSidebar = !sidebarCollapsed && !focusMode;
 
   return (
@@ -510,6 +619,7 @@ export default function App() {
             activeSpace={activeSpace}
             kbName={kbName}
             kbSubtitle={kbSubtitle}
+            captainName={captainName}
             onQuickCapture={handleQuickCapture}
             onSelectNote={(id) => void openNoteById(id)}
             onSelectSpace={handleSelectSpace}
@@ -521,6 +631,10 @@ export default function App() {
               })
             }
             onOpenDailyNote={() => void handleOpenDailyNote()}
+            onOpenWeeklyReport={() => setWeeklyReportOpen(true)}
+            onUpdateProjectStatus={(note, nextStatus) => void handleUpdateProjectStatus(note, nextStatus)}
+            onUpdateIssueStatus={(note, nextStatus) => void handleUpdateIssueStatus(note, nextStatus)}
+            onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
             onChangeView={setActiveView}
             onRefreshOverview={() => void refreshOverview()}
           />
@@ -559,6 +673,8 @@ export default function App() {
             onOpenRenameModal={() => setRenameOpen(true)}
             onDuplicateNote={(id) => void handleDuplicateNote(id)}
             onDeleteNote={(id) => void handleDeleteNote(id)}
+            onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
+            projectsList={overview?.stats.workStats?.projectsList || []}
             onToast={showToast}
           />
         )}
@@ -702,6 +818,19 @@ export default function App() {
           setSettings(next);
           showToast('设置已保存');
         }}
+      />
+
+      <WeeklyReportModal
+        open={weeklyReportOpen}
+        onClose={() => setWeeklyReportOpen(false)}
+        onSavedNote={(note) => {
+          void refreshOverview();
+          setActiveNote(note);
+          setActiveView('note');
+          registerNoteInTabsAndHistory(note, true);
+          showToast(`已保存周报：${note.title}`);
+        }}
+        onToast={showToast}
       />
 
       {toast && (

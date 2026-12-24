@@ -166,6 +166,14 @@ export function parseNoteDocument(rawContent, fallbackTitle = '未命名笔记')
   const taskStats = extractTaskStats(body);
   const charCount = body.replace(/\s+/g, '').length;
 
+  const validPriorities = new Set(['P0', 'P1', 'P2', 'P3']);
+  const validIssueStatuses = new Set(['open', 'investigating', 'resolved', 'archived']);
+  const validSkillLevels = new Set(['kenbun', 'buso', 'haoshoku']);
+
+  const rawPriority = typeof data.priority === 'string' ? data.priority.trim().toUpperCase() : '';
+  const rawIssueStatus = typeof data.issueStatus === 'string' ? data.issueStatus.trim().toLowerCase() : '';
+  const rawSkillLevel = typeof data.skillLevel === 'string' ? data.skillLevel.trim().toLowerCase() : '';
+
   return {
     title,
     frontmatter: data,
@@ -184,6 +192,12 @@ export function parseNoteDocument(rawContent, fallbackTitle = '未命名笔记')
     pinned: Boolean(data.pinned),
     created: data.created ? String(data.created) : null,
     updated: data.updated ? String(data.updated) : null,
+    priority: validPriorities.has(rawPriority) ? rawPriority : null,
+    project: typeof data.project === 'string' && data.project.trim() ? data.project.trim() : null,
+    issueStatus: validIssueStatuses.has(rawIssueStatus) ? rawIssueStatus : null,
+    skillLevel: validSkillLevels.has(rawSkillLevel) ? rawSkillLevel : null,
+    due: data.due ? String(data.due).slice(0, 10) : null,
+    outcome: typeof data.outcome === 'string' && data.outcome.trim() ? data.outcome.trim() : null,
   };
 }
 

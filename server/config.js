@@ -12,8 +12,9 @@ export const CLIENT_DIST_DIR = path.join(ROOT_DIR, 'client', 'dist');
 export const DEFAULT_PORT = Number(process.env.PORT || 3456);
 
 export const DEFAULT_SETTINGS = {
-  kbName: '知屿 · MindVault',
-  kbSubtitle: '你的本地个人第二大脑',
+  kbName: '伟大航路 · 工作技能库',
+  kbSubtitle: '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀',
+  captainName: '草帽船长',
   theme: 'system', // 'light' | 'dark' | 'system'
   defaultFolder: '00-Inbox-灵感收件箱',
   dailyFolder: '05-Daily-日记复盘',
@@ -27,7 +28,7 @@ export const DEFAULT_SETTINGS = {
     apiKey: '',
     temperature: 0.4,
     systemPrompt:
-      '你是用户的个人知识库 AI 助手。请严格基于提供的本地笔记上下文进行准确回答、提炼洞见，并在引用某篇笔记时使用 [[笔记标题]] 格式标注出处。如果笔记库中没有相关信息，请诚实说明。',
+      '你是用户的工作项目与个人技能知识库 AI 副船长。请严格基于提供的本地笔记上下文进行准确回答、排查分析与总结，并在引用某篇笔记时使用 [[笔记标题]] 格式标注出处。如果笔记库中没有相关信息，请诚实说明。',
   },
 };
 

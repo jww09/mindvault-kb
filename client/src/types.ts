@@ -1,5 +1,8 @@
 export type NoteStatus = 'seed' | 'growing' | 'evergreen' | 'archived';
-export type NoteType = 'note' | 'fleeting' | 'permanent' | 'project' | 'area' | 'resource' | 'daily' | 'moc';
+export type NoteType = 'note' | 'fleeting' | 'permanent' | 'project' | 'issue' | 'skill' | 'area' | 'resource' | 'daily' | 'moc';
+export type PriorityLevel = 'P0' | 'P1' | 'P2' | 'P3';
+export type IssueStatus = 'open' | 'investigating' | 'resolved' | 'archived';
+export type SkillLevel = 'kenbun' | 'buso' | 'haoshoku';
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai';
 export type EditorLayout = 'live' | 'split' | 'read';
@@ -29,6 +32,56 @@ export interface NoteSummary {
   taskStats: TaskStats;
   backlinkCount: number;
   outgoingCount: number;
+  priority?: PriorityLevel | null;
+  project?: string | null;
+  issueStatus?: IssueStatus | null;
+  skillLevel?: SkillLevel | null;
+  due?: string | null;
+  outcome?: string | null;
+}
+
+export interface LinkedIssueItem {
+  id: string;
+  title: string;
+  priority: PriorityLevel | string;
+  issueStatus: IssueStatus | string;
+  updated: string;
+}
+
+export interface WorkStats {
+  activeProjects: number;
+  completedProjects: number;
+  openIssues: number;
+  investigatingIssues: number;
+  resolvedIssues: number;
+  skillsCount: number;
+  skillLevelCounts: { kenbun: number; buso: number; haoshoku: number };
+  projectsList: string[];
+}
+
+export interface BountyInfo {
+  amount: number;
+  rankTitle: string;
+  rankColor: string;
+  currentMin: number;
+  nextAt: number;
+}
+
+export interface WeeklyReportResult {
+  title: string;
+  startDate: string;
+  endDate: string;
+  days: number;
+  counts: {
+    projects: number;
+    resolvedIssues: number;
+    activeIssues: number;
+    skills: number;
+    logs: number;
+  };
+  markdown: string;
+  aiPolished?: boolean;
+  aiError?: string;
 }
 
 export interface HeadingItem {
@@ -76,6 +129,7 @@ export interface NoteDetail extends NoteSummary {
   headings: HeadingItem[];
   outgoingLinks: OutgoingLink[];
   backlinks: BacklinkItem[];
+  linkedIssues?: LinkedIssueItem[];
   unlinkedMentions: UnlinkedMention[];
   relatedNotes: RelatedNote[];
 }
@@ -115,6 +169,8 @@ export interface VaultOverview {
     statusCounts: Record<string, number>;
     categories: CategoryStat[];
     trashCount?: number;
+    workStats?: WorkStats;
+    bounty?: BountyInfo;
   };
   randomReview: NoteSummary | null;
 }
@@ -187,6 +243,7 @@ export interface CustomSpace {
 export interface AppSettings {
   kbName: string;
   kbSubtitle: string;
+  captainName?: string;
   theme: ThemeMode;
   defaultFolder: string;
   dailyFolder: string;
