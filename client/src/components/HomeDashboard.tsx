@@ -252,7 +252,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   onClick={() =>
                     window.open(
                       `/?space=${encodeURIComponent(activeSpace.id)}&standalone=1`,
-                      `mindvault_${activeSpace.id}`,
+                      `grandline_${activeSpace.id}`,
                       'popup=yes,width=1260,height=820'
                     )
                   }

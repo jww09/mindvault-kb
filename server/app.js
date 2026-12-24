@@ -383,7 +383,7 @@ export async function createApp(options = {}) {
     try {
       const dateTag = new Date().toISOString().slice(0, 10);
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="mindvault-backup-${dateTag}.zip"`);
+      res.setHeader('Content-Disposition', `attachment; filename="grandline-logbook-backup-${dateTag}.zip"`);
 
       const archive = archiver('zip', { zlib: { level: 9 } });
       archive.on('error', (err) => next(err));
@@ -517,7 +517,7 @@ export async function createApp(options = {}) {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename*=UTF-8''${encodeURIComponent(`知屿-${spaceName}独立客户端.bat`)}`
+      `attachment; filename*=UTF-8''${encodeURIComponent(`伟大航路-${spaceName}独立客户端.bat`)}`
     );
     res.send(Buffer.from(batLines, 'utf8'));
   });

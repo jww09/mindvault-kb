@@ -122,7 +122,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    const baseName = settings?.kbName || '知屿 · MindVault';
+    const baseName = settings?.kbName || '伟大航路 · 航海志';
     document.title =
       activeSpace.id !== 'all' ? `${activeSpace.name} · ${baseName}` : baseName;
   }, [activeSpace, settings?.kbName]);
@@ -513,7 +513,7 @@ export default function App() {
       if (openInNewWindow) {
         window.open(
           `/?space=${encodeURIComponent(space.id)}&standalone=1`,
-          `mindvault_${space.id}`,
+          `grandline_${space.id}`,
           'popup=yes,width=1260,height=820'
         );
       }
@@ -542,7 +542,7 @@ export default function App() {
     }
   }, [isDark]);
 
-  const kbName = settings?.kbName || '伟大航路 · 工作技能库';
+  const kbName = settings?.kbName || '伟大航路 · 航海志';
   const kbSubtitle = settings?.kbSubtitle || '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀';
   const captainName = settings?.captainName || '草帽船长';
   const showSidebar = !sidebarCollapsed && !focusMode;

@@ -463,7 +463,7 @@ export const SettingsModal: React.FC<{
   onClose: () => void;
   onSaved: (next: AppSettings) => void;
 }> = ({ open, settings, onClose, onSaved }) => {
-  const [kbName, setKbName] = useState('伟大航路 · 工作技能库');
+  const [kbName, setKbName] = useState('伟大航路 · 航海志');
   const [kbSubtitle, setKbSubtitle] = useState('记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀');
   const [captainName, setCaptainName] = useState('草帽船长');
   const [theme, setTheme] = useState<ThemeMode>('system');
@@ -494,7 +494,7 @@ export const SettingsModal: React.FC<{
     setSaving(true);
     try {
       const saved = await api.saveSettings({
-        kbName: kbName.trim() || '伟大航路 · 工作技能库',
+        kbName: kbName.trim() || '伟大航路 · 航海志',
         kbSubtitle: kbSubtitle.trim(),
         captainName: captainName.trim() || '草帽船长',
         theme,

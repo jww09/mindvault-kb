@@ -144,7 +144,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   const openStandaloneWindow = () => {
     const url = `/?space=${encodeURIComponent(activeSpace.id)}&standalone=1`;
-    window.open(url, `mindvault_${activeSpace.id}`, 'popup=yes,width=1260,height=820');
+    window.open(url, `grandline_${activeSpace.id}`, 'popup=yes,width=1260,height=820');
   };
 
   const tagFilteredNotes = useMemo(() => {

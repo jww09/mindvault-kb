@@ -12,7 +12,7 @@ export const CLIENT_DIST_DIR = path.join(ROOT_DIR, 'client', 'dist');
 export const DEFAULT_PORT = Number(process.env.PORT || 3456);
 
 export const DEFAULT_SETTINGS = {
-  kbName: '伟大航路 · 工作技能库',
+  kbName: '伟大航路 · 航海志',
   kbSubtitle: '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀',
   captainName: '草帽船长',
   theme: 'system', // 'light' | 'dark' | 'system'
