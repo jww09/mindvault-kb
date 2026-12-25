@@ -326,6 +326,26 @@ export interface CustomSpace {
   folders: string[];
 }
 
+export interface DismissedConflict {
+  currentType: string;
+  folder: string;
+  dismissedAt: string;
+}
+
+export interface SearchJumpTarget {
+  noteId: string;
+  line?: number | null;
+  query?: string;
+  token: number;
+}
+
+export interface SavedSearchContext {
+  query: string;
+  scope: 'all' | 'space';
+  typeFilter: string;
+  includeArchived: boolean;
+}
+
 export interface AppSettings {
   kbName: string;
   kbSubtitle: string;
@@ -337,6 +357,7 @@ export interface AppSettings {
   dailyFolder: string;
   dailyTemplate: string;
   customSpaces?: CustomSpace[];
+  dismissedConflicts?: Record<string, DismissedConflict>;
   ai: AiSettings;
 }
 

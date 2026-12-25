@@ -12,9 +12,16 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import type { SearchFileResult, SearchResult, ViewMode, WorkFileItem } from '../types';
+import type {
+  SavedSearchContext,
+  SearchFileResult,
+  SearchResult,
+  ViewMode,
+  WorkFileItem,
+} from '../types';
 import { api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
+import { formatTypeLabel } from '../utils/noteLabels';
 import { getFileVisual } from './WorkFileViewer';
 
 interface CommandPaletteProps {
@@ -22,8 +29,12 @@ interface CommandPaletteProps {
   isDark: boolean;
   currentSpaceFolder?: string;
   currentSpaceName?: string;
+  initialSearch?: SavedSearchContext | null;
   onClose: () => void;
-  onSelectNote: (id: string) => void;
+  onSelectNote: (
+    id: string,
+    meta?: { matchLine?: number | null; matchQuery?: string; fromSearch?: SavedSearchContext }
+  ) => void;
   onSelectFile?: (file: WorkFileItem) => void;
   onChangeView: (view: ViewMode) => void;
   onOpenCreateNote: () => void;
@@ -59,6 +70,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   isDark,
   currentSpaceFolder,
   currentSpaceName,
+  initialSearch,
   onClose,
   onSelectNote,
   onSelectFile,
@@ -76,11 +88,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
-    if (!open) {
-      setQuery('');
+    if (open && initialSearch) {
+      setQuery(initialSearch.query);
+      setScope(initialSearch.scope === 'space' && currentSpaceFolder ? 'space' : 'all');
+      setTypeFilter(initialSearch.typeFilter);
+      setIncludeArchived(initialSearch.includeArchived);
+    } else if (!open) {
       setActiveIndex(0);
-      return;
     }
+  }, [open, initialSearch, currentSpaceFolder]);
+
+  const currentSearchCtx: SavedSearchContext = useMemo(
+    () => ({ query, scope, typeFilter, includeArchived }),
+    [query, scope, typeFilter, includeArchived]
+  );
+
+  useEffect(() => {
+    if (!open) return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
@@ -142,7 +166,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (activeIndex < results.length) {
-        onSelectNote(results[activeIndex].id);
+        const hit = results[activeIndex];
+        onSelectNote(hit.id, {
+          matchLine: hit.matchLine,
+          matchQuery: query.trim() || undefined,
+          fromSearch: currentSearchCtx,
+        });
         onClose();
       } else if (activeIndex < results.length + fileResults.length) {
         const f = fileResults[activeIndex - results.length];
@@ -253,7 +282,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       key={item.id}
                       type="button"
                       onClick={() => {
-                        onSelectNote(item.id);
+                        onSelectNote(item.id, {
+                          matchLine: item.matchLine,
+                          matchQuery: query.trim() || undefined,
+                          fromSearch: currentSearchCtx,
+                        });
                         onClose();
                       }}
                       className={`w-full text-left px-3 py-2 rounded-xl transition-colors cursor-pointer ${
@@ -268,11 +301,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                             <FileText className="w-4 h-4 shrink-0 text-[var(--accent)]" />
                           )}
                           <span className="truncate">{renderHighlighted(item.title, query)}</span>
-                          {item.matchSource === 'code' && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-muted)] text-[10px] shrink-0">
+                            {formatTypeLabel(item.effectiveType || item.type)}
+                          </span>
+                          {item.matchSource === 'code' ? (
                             <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] shrink-0">
                               代码块{item.matchLine ? ` L${item.matchLine}` : ''}
                             </span>
-                          )}
+                          ) : item.matchLine ? (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] shrink-0">
+                              L{item.matchLine}
+                            </span>
+                          ) : null}
                         </span>
                         <span className="text-[11px] text-[var(--text-muted)] shrink-0">
                           {item.folder ? formatFolderDisplayName(item.folder) : '根目录'}

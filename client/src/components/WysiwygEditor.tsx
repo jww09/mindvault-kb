@@ -41,12 +41,15 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import type { NoteSummary } from '../types';
+import type { NoteSummary, SearchJumpTarget } from '../types';
 import { api } from '../api';
+import { splitDuplicateLeadingH1 } from '../utils/noteLabels';
 
 interface WysiwygEditorProps {
   noteId: string;
+  title?: string;
   value: string;
+  jumpTarget?: SearchJumpTarget | null;
   onChange: (nextMarkdown: string) => void;
   onSaveShortcut?: () => void;
   onOpenWikiLink?: (target: string) => void;
@@ -281,7 +284,9 @@ const SmartCodeBlockView: React.FC<{
 
 export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
   noteId,
+  title,
   value,
+  jumpTarget,
   onChange,
   onSaveShortcut,
   onOpenWikiLink,
@@ -292,6 +297,13 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const initialSplit = useMemo(
+    () => splitDuplicateLeadingH1(value, title || ''),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [noteId]
+  );
+  const hiddenH1PrefixRef = useRef<string>(initialSplit.prefix);
+  hiddenH1PrefixRef.current = initialSplit.prefix;
   const lastEmittedRef = useRef<string>(value);
   const notesRef = useRef(notes);
   notesRef.current = notes;
@@ -387,7 +399,7 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
           transformCopiedText: true,
         }),
       ],
-      content: encodeWikiLinksForEditor(value),
+      content: encodeWikiLinksForEditor(initialSplit.displayBody),
       editorProps: {
         attributes: {
           class: 'kb-prose kb-wysiwyg-content focus:outline-none min-h-[60vh]',
@@ -429,9 +441,10 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
       },
       onUpdate({ editor: ed }) {
         const storage = ed.storage as unknown as { markdown: { getMarkdown: () => string } };
-        const md = storage.markdown.getMarkdown();
-        lastEmittedRef.current = md;
-        onChangeRef.current(md);
+        const mdBody = storage.markdown.getMarkdown();
+        const combined = hiddenH1PrefixRef.current ? `${hiddenH1PrefixRef.current}${mdBody}` : mdBody;
+        lastEmittedRef.current = combined;
+        onChangeRef.current(combined);
         checkPopups(ed);
       },
       onSelectionUpdate({ editor: ed }) {
@@ -446,9 +459,37 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
     if (!editor) return;
     if (value !== lastEmittedRef.current) {
       lastEmittedRef.current = value;
-      editor.commands.setContent(encodeWikiLinksForEditor(value), { emitUpdate: false });
+      const nextSplit = splitDuplicateLeadingH1(value, title || '');
+      hiddenH1PrefixRef.current = nextSplit.prefix;
+      editor.commands.setContent(encodeWikiLinksForEditor(nextSplit.displayBody), { emitUpdate: false });
     }
-  }, [value, editor]);
+  }, [value, title, editor]);
+
+  // Scroll to & briefly highlight matched search hit (including code blocks) when opened from global search
+  useEffect(() => {
+    if (!editor || !jumpTarget || jumpTarget.noteId !== noteId || !wrapRef.current) return;
+    const q = (jumpTarget.query || '').trim().toLowerCase();
+    if (!q) return;
+    const timer = window.setTimeout(() => {
+      const root = wrapRef.current?.querySelector('.kb-wysiwyg-content');
+      if (!root) return;
+      const candidates = root.querySelectorAll('p, li, pre, code, h1, h2, h3, h4, td, th, blockquote');
+      let best: HTMLElement | null = null;
+      for (const el of Array.from(candidates)) {
+        if ((el.textContent || '').toLowerCase().includes(q)) {
+          best = el as HTMLElement;
+        }
+      }
+      if (best) {
+        best.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        best.classList.add('ring-2', 'ring-amber-400', 'bg-amber-300/25', 'rounded-md');
+        window.setTimeout(() => {
+          best?.classList.remove('ring-2', 'ring-amber-400', 'bg-amber-300/25', 'rounded-md');
+        }, 2600);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [editor, jumpTarget, noteId]);
 
   const checkPopups = (ed: ReturnType<typeof useEditor>) => {
     if (!ed || !wrapRef.current) return;

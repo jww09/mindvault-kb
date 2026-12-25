@@ -29,9 +29,17 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { EditorLayout, NoteDetail, NoteHistoryItem, NoteSummary } from '../types';
+import type {
+  EditorLayout,
+  NoteDetail,
+  NoteHistoryItem,
+  NoteSummary,
+  SavedSearchContext,
+  SearchJumpTarget,
+} from '../types';
 import { api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
+import { splitDuplicateLeadingH1 } from '../utils/noteLabels';
 import { MarkdownEditor } from './MarkdownEditor';
 import { WysiwygEditor } from './WysiwygEditor';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -56,6 +64,9 @@ interface NoteWorkspaceProps {
   focusMode: boolean;
   isDark: boolean;
   layout: EditorLayout;
+  jumpTarget?: SearchJumpTarget | null;
+  lastSearchContext?: SavedSearchContext | null;
+  onReturnToSearch?: () => void;
   onChangeLayout: (layout: EditorLayout) => void;
   onToggleFocusMode: () => void;
   onGoBack: () => void;
@@ -102,6 +113,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   focusMode,
   isDark,
   layout,
+  jumpTarget,
+  lastSearchContext,
+  onReturnToSearch,
   onChangeLayout,
   onToggleFocusMode,
   onGoBack,
@@ -145,11 +159,47 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestNoteRef = useRef(note);
   latestNoteRef.current = note;
+  const dirtyDraftsRef = useRef<Map<string, string>>(new Map());
+  const bodyDraftRef = useRef(bodyDraft);
+  bodyDraftRef.current = bodyDraft;
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
 
   useEffect(() => {
-    setBodyDraft(note.body);
+    const prevId = latestNoteRef.current.id;
+    // Flush any unsaved draft cleanly when switching notes — never silently lose input or write to the wrong note!
+    return () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (saveStateRef.current === 'dirty') {
+        const unsavedBody = bodyDraftRef.current;
+        dirtyDraftsRef.current.set(prevId, unsavedBody);
+        void api
+          .updateNote({ id: prevId, body: unsavedBody })
+          .then(() => {
+            dirtyDraftsRef.current.delete(prevId);
+          })
+          .catch(() => {
+            onToast('上一篇笔记保存失败，草稿已暂存内存，切回可继续保存');
+          });
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [note.id]);
+
+  useEffect(() => {
+    const recoveredDraft = dirtyDraftsRef.current.get(note.id);
+    if (recoveredDraft !== undefined && recoveredDraft !== note.body) {
+      setBodyDraft(recoveredDraft);
+      setSaveState('dirty');
+      onToast('已恢复上次未保存成功的草稿');
+    } else {
+      setBodyDraft(note.body);
+      setSaveState('saved');
+    }
     setInlineTitle(note.title);
-    setSaveState('saved');
     setMenuOpen(false);
     setAiActionResult(null);
     setAiMessages([]);
@@ -183,10 +233,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         body: nextBody,
       });
       onNoteUpdated(updated);
+      dirtyDraftsRef.current.delete(target.id);
       setSaveState('saved');
     } catch (err) {
+      dirtyDraftsRef.current.set(latestNoteRef.current.id, nextBody);
       setSaveState('dirty');
-      onToast(err instanceof Error ? err.message : '保存失败');
+      onToast(err instanceof Error ? err.message : '保存失败，草稿已保留');
     }
   };
 
@@ -412,6 +464,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     }
   };
 
+  const titleDupCount = notes.filter((n) => n.title === note.title).length;
+
   const notionPageHeader = (
     <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]/70">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
@@ -420,12 +474,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         <span
           title={
             note.typeSource === 'folder'
-              ? '当前未显式指定 type，系统按目录推导分类'
-              : '当前按笔记属性中的显式 type 归类'
+              ? '当前未在 frontmatter 指定 type，系统按目录推导分类'
+              : '当前按文档自身属性中的 type 归类'
           }
           className="px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[10px]"
         >
-          归类：{note.typeSource === 'folder' ? '按目录推导' : '显式属性'}
+          {note.typeSource === 'folder' ? '按目录归类' : '按文档类型归类'}
         </span>
         <span>·</span>
         <span>{note.charCount} 字</span>
@@ -693,38 +747,44 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
           </button>
         )}
 
-        {/* Clear action names + instant undo support */}
-        <span className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 hidden sm:inline-block" />
-        <button
-          type="button"
-          onClick={() => {
-            setPendingUndoBody(bodyDraft);
-            const next = `${bodyDraft.trimEnd()}${ZORO_THREE_SWORD_TEMPLATE}`;
-            setBodyDraft(next);
-            void persistBody(next);
-            onToast('已插入排查清单（索隆三刀流），可随时一键撤销');
-          }}
-          title="索隆 · 三刀流：插入结构化问题排查清单"
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-emerald-600 text-[var(--text-secondary)] cursor-pointer"
-        >
-          <CharacterAvatar characterId="zoro" size="xs" ring={false} className="!w-4 !h-4" />
-          <span>排查清单</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setPendingUndoBody(bodyDraft);
-            const next = `${bodyDraft.trimEnd()}${LAW_ROOM_BREAKDOWN_TEMPLATE}`;
-            setBodyDraft(next);
-            void persistBody(next);
-            onToast('已插入任务拆分模板（罗 ROOM），可随时一键撤销');
-          }}
-          title="特拉法尔加·罗 · ROOM：将大问题拆解为原子子任务"
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500 text-[var(--text-secondary)] cursor-pointer"
-        >
-          <CharacterAvatar characterId="law" size="xs" ring={false} className="!w-4 !h-4" />
-          <span>拆分任务</span>
-        </button>
+        {/* P2: Surface context-relevant helpers cleanly per note type */}
+        {(isIssueType || isProjectType || bodyDraft.trim().length > 0) && (
+          <span className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 hidden sm:inline-block" />
+        )}
+        {isIssueType && (
+          <button
+            type="button"
+            onClick={() => {
+              setPendingUndoBody(bodyDraft);
+              const next = `${bodyDraft.trimEnd()}${ZORO_THREE_SWORD_TEMPLATE}`;
+              setBodyDraft(next);
+              void persistBody(next);
+              onToast('已插入排查清单（索隆三刀流），可随时一键撤销');
+            }}
+            title="索隆 · 三刀流：插入结构化问题排查清单"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-emerald-600 text-[var(--text-secondary)] cursor-pointer"
+          >
+            <CharacterAvatar characterId="zoro" size="xs" ring={false} className="!w-4 !h-4" />
+            <span>排查清单</span>
+          </button>
+        )}
+        {isProjectType && (
+          <button
+            type="button"
+            onClick={() => {
+              setPendingUndoBody(bodyDraft);
+              const next = `${bodyDraft.trimEnd()}${LAW_ROOM_BREAKDOWN_TEMPLATE}`;
+              setBodyDraft(next);
+              void persistBody(next);
+              onToast('已插入任务拆分模板（罗 ROOM），可随时一键撤销');
+            }}
+            title="特拉法尔加·罗 · ROOM：将大问题拆解为原子子任务"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500 text-[var(--text-secondary)] cursor-pointer"
+          >
+            <CharacterAvatar characterId="law" size="xs" ring={false} className="!w-4 !h-4" />
+            <span>拆分任务</span>
+          </button>
+        )}
         {bodyDraft.trim().length > 0 && (
           <button
             type="button"
@@ -796,10 +856,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
           <div className="flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0">
             {openTabs.map((tab) => {
               const active = tab.id === note.id;
+              const dup = openTabs.filter((t) => t.title === tab.title).length > 1 || (tab.id === note.id && titleDupCount > 1);
               return (
                 <div
                   key={tab.id}
-                  className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg text-xs max-w-[170px] shrink-0 transition-colors ${
+                  title={tab.id}
+                  className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg text-xs max-w-[190px] shrink-0 transition-colors ${
                     active
                       ? 'bg-[var(--bg-muted)] text-[var(--text-primary)] font-medium border border-[var(--border-subtle)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
@@ -810,7 +872,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                     onClick={() => onOpenNote(tab.id)}
                     className="truncate text-left cursor-pointer"
                   >
-                    {tab.title}
+                    {dup ? `${tab.title} (${tab.id.split('/')[0] || '根'})` : tab.title}
                   </button>
                   {openTabs.length > 1 && (
                     <button
@@ -832,6 +894,16 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
 
         {/* Right Controls */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {lastSearchContext && onReturnToSearch && (
+            <button
+              type="button"
+              onClick={onReturnToSearch}
+              title={`返回刚才的搜索：「${lastSearchContext.query || '全部'}」`}
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-[11px] text-[var(--text-secondary)] cursor-pointer"
+            >
+              <span>↩ 返回搜索</span>
+            </button>
+          )}
           <span
             className={`hidden sm:inline-block text-[11px] px-2 py-0.5 rounded-full ${
               saveState === 'saved'
@@ -1035,7 +1107,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
             <div className="min-w-0 h-full w-full overflow-hidden">
               <WysiwygEditor
                 noteId={note.id}
+                title={note.title}
                 value={bodyDraft}
+                jumpTarget={jumpTarget}
                 onChange={handleBodyChange}
                 onSaveShortcut={() => void persistBody(bodyDraft)}
                 onOpenWikiLink={onOpenWikiLink}
@@ -1075,21 +1149,18 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               <div className={layout === 'read' ? 'max-w-[780px] mx-auto pb-20 space-y-5' : 'pb-20'}>
                 {layout === 'read' && notionPageHeader}
                 <MarkdownPreview
-                  content={
-                    layout === 'read'
-                      ? bodyDraft.replace(
-                          new RegExp(`^\\s*#\\s+${note.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:\\r?\\n)+`),
-                          ''
-                        )
-                      : bodyDraft
-                  }
+                  content={splitDuplicateLeadingH1(bodyDraft, note.title).displayBody}
+                  highlightQuery={jumpTarget?.noteId === note.id ? jumpTarget.query : undefined}
+                  jumpToken={jumpTarget?.noteId === note.id ? jumpTarget.token : undefined}
                   isDark={isDark}
                   notes={notes}
                   onOpenWikiLink={onOpenWikiLink}
                   onSelectTag={onSelectTag}
                   onToggleTask={(nextBody) => {
-                    setBodyDraft(nextBody);
-                    void persistBody(nextBody);
+                    const prefix = splitDuplicateLeadingH1(bodyDraft, note.title).prefix;
+                    const merged = prefix ? `${prefix}${nextBody}` : nextBody;
+                    setBodyDraft(merged);
+                    void persistBody(merged);
                   }}
                 />
               </div>

@@ -20,6 +20,8 @@ interface MarkdownPreviewProps {
   content: string;
   isDark: boolean;
   notes: NoteSummary[];
+  highlightQuery?: string;
+  jumpToken?: number;
   onOpenWikiLink: (target: string) => void;
   onSelectTag?: (tag: string) => void;
   onToggleTask?: (nextContent: string) => void;
@@ -220,12 +222,39 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   content,
   isDark,
   notes,
+  highlightQuery,
+  jumpToken,
   onOpenWikiLink,
   onSelectTag,
   onToggleTask,
   className = '',
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const processed = useMemo(() => preprocessKnowledgeMarkdown(content), [content]);
+
+  useEffect(() => {
+    const q = (highlightQuery || '').trim().toLowerCase();
+    if (!q || !jumpToken || !containerRef.current) return;
+    const timer = window.setTimeout(() => {
+      const root = containerRef.current;
+      if (!root) return;
+      const blocks = root.querySelectorAll('p, li, pre, code, h1, h2, h3, h4, td, th, blockquote');
+      let best: HTMLElement | null = null;
+      for (const el of Array.from(blocks)) {
+        if ((el.textContent || '').toLowerCase().includes(q)) {
+          best = el as HTMLElement;
+        }
+      }
+      if (best) {
+        best.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        best.classList.add('ring-2', 'ring-amber-400', 'bg-amber-300/25', 'rounded-md');
+        window.setTimeout(() => {
+          best?.classList.remove('ring-2', 'ring-amber-400', 'bg-amber-300/25', 'rounded-md');
+        }, 2600);
+      }
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [highlightQuery, jumpToken, content]);
 
   // Build quick resolution set for coloring resolved vs unresolved wikilinks
   const resolvedSet = useMemo(() => {
@@ -268,7 +297,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   };
 
   return (
-    <div className={`kb-prose ${className}`}>
+    <div ref={containerRef} className={`kb-prose ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[rehypeKatex, rehypeHighlight]}

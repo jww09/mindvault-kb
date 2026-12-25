@@ -35,6 +35,7 @@ import {
   noteMatchesSpace,
   type ResolvedSpace,
 } from '../spaces';
+import { formatSpaceCountLabel } from '../utils/noteLabels';
 import { CharacterAvatar } from './CharacterAvatar';
 import { SPACE_MASCOT_MAP } from '../data/onePieceCharacters';
 
@@ -120,6 +121,33 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [filterText, setFilterText] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string | null>(null);
+  const noteRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Auto-expand the active note's folder (and parents) and scroll row into view
+  useEffect(() => {
+    if (!activeNoteId || !overview) return;
+    const hit = overview.notes.find((n) => n.id === activeNoteId);
+    if (!hit) return;
+    if (hit.folder) {
+      const parts = hit.folder.split('/');
+      setExpandedFolders((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (let i = 0; i < parts.length; i++) {
+          const p = parts.slice(0, i + 1).join('/');
+          if (!next[p]) {
+            next[p] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    const timer = window.setTimeout(() => {
+      noteRowRefs.current[activeNoteId]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [activeNoteId, overview]);
   const [ctxMenu, setCtxMenu] = useState<
     | { kind: 'folder'; x: number; y: number; folder: string; displayName: string; noteCount: number }
     | { kind: 'note'; x: number; y: number; note: NoteSummary }
@@ -408,8 +436,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     return (
       <div
         key={note.id}
+        ref={(el) => {
+          noteRowRefs.current[note.id] = el;
+        }}
         style={{ paddingLeft: `${indentPx}px` }}
         onContextMenu={(e) => openNoteContextMenu(e, note)}
+        title={note.folder ? `${note.folder}/${note.fileName}` : note.fileName}
         className={`group flex items-center justify-between pr-1.5 py-1.5 rounded-lg transition-colors ${
           isActive
             ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
@@ -460,6 +492,19 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     );
   };
 
+  const headerCountLabel = useMemo(() => {
+    const ws = overview?.stats.workStats;
+    const pendingTodos = overview?.stats.pendingTodos ?? (overview?.todos || []).filter((t) => !t.done).length;
+    return formatSpaceCountLabel(activeSpace.id, {
+      totalNotes: overview?.stats.totalNotes ?? 0,
+      scopedNotes: scopedNotes.length,
+      activeProjects: ws?.activeProjects ?? 0,
+      openIssues: (ws?.openIssues ?? 0) + (ws?.investigatingIssues ?? 0),
+      pendingTodos,
+      skillsCount: ws?.skillsCount ?? 0,
+    });
+  }, [overview, activeSpace.id, scopedNotes.length]);
+
   return (
     <aside
       style={{ width: `${sidebarWidth}px` }}
@@ -483,12 +528,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             rounded="full"
             className="op-portrait-tint"
           />
-          <span className="font-semibold text-[13.5px] truncate text-[var(--text-primary)] group-hover:text-[var(--accent)]">
-            {activeSpace.name}
-          </span>
-          <span className="text-[11px] text-[var(--text-muted)] shrink-0">
-            {scopedNotes.length}
-          </span>
+          <div className="min-w-0">
+            <div className="font-semibold text-[13.5px] truncate text-[var(--text-primary)] group-hover:text-[var(--accent)]">
+              {activeSpace.name}
+            </div>
+            <div className="text-[10.5px] text-[var(--text-muted)] truncate leading-tight">
+              {headerCountLabel}
+            </div>
+          </div>
         </button>
 
         <div className="flex items-center gap-0.5 shrink-0">

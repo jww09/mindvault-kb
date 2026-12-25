@@ -12,14 +12,25 @@ import {
   FileSpreadsheet,
   FolderOpen,
   RefreshCw,
+  Search,
   Send,
   Sparkles,
   Square,
   Swords,
   X,
 } from 'lucide-react';
-import type { IssueStatus, NoteSummary, TodoItem, VaultOverview, ViewMode, WorkFileItem } from '../types';
+import type {
+  ClassificationConflict,
+  DismissedConflict,
+  IssueStatus,
+  NoteSummary,
+  TodoItem,
+  VaultOverview,
+  ViewMode,
+  WorkFileItem,
+} from '../types';
 import { formatFolderDisplayName, isProjectFolder, noteMatchesSpace, type ResolvedSpace } from '../spaces';
+import { formatConflictSentence, isConflictDismissed } from '../utils/noteLabels';
 import {
   CompassWatermark,
   ONE_PIECE_QUOTES,
@@ -46,7 +57,11 @@ interface HomeDashboardProps {
   captainName: string;
   captainAvatar: string;
   recentNoteIds?: string[];
+  dismissedConflicts?: Record<string, DismissedConflict>;
   onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string, explicitTitle?: string) => Promise<void>;
+  onResolveConflict?: (conflict: ClassificationConflict, mode: 'retype' | 'move') => void;
+  onDismissConflict?: (conflict: ClassificationConflict) => void;
+  onOpenFolder?: (folder: string) => void;
   onToggleTodo?: (todo: TodoItem) => Promise<void>;
   onAddTodo?: (text: string, folder: string) => Promise<void>;
   onSelectNote: (id: string) => void;
@@ -74,7 +89,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   captainName,
   captainAvatar,
   recentNoteIds = [],
+  dismissedConflicts,
   onQuickCapture,
+  onResolveConflict,
+  onDismissConflict,
+  onOpenFolder,
   onToggleTodo,
   onAddTodo,
   onSelectNote,
@@ -96,16 +115,24 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [quickTitle, setQuickTitle] = useState('');
   const [quickText, setQuickText] = useState('');
   const [quickFolder, setQuickFolder] = useState('');
-  const [captureKind, setCaptureKind] = useState<QuickCaptureKind>('issue');
+  const [captureKind, setCaptureKind] = useState<QuickCaptureKind>('fleeting');
+  const [captureError, setCaptureError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [activityTab, setActivityTab] = useState<'visited' | 'edited' | 'pinned'>('visited');
   const [quoteIdx, setQuoteIdx] = useState(() => Math.floor(Math.random() * ONE_PIECE_QUOTES.length));
   const [crewExpanded, setCrewExpanded] = useState(false);
   const [posterOpen, setPosterOpen] = useState(false);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const searchHotkey = isMac ? '⌘K' : 'Ctrl+K';
 
   const isSingleSpace = activeSpace.id !== 'all';
   const allNotes = overview?.notes || [];
   const allTodos = overview?.todos || [];
-  const conflicts = overview?.stats.conflicts || [];
+  const allConflicts = overview?.stats.conflicts || [];
+  const activeConflicts = useMemo(
+    () => allConflicts.filter((c) => !isConflictDismissed(c, dismissedConflicts)),
+    [allConflicts, dismissedConflicts]
+  );
 
   const scopedNotes = useMemo(
     () => allNotes.filter((n) => noteMatchesSpace(n.folder, activeSpace)),
@@ -141,7 +168,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       .slice(0, 5);
   }, [allNotes]);
 
-  const recentNotes = useMemo(() => {
+  const visitedNotes = useMemo(() => {
     const byId = new Map(allNotes.map((n) => [n.id, n]));
     const picked: NoteSummary[] = [];
     for (const id of recentNoteIds) {
@@ -155,6 +182,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     return picked.slice(0, 5);
   }, [allNotes, recentNoteIds]);
 
+  const editedNotes = useMemo(
+    () => [...allNotes].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 5),
+    [allNotes]
+  );
+
+  const pinnedNotes = useMemo(
+    () => allNotes.filter((n) => n.pinned).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 5),
+    [allNotes]
+  );
+
+  const displayedActivityNotes =
+    activityTab === 'visited' ? visitedNotes : activityTab === 'edited' ? editedNotes : pinnedNotes;
+
   const pendingTodos = useMemo(() => allTodos.filter((t) => !t.done).slice(0, 5), [allTodos]);
 
   const weatherAlerts = useMemo(() => {
@@ -166,17 +206,20 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     return { overdue, dueSoon, p0Open };
   }, [activeProjects, urgentIssues]);
 
-  const handleCapture = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCapture = async (e?: React.FormEvent | React.KeyboardEvent) => {
+    e?.preventDefault();
     const trimmed = quickText.trim();
     const cleanTitle = quickTitle.trim();
     if ((!trimmed && !cleanTitle) || submitting) return;
     setSubmitting(true);
+    setCaptureError(null);
     try {
       const targetFolder = quickFolder || (isSingleSpace ? activeSpace.defaultFolder : undefined);
-      await onQuickCapture(trimmed || cleanTitle, captureKind, targetFolder, cleanTitle || undefined);
+      await onQuickCapture(quickText.trimEnd() || cleanTitle, captureKind, targetFolder, cleanTitle || undefined);
       setQuickTitle('');
       setQuickText('');
+    } catch (err) {
+      setCaptureError(err instanceof Error ? err.message : '保存失败，已保留当前草稿');
     } finally {
       setSubmitting(false);
     }
@@ -362,7 +405,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 </h1>
                 {!isSingleSpace && (
                   <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    · 项目 {workStats?.activeProjects ?? 0} · 问题 {(workStats?.openIssues ?? 0) + (workStats?.investigatingIssues ?? 0)} · 待办 {overview?.stats.pendingTodos ?? 0} · 技能 {workStats?.skillsCount ?? 0}
+                    · {workStats?.activeProjects ?? 0} 个项目 · {(workStats?.openIssues ?? 0) + (workStats?.investigatingIssues ?? 0)} 条待解 · {overview?.stats.pendingTodos ?? 0} 项待办 · {workStats?.skillsCount ?? 0} 项技能
                   </span>
                 )}
               </div>
@@ -439,26 +482,86 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         </div>
 
-        {/* Classification Conflict Notice (ONLY shown if folder vs explicit frontmatter type disagree) */}
-        {!isSingleSpace && conflicts.length > 0 && (
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                检测到 {conflicts.length} 篇笔记的目录与显式类型不一致（已按显式类型统计，不会自动改写你的文件）：
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {conflicts.slice(0, 3).map((c) => (
+        {/* Prominent Global Full-Text Search Bar (P1-04) */}
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          className="w-full flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-xs text-[var(--text-muted)] transition-colors cursor-pointer shadow-2xs"
+        >
+          <span className="flex items-center gap-2 min-w-0 truncate">
+            <Search className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <span className="truncate">全文搜索全部空间（标题、正文、代码块、命令、报错、脚本文件）…</span>
+          </span>
+          <kbd className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] font-mono shrink-0">
+            {searchHotkey}
+          </kbd>
+        </button>
+
+        {/* Classification Conflict Notice (P0-3: plain Chinese + actionable choices) */}
+        {!isSingleSpace && activeConflicts.length > 0 && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-amber-800 dark:text-amber-300">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {activeConflicts.length === 1
+                    ? formatConflictSentence(activeConflicts[0])
+                    : `检测到 ${activeConflicts.length} 篇笔记的目录与类型不一致（均按笔记自身类型统计，不会自动改写文件）。`}
+                </span>
+              </div>
+              {activeConflicts.length > 2 && (
                 <button
-                  key={c.id}
                   type="button"
-                  onClick={() => onSelectNote(c.id)}
-                  className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-amber-500/30 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer"
-                  title={c.reason}
+                  onClick={onOpenChopperCheckup}
+                  className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
                 >
-                  {c.title}（{c.currentType}）
+                  在健康检查中查看全部
                 </button>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              {activeConflicts.slice(0, 2).map((c) => (
+                <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 pl-5">
+                  {activeConflicts.length > 1 && (
+                    <span className="text-[11px] text-[var(--text-secondary)]">{formatConflictSentence(c)}</span>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => onSelectNote(c.id)}
+                      className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-amber-500/30 hover:border-[var(--accent)] text-[var(--text-primary)] cursor-pointer"
+                    >
+                      查看笔记
+                    </button>
+                    {onResolveConflict && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onResolveConflict(c, 'retype')}
+                          className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-amber-500/30 hover:border-[var(--accent)] text-[var(--text-primary)] cursor-pointer"
+                        >
+                          修改类型
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onResolveConflict(c, 'move')}
+                          className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-amber-500/30 hover:border-[var(--accent)] text-[var(--text-primary)] cursor-pointer"
+                        >
+                          移动笔记
+                        </button>
+                      </>
+                    )}
+                    {onDismissConflict && (
+                      <button
+                        type="button"
+                        onClick={() => onDismissConflict(c)}
+                        className="px-2 py-0.5 rounded-md text-[var(--text-muted)] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                      >
+                        保留现状
+                      </button>
+                    )}
+                  </div>
+                </div>
               ))}
             </div>
           </div>
@@ -509,6 +612,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1 text-[11px]">
               {[
+                { id: 'fleeting', label: '随手记' },
                 { id: 'issue', label: '问题复盘' },
                 { id: 'project', label: '新项目' },
                 { id: 'todo', label: '待办' },
@@ -543,8 +647,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </select>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-            {captureKind !== 'todo' && (
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2">
+            {captureKind !== 'todo' && captureKind !== 'fleeting' && (
               <input
                 value={quickTitle}
                 onChange={(e) => setQuickTitle(e.target.value)}
@@ -555,16 +659,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                       ? '问题标题（如：接口503超时）'
                       : '技能标题'
                 }
-                className="sm:w-52 shrink-0 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                className="sm:w-52 shrink-0 px-2.5 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
               />
             )}
-            <input
+            <textarea
+              rows={2}
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
               placeholder={
                 captureKind === 'todo'
-                  ? '输入要做的待办事项，回车直接写入清单...'
-                  : '补充现象、报错命令或要点（Ctrl+Enter 保存）...'
+                  ? '输入要做的待办事项（Enter 换行，Ctrl+Enter 保存）...'
+                  : captureKind === 'fleeting'
+                    ? '随手记一句话或粘贴多行日志，不强制选项目（Enter 换行，Ctrl+Enter 保存）...'
+                    : '补充现象、多行报错日志或要点（保留换行与缩进，Ctrl+Enter 保存）...'
               }
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -572,17 +679,20 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   void handleCapture(e);
                 }
               }}
-              className="flex-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+              className="flex-1 min-h-[52px] max-h-48 resize-y px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs leading-relaxed font-sans text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
             />
             <button
               type="submit"
               disabled={(!quickText.trim() && !quickTitle.trim()) || submitting}
-              className="inline-flex items-center justify-center gap-1 px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer shrink-0"
+              className="inline-flex items-center justify-center gap-1 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{captureKind === 'todo' ? '加待办' : '记录'}</span>
+              <span>{submitting ? '保存中...' : captureKind === 'todo' ? '加待办' : '记录'}</span>
             </button>
           </div>
+          {captureError && (
+            <p className="text-[11px] text-rose-600 dark:text-rose-400">保存失败：{captureError}（草稿已保留）</p>
+          )}
         </form>
 
         {/* Above-the-Fold 2x2 Work Dashboard */}
@@ -608,13 +718,13 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-            {/* Panel 1: Active Projects & Folders */}
+            {/* Panel 1: Active Projects (NO folders mixed inside!) */}
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
                   <FolderOpen className="w-4 h-4 text-[var(--ocean)]" />
                   <span>进行中的项目</span>
-                  <span className="font-normal text-[var(--text-muted)]">({activeProjects.length})</span>
+                  <span className="font-normal text-[var(--text-muted)]">({activeProjects.length} 个项目)</span>
                 </h2>
                 <button
                   type="button"
@@ -636,7 +746,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold truncate">{p.title}</div>
                       <div className="text-[10.5px] text-[var(--text-muted)] truncate">
-                        {p.blocked ? `⛔ 阻塞：${p.blockedReason || '等待解除'}` : p.nextAction || p.excerpt || '点击补充下一步'}
+                        {p.blocked ? `阻塞：${p.blockedReason || '等待解除'}` : p.nextAction || p.excerpt || '点击补充下一步'}
                       </div>
                     </div>
                     <span className="text-[10.5px] text-[var(--text-muted)] shrink-0">
@@ -644,23 +754,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     </span>
                   </button>
                 ))}
-                {activeProjects.length === 0 && projectFolders.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {projectFolders.map((pf) => (
-                      <button
-                        key={pf}
-                        type="button"
-                        onClick={() => onSelectSpace('projects')}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-xs font-medium cursor-pointer"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5 text-[var(--ocean)]" />
-                        <span>{formatFolderDisplayName(pf)}</span>
-                      </button>
-                    ))}
+                {activeProjects.length === 0 && (
+                  <div className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                    <span>暂无进行中的项目（目录中的文档不自动计为项目）。</span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md')}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-medium cursor-pointer"
+                    >
+                      + 立项新项目
+                    </button>
                   </div>
-                )}
-                {activeProjects.length === 0 && projectFolders.length === 0 && (
-                  <p className="text-xs text-[var(--text-muted)] py-3">暂无进行中的项目，在上方快速记录或点「新建」立项。</p>
                 )}
               </div>
             </div>
@@ -671,7 +775,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
                   <Swords className="w-4 h-4 text-red-600 dark:text-red-400" />
                   <span>待解决问题</span>
-                  <span className="font-normal text-[var(--text-muted)]">({urgentIssues.length})</span>
+                  <span className="font-normal text-[var(--text-muted)]">({urgentIssues.length} 条)</span>
                 </h2>
                 <button
                   type="button"
@@ -715,23 +819,33 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
             </div>
 
-            {/* Panel 3: Recent Edited & Visited */}
+            {/* Panel 3: Recent Visited / Recent Edited / Favorites (reusing pinned) */}
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
-                  <Clock className="w-4 h-4 text-[var(--text-muted)]" />
-                  <span>最近访问与编辑</span>
-                </h2>
-                <button
-                  type="button"
-                  onClick={onOpenCommandPalette}
-                  className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                >
-                  全文搜索
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-muted)] text-[11px]">
+                  {[
+                    { id: 'visited', label: '最近访问' },
+                    { id: 'edited', label: '最近编辑' },
+                    { id: 'pinned', label: `收藏 (${pinnedNotes.length})` },
+                  ].map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setActivityTab(t.id as 'visited' | 'edited' | 'pinned')}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                        activityTab === t.id
+                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] font-semibold shadow-2xs'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <Clock className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
               </div>
               <div className="space-y-1">
-                {recentNotes.map((n) => (
+                {displayedActivityNotes.map((n) => (
                   <button
                     key={n.id}
                     type="button"
@@ -744,8 +858,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     </span>
                   </button>
                 ))}
-                {recentNotes.length === 0 && (
-                  <p className="text-xs text-[var(--text-muted)] py-3">暂无记录，新建第一篇工作文档开始积累。</p>
+                {displayedActivityNotes.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)] py-3">
+                    {activityTab === 'pinned'
+                      ? '暂无收藏笔记（在笔记右上角点图钉置顶即可出现在这里）。'
+                      : '暂无记录，新建第一篇工作文档开始积累。'}
+                  </p>
                 )}
               </div>
             </div>
@@ -756,7 +874,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
                   <CheckSquare className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                   <span>待办事项</span>
-                  <span className="font-normal text-[var(--text-muted)]">({overview?.stats.pendingTodos ?? 0})</span>
+                  <span className="font-normal text-[var(--text-muted)]">({overview?.stats.pendingTodos ?? 0} 项待办)</span>
                 </h2>
                 <button
                   type="button"
@@ -795,6 +913,33 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 )}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Separate Common Folders Strip (NOT mixed inside 进行中的项目!) */}
+        {!isSingleSpace && projectFolders.length > 0 && (
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-4 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-[var(--text-secondary)] shrink-0 mr-1">常用目录：</span>
+            {projectFolders.map((pf) => {
+              const docCount = allNotes.filter((n) => n.folder === pf || n.folder.startsWith(`${pf}/`)).length;
+              const fileCount = (overview?.files || []).filter((f) => f.folder === pf || f.folder.startsWith(`${pf}/`)).length;
+              return (
+                <button
+                  key={pf}
+                  type="button"
+                  onClick={() => (onOpenFolder ? onOpenFolder(pf) : onSelectSpace('all'))}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-xs cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--ocean)]" />
+                  <span className="font-medium text-[var(--text-primary)]">{formatFolderDisplayName(pf)}</span>
+                  <span className="text-[10.5px] text-[var(--text-muted)]">
+                    {docCount === 0 && fileCount === 0
+                      ? '空目录'
+                      : `${docCount} 篇文档${fileCount > 0 ? ` · ${fileCount} 文件` : ''}`}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         )}
 

@@ -11,48 +11,65 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import type { NoteSummary } from '../types';
+import type { ClassificationConflict, DismissedConflict, NoteSummary } from '../types';
 import { CharacterAvatar } from './CharacterAvatar';
+import { formatConflictSentence, isConflictDismissed } from '../utils/noteLabels';
 
 /* -------------------- Chopper: Knowledge Base Health Checkup -------------------- */
 export const ChopperCheckupModal: React.FC<{
   open: boolean;
   notes: NoteSummary[];
+  conflicts?: ClassificationConflict[];
+  dismissedConflicts?: Record<string, DismissedConflict>;
   onClose: () => void;
   onSelectNote: (id: string) => void;
-}> = ({ open, notes, onClose, onSelectNote }) => {
+  onResolveConflict?: (conflict: ClassificationConflict, mode: 'retype' | 'move') => void;
+  onDismissConflict?: (conflict: ClassificationConflict) => void;
+  onRestoreConflict?: (noteId: string) => void;
+}> = ({
+  open,
+  notes,
+  conflicts = [],
+  dismissedConflicts,
+  onClose,
+  onSelectNote,
+  onResolveConflict,
+  onDismissConflict,
+  onRestoreConflict,
+}) => {
   const report = useMemo(() => {
     const today = new Date().toISOString().slice(0, 10);
     const sevenDaysAgo = Date.now() - 7 * 86400_000;
 
     const islands = notes.filter(
-      (n) => n.backlinkCount === 0 && n.outgoingCount === 0 && n.type !== 'daily'
+      (n) => n.backlinkCount === 0 && n.outgoingCount === 0 && (n.effectiveType || n.type) !== 'daily'
     );
     const noTags = notes.filter((n) => n.tags.length === 0);
-    const shortDrafts = notes.filter((n) => n.charCount < 50 && n.type !== 'daily');
+    const shortDrafts = notes.filter((n) => n.charCount < 50 && (n.effectiveType || n.type) !== 'daily');
     const overdueProjects = notes.filter(
       (n) =>
-        (n.type === 'project' || n.topCategory === '01-Projects-当前项目') &&
+        (n.effectiveType || n.type) === 'project' &&
         n.status !== 'evergreen' &&
         n.status !== 'archived' &&
         n.due &&
         n.due < today
     );
     const staleIssues = notes.filter((n) => {
-      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-      if (!isIssue) return false;
+      if ((n.effectiveType || n.type) !== 'issue') return false;
       const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
       if (st === 'resolved' || st === 'archived') return false;
       return n.mtimeMs < sevenDaysAgo;
     });
     const unresolvedOutcome = notes.filter((n) => {
-      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-      if (!isIssue) return false;
+      if ((n.effectiveType || n.type) !== 'issue') return false;
       const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
       return st === 'resolved' && !n.outcome;
     });
+    const activeConflicts = conflicts.filter((c) => !isConflictDismissed(c, dismissedConflicts));
+    const keptConflicts = conflicts.filter((c) => isConflictDismissed(c, dismissedConflicts));
 
     const totalIssues =
+      activeConflicts.length * 2 +
       overdueProjects.length * 3 +
       staleIssues.length * 2 +
       unresolvedOutcome.length +
@@ -65,6 +82,8 @@ export const ChopperCheckupModal: React.FC<{
 
     return {
       score,
+      activeConflicts,
+      keptConflicts,
       islands,
       noTags,
       shortDrafts,
@@ -72,7 +91,7 @@ export const ChopperCheckupModal: React.FC<{
       staleIssues,
       unresolvedOutcome,
     };
-  }, [notes]);
+  }, [notes, conflicts, dismissedConflicts]);
 
   if (!open) return null;
 
@@ -171,6 +190,47 @@ export const ChopperCheckupModal: React.FC<{
           </div>
         ) : (
           <div className="space-y-3">
+            {(report.activeConflicts.length > 0 || report.keptConflicts.length > 0) && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/6 p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>目录与类型不一致</span>
+                  </span>
+                  <span className="text-[11px] font-bold text-[var(--text-muted)]">
+                    {report.activeConflicts.length} 项待确认
+                    {report.keptConflicts.length > 0 ? ` · ${report.keptConflicts.length} 项已保留` : ''}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {report.activeConflicts.map((c) => (
+                    <div key={c.id} className="rounded-lg border border-amber-500/25 bg-[var(--bg-elevated)] p-2.5 space-y-1.5 text-xs">
+                      <div className="text-[var(--text-primary)] leading-snug">{formatConflictSentence(c)}</div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        <button type="button" onClick={() => { onSelectNote(c.id); onClose(); }} className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:border-[var(--accent)] cursor-pointer">查看笔记</button>
+                        {onResolveConflict && (
+                          <>
+                            <button type="button" onClick={() => onResolveConflict(c, 'retype')} className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:border-[var(--accent)] cursor-pointer">修改类型</button>
+                            <button type="button" onClick={() => onResolveConflict(c, 'move')} className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:border-[var(--accent)] cursor-pointer">移动笔记</button>
+                          </>
+                        )}
+                        {onDismissConflict && (
+                          <button type="button" onClick={() => onDismissConflict(c)} className="px-2 py-0.5 rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] cursor-pointer">保留现状</button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {report.keptConflicts.map((c) => (
+                    <div key={`kept-${c.id}`} className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] px-1">
+                      <span className="truncate">已保留现状：{c.title}</span>
+                      {onRestoreConflict && (
+                        <button type="button" onClick={() => onRestoreConflict(c.id)} className="text-[var(--accent)] hover:underline shrink-0 cursor-pointer">恢复提醒</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {sections.map((sec) => {
               const Icon = sec.icon;
               return (

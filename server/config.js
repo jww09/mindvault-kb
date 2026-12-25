@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS = {
   dailyFolder: '05-Daily-日记复盘',
   dailyTemplate: '_templates/06-每日复盘.md',
   customSpaces: [], // Array<{ id, name, icon, color, folders: string[] }>
+  dismissedConflicts: {}, // Record<noteId, { currentType: string; folder: string; dismissedAt: string }>
   ai: {
     enabled: true,
     providerName: 'OpenAI 兼容接口',

@@ -1,12 +1,14 @@
 import { createApp } from './app.js';
 import { DEFAULT_PORT, DEFAULT_VAULT_DIR } from './config.js';
 
-const { app, vaultService } = await createApp();
+const vaultDir = process.env.VAULT_DIR || DEFAULT_VAULT_DIR;
+const dataDir = process.env.DATA_DIR || undefined;
+const { app, vaultService } = await createApp({ vaultDir, dataDir });
 
 const server = app.listen(DEFAULT_PORT, '127.0.0.1', () => {
   console.log(`\n  [伟大航路 · 航海志] 本地工作与技能库已启动`);
   console.log(`  - 访问地址: http://127.0.0.1:${DEFAULT_PORT}`);
-  console.log(`  - 笔记目录: ${DEFAULT_VAULT_DIR}`);
+  console.log(`  - 笔记目录: ${vaultDir}`);
   console.log(`  - 已索引笔记: ${vaultService.notes.size} 篇\n`);
 });
 

@@ -2,11 +2,14 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { Loader2, PanelLeftOpen } from 'lucide-react';
 import type {
   AppSettings,
+  ClassificationConflict,
   CustomSpace,
   EditorLayout,
   IssueStatus,
   NoteDetail,
   NoteSummary,
+  SavedSearchContext,
+  SearchJumpTarget,
   ThemeMode,
   VaultOverview,
   ViewMode,
@@ -14,11 +17,13 @@ import type {
 } from './types';
 import { api } from './api';
 import { resolveAllSpaces } from './spaces';
+import { findBestSpaceIdForNote, formatTypeLabel } from './utils/noteLabels';
 import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
 import { CrewCodexView } from './components/CrewCodexView';
 import { BrookReviewModal, ChopperCheckupModal } from './components/CrewAbilitiesModal';
+import { ConflictResolveModal, type ConflictActionMode } from './components/ConflictResolveModal';
 import { WorkFileViewer } from './components/WorkFileViewer';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
@@ -83,8 +88,14 @@ export default function App() {
   const [historyStack, setHistoryStack] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
 
-  // Modals
+  // Modals & Cross-Space Navigation Context
   const [commandOpen, setCommandOpen] = useState(false);
+  const [lastSearchCtx, setLastSearchCtx] = useState<SavedSearchContext | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<SearchJumpTarget | null>(null);
+  const [conflictModal, setConflictModal] = useState<{
+    conflict: ClassificationConflict;
+    mode: ConflictActionMode;
+  } | null>(null);
   const [createNoteState, setCreateNoteState] = useState<{
     open: boolean;
     folder?: string;
@@ -196,12 +207,46 @@ export default function App() {
   );
 
   const openNoteById = useCallback(
-    async (id: string, pushHistory = true) => {
+    async (
+      id: string,
+      options?:
+        | boolean
+        | {
+            pushHistory?: boolean;
+            matchLine?: number | null;
+            matchQuery?: string;
+            fromSearch?: SavedSearchContext;
+          }
+    ) => {
+      const pushHistory = typeof options === 'boolean' ? options : (options?.pushHistory ?? true);
+      const opts = typeof options === 'object' ? options : undefined;
       try {
         const detail = await api.getNote(id);
+        // P0-1: Route activeSpace to a view that actually contains this note (never strand LeftSidebar in an empty space!)
+        const nextSpaceId = findBestSpaceIdForNote(
+          detail,
+          activeSpaceId,
+          settings?.customSpaces || []
+        );
+        if (nextSpaceId !== activeSpaceId) {
+          setActiveSpaceId(nextSpaceId);
+        }
         setActiveNote(detail);
         setActiveView('note');
         registerNoteInTabsAndHistory(detail, pushHistory);
+        if (opts?.fromSearch) {
+          setLastSearchCtx(opts.fromSearch);
+        }
+        if (opts?.matchQuery || opts?.matchLine) {
+          setJumpTarget({
+            noteId: detail.id,
+            line: opts.matchLine ?? null,
+            query: opts.matchQuery,
+            token: Date.now(),
+          });
+        } else {
+          setJumpTarget(null);
+        }
         setRecentNoteIds((prev) => {
           const next = [detail.id, ...prev.filter((x) => x !== detail.id)].slice(0, 12);
           try {
@@ -213,7 +258,64 @@ export default function App() {
         showToast(err instanceof Error ? err.message : '打开笔记失败');
       }
     },
-    [registerNoteInTabsAndHistory, showToast]
+    [activeSpaceId, settings?.customSpaces, registerNoteInTabsAndHistory, showToast]
+  );
+
+  const handleDismissConflict = useCallback(
+    async (conflict: ClassificationConflict) => {
+      const nextDismissed = {
+        ...(settings?.dismissedConflicts || {}),
+        [conflict.id]: {
+          currentType: conflict.currentType,
+          folder: conflict.folder,
+          dismissedAt: new Date().toISOString(),
+        },
+      };
+      const saved = await api.saveSettings({ dismissedConflicts: nextDismissed });
+      setSettings(saved);
+      showToast(`已记住对《${conflict.title}》保留现状（类型或目录再次变更后会重新提醒）`);
+    },
+    [settings?.dismissedConflicts, showToast]
+  );
+
+  const handleRestoreConflict = useCallback(
+    async (noteId: string) => {
+      const nextDismissed = { ...(settings?.dismissedConflicts || {}) };
+      delete nextDismissed[noteId];
+      const saved = await api.saveSettings({ dismissedConflicts: nextDismissed });
+      setSettings(saved);
+      showToast('已恢复该笔记的分类提醒');
+    },
+    [settings?.dismissedConflicts, showToast]
+  );
+
+  const handleConfirmRetypeConflict = useCallback(
+    async (conflict: ClassificationConflict, newType: string) => {
+      const full = await api.getNote(conflict.id);
+      const updated = await api.updateNote({
+        id: conflict.id,
+        frontmatter: { ...full.frontmatter, type: newType },
+        body: full.body,
+      });
+      if (activeNote?.id === conflict.id) setActiveNote(updated);
+      await refreshOverview();
+      showToast(`已将《${conflict.title}》类型修改为「${formatTypeLabel(newType)}」`);
+    },
+    [activeNote?.id, refreshOverview, showToast]
+  );
+
+  const handleConfirmMoveConflict = useCallback(
+    async (conflict: ClassificationConflict, targetFolder: string) => {
+      const res = await api.renameNote({ id: conflict.id, newFolder: targetFolder });
+      if (activeNote?.id === conflict.id) setActiveNote(res.note);
+      await refreshOverview();
+      showToast(
+        res.updatedLinksCount > 0
+          ? `已移动《${conflict.title}》并同步更新 ${res.updatedLinksCount} 处引用`
+          : `已将《${conflict.title}》移至目标目录`
+      );
+    },
+    [activeNote?.id, refreshOverview, showToast]
   );
 
   const canGoBack = historyIdx > 0;
@@ -265,12 +367,25 @@ export default function App() {
     async (target: string) => {
       const normalized = target.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase();
       const notes = overview?.notes || [];
-      const match = notes.find(
-        (n) =>
-          n.id.replace(/\.md$/i, '').toLowerCase() === normalized ||
-          n.baseName.toLowerCase() === normalized ||
-          n.title.toLowerCase() === normalized
+      // Prefer exact ID match, then same folder as current note, then title/baseName
+      const exactIdMatch = notes.find(
+        (n) => n.id.replace(/\.md$/i, '').toLowerCase() === normalized
       );
+      const sameFolderMatch =
+        activeNote &&
+        notes.find(
+          (n) =>
+            n.folder === activeNote.folder &&
+            (n.baseName.toLowerCase() === normalized || n.title.toLowerCase() === normalized)
+        );
+      const match =
+        exactIdMatch ||
+        sameFolderMatch ||
+        notes.find(
+          (n) =>
+            n.baseName.toLowerCase() === normalized ||
+            n.title.toLowerCase() === normalized
+        );
 
       if (match) {
         await openNoteById(match.id);
@@ -297,6 +412,7 @@ export default function App() {
       }
     },
     [
+      activeNote,
       overview?.notes,
       openNoteById,
       activeSpace.defaultFolder,
@@ -360,7 +476,7 @@ export default function App() {
           templateBody: `\n# ${title}\n\n## 核心要点 / SOP\n\n${text}\n`,
         },
         fleeting: {
-          folder: targetFolder || settings?.defaultFolder || '01-Projects-当前项目',
+          folder: targetFolder || '00-Inbox-灵感收件箱',
           type: 'fleeting',
           tags: ['速记'],
           extraFm: {},
@@ -815,7 +931,21 @@ export default function App() {
             captainName={captainName}
             captainAvatar={captainAvatar}
             recentNoteIds={recentNoteIds}
+            dismissedConflicts={settings?.dismissedConflicts}
             onQuickCapture={handleQuickCapture}
+            onResolveConflict={(conflict, mode) => setConflictModal({ conflict, mode })}
+            onDismissConflict={(conflict) => void handleDismissConflict(conflict)}
+            onOpenFolder={(folder) => {
+              setActiveSpaceId('all');
+              setActiveView('dashboard');
+              setSidebarCollapsed(false);
+              const firstInFolder = overview?.notes.find(
+                (n) => n.folder === folder || n.folder.startsWith(`${folder}/`)
+              );
+              if (firstInFolder) {
+                void openNoteById(firstInFolder.id);
+              }
+            }}
             onToggleTodo={async (todo) => {
               try {
                 await api.toggleTodo({ noteId: todo.noteId, line: todo.line, done: !todo.done });
@@ -887,6 +1017,9 @@ export default function App() {
             focusMode={focusMode}
             isDark={isDark}
             layout={editorLayout}
+            jumpTarget={jumpTarget}
+            lastSearchContext={lastSearchCtx}
+            onReturnToSearch={() => setCommandOpen(true)}
             onChangeLayout={setEditorLayout}
             onToggleFocusMode={() => setFocusMode((f) => !f)}
             onGoBack={handleGoBack}
@@ -1011,8 +1144,9 @@ export default function App() {
         isDark={isDark}
         currentSpaceFolder={activeSpace.id !== 'all' ? activeSpace.defaultFolder : undefined}
         currentSpaceName={activeSpace.name}
+        initialSearch={lastSearchCtx}
         onClose={() => setCommandOpen(false)}
-        onSelectNote={(id) => void openNoteById(id)}
+        onSelectNote={(id, meta) => void openNoteById(id, { ...meta, pushHistory: true })}
         onSelectFile={(file) => {
           setActiveFile(file);
           setActiveView('file');
@@ -1130,8 +1264,26 @@ export default function App() {
       <ChopperCheckupModal
         open={chopperOpen}
         notes={overview?.notes || []}
+        conflicts={overview?.stats.conflicts || []}
+        dismissedConflicts={settings?.dismissedConflicts}
         onClose={() => setChopperOpen(false)}
         onSelectNote={(id) => void openNoteById(id)}
+        onResolveConflict={(conflict, mode) => {
+          setChopperOpen(false);
+          setConflictModal({ conflict, mode });
+        }}
+        onDismissConflict={(conflict) => void handleDismissConflict(conflict)}
+        onRestoreConflict={(noteId) => void handleRestoreConflict(noteId)}
+      />
+
+      <ConflictResolveModal
+        conflict={conflictModal?.conflict || null}
+        mode={conflictModal?.mode || 'retype'}
+        folders={overview?.folders || []}
+        notes={overview?.notes || []}
+        onClose={() => setConflictModal(null)}
+        onConfirmRetype={handleConfirmRetypeConflict}
+        onConfirmMove={handleConfirmMoveConflict}
       />
 
       <BrookReviewModal

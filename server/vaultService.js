@@ -601,9 +601,10 @@ export class VaultService {
       if (bountyAmount >= r.min) rank = r;
     }
 
-    const evergreenPool = notes.filter(
-      (n) => n.type === 'skill' || n.status === 'evergreen' || n.type === 'permanent'
-    );
+    const evergreenPool = notes.filter((n) => {
+      const eff = n.effectiveType || n.type;
+      return eff === 'skill' || n.status === 'evergreen' || eff === 'permanent';
+    });
     const reviewPool = evergreenPool.length > 0 ? evergreenPool : notes;
     const randomReview =
       reviewPool.length > 0 ? reviewPool[Math.floor(Math.random() * reviewPool.length)] : null;
@@ -697,12 +698,13 @@ export class VaultService {
 
     // Issues linked to this project (either via frontmatter `project` or matching title)
     const linkedIssues = [];
-    if (note.type === 'project' || note.topCategory === '01-Projects-当前项目') {
+    const thisEff = this.classifyNote(note).effectiveType;
+    if (thisEff === 'project') {
       const myTitleLower = note.title.toLowerCase();
       for (const other of this.notes.values()) {
         if (other.id === note.id) continue;
-        const isIssue = other.type === 'issue' || other.topCategory === '07-Issues-悬赏问题';
-        if (!isIssue) continue;
+        const otherEff = this.classifyNote(other).effectiveType;
+        if (otherEff !== 'issue') continue;
         const matchesProject =
           (other.project && other.project.toLowerCase() === myTitleLower) ||
           other.outgoingLinks.some((l) => l.targetId === note.id);
