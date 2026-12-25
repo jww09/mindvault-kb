@@ -306,10 +306,10 @@ export const api = {
       `/api/notes/history/content?id=${encodeURIComponent(id)}&versionId=${encodeURIComponent(versionId)}`
     ),
 
-  restoreNoteHistory: (id: string, versionId: string) =>
+  restoreNoteHistory: (id: string, versionId: string, expectedHash: string) =>
     requestJson<{ note: NoteDetail }>('/api/notes/history/restore', {
       method: 'POST',
-      body: JSON.stringify({ id, versionId }),
+      body: JSON.stringify({ id, versionId, expectedHash }),
     }),
 
   inspectBackup: async (file: File) => {

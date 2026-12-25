@@ -968,3 +968,198 @@ test('Round-5 P1: external edit between history snapshot and rename aborts save 
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-6 P0-1: history restore requires current expectedHash (428 missing, 409 stale)', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const note = await vaultService.createNote({
+      folder: 'R6P1',
+      title: 'T',
+      content: '---\ntitle: T\n---\n# T\n\nV1_HIST\n',
+    });
+    const updated = await vaultService.updateNote(note.id, { body: '# T\n\nV2_PREVIEW\n', expectedHash: note.rawHash });
+    const previewHash = updated.rawHash;
+    const versionId = (await vaultService.listNoteHistory(note.id))[0].versionId;
+    const abs = path.join(dir, 'R6P1', 'T.md');
+
+    // External edit after preview
+    await fs.writeFile(abs, '---\ntitle: T\n---\n# T\n\nexternal after preview\n', 'utf8');
+
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // Missing expectedHash -> 428
+      const rMissing = await fetch(`${base}/api/notes/history/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, versionId }),
+      });
+      assert.equal(rMissing.status, 428, 'Missing expectedHash on history restore must return 428');
+      assert.match(await fs.readFile(abs, 'utf8'), /external after preview/);
+
+      // Stale expectedHash -> 409
+      const rStale = await fetch(`${base}/api/notes/history/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, versionId, expectedHash: previewHash }),
+      });
+      assert.equal(rStale.status, 409, 'Stale expectedHash on history restore must return 409');
+      assert.match(await fs.readFile(abs, 'utf8'), /external after preview/);
+      assert.equal((await vaultService.listNoteHistory(note.id)).length, 1, 'No fake history entry added');
+
+      // Normal restore using live disk hash succeeds and preserves pre-restore external content in history
+      await vaultService.rebuildIndex();
+      const liveHash = vaultService.getNote(note.id).rawHash;
+      const rOk = await fetch(`${base}/api/notes/history/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, versionId, expectedHash: liveHash }),
+      });
+      assert.equal(rOk.status, 200);
+      assert.match(await fs.readFile(abs, 'utf8'), /V1_HIST/);
+      assert.equal((await vaultService.listNoteHistory(note.id)).length, 2);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-6 P0-2: PATCH /api/notes/metadata requires full basis and checks every patched field', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const note = await vaultService.createNote({
+      folder: 'R6P2',
+      title: 'T',
+      content: '---\ntitle: T\ntype: issue\nissueStatus: pending\nstatus: archived\n---\n# T\n\nKEEP_BODY\n',
+    });
+    const abs = path.join(dir, 'R6P2', 'T.md');
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // No expectedHash & no expectedFields -> 428
+      const rNone = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, patch: { status: 'evergreen' } }),
+      });
+      assert.equal(rNone.status, 428, 'PATCH without version basis must return 428');
+
+      // Partial expectedFields (only checks issueStatus, misses status=archived) -> 428
+      const rPartial = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { issueStatus: 'resolved', status: 'evergreen' },
+          expectedFields: { issueStatus: 'pending' },
+        }),
+      });
+      assert.equal(rPartial.status, 428, 'PATCH missing expected value for status must return 428');
+      assert.match(await fs.readFile(abs, 'utf8'), /status: archived/);
+
+      // Complete expectedFields with stale status -> 409, nothing changed
+      const rStale = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { issueStatus: 'resolved', status: 'evergreen' },
+          expectedFields: { issueStatus: 'pending', status: 'growing' },
+        }),
+      });
+      assert.equal(rStale.status, 409);
+      const diskAfterStale = await fs.readFile(abs, 'utf8');
+      assert.match(diskAfterStale, /issueStatus: pending/);
+      assert.match(diskAfterStale, /status: archived/);
+
+      // First-time set of absent field using __MISSING__, then clear it, plus array tags equality & pinned false
+      const rSetAbsent = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { device: 'UR5e', tags: ['a', 'b'], pinned: true },
+          expectedFields: { device: '__MISSING__', tags: '__MISSING__', pinned: '__MISSING__' },
+        }),
+      });
+      assert.equal(rSetAbsent.status, 200);
+      // Distinguish false vs __MISSING__, "" vs null, and structural array comparison
+      const rWrongTags = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { tags: ['x'] },
+          expectedFields: { tags: ['b', 'a'] },
+        }),
+      });
+      assert.equal(rWrongTags.status, 409, 'Tag array order/content mismatch must return 409');
+      const rClearAndUnpin = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { device: null, pinned: false, tags: ['a', 'b', 'c'] },
+          expectedFields: { device: 'UR5e', pinned: true, tags: ['a', 'b'] },
+        }),
+      });
+      assert.equal(rClearAndUnpin.status, 200);
+      const diskFinal = await fs.readFile(abs, 'utf8');
+      assert.match(diskFinal, /KEEP_BODY/);
+      assert.doesNotMatch(diskFinal, /device:/);
+      assert.match(diskFinal, /pinned: false/);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-6 P0-3: restore lock is released even when fs.mkdtemp fails', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  const origMkdtemp = fs.mkdtemp.bind(fs);
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // Inject mkdtemp failure ONLY inside this test
+      fs.mkdtemp = async () => {
+        throw new Error('simulated mkdtemp failure');
+      };
+      const form = new FormData();
+      form.append('backup', new Blob([Buffer.from('dummy')], { type: 'application/zip' }), 'fake.zip');
+      const rFail = await fetch(`${base}/api/backup/restore`, { method: 'POST', body: form });
+      assert.ok(rFail.status >= 400);
+      // Restore original mkdtemp immediately
+      fs.mkdtemp = origMkdtemp;
+      assert.equal(vaultService.restoreInProgress, false, 'Exclusive lock MUST be released after mkdtemp failure');
+      const rCreate = await fetch(`${base}/api/notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder: 'R6P3', title: 'AfterMkdtempFail' }),
+      });
+      assert.equal(rCreate.status, 201, 'New note creation must work immediately without restart');
+    } finally {
+      fs.mkdtemp = origMkdtemp;
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    fs.mkdtemp = origMkdtemp;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

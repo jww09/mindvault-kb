@@ -1282,7 +1282,7 @@ export class VaultService {
     });
   }
 
-  /** Field-only metadata merge: NEVER overwrites live disk body or unrelated frontmatter keys. */
+  /** Field-only metadata merge: requires full expectedHash OR expectedFields covering every patched key. */
   async patchNoteMetadata(id, { patch = {}, expectedHash, expectedFields } = {}) {
     const cleanId = toPosix(id);
     if (this.restoreFailedLock || this.restoreInProgress) {
@@ -1300,6 +1300,46 @@ export class VaultService {
     for (const [k, v] of Object.entries(patch || {})) {
       if (ALLOWED_KEYS.has(k)) safePatch[k] = v;
     }
+    const patchKeys = Object.keys(safePatch);
+    const hasHash = typeof expectedHash === 'string' && expectedHash.trim().length > 0;
+    const hasFieldsObj = expectedFields && typeof expectedFields === 'object' && !Array.isArray(expectedFields);
+    const missingBasisKeys = hasHash
+      ? []
+      : patchKeys.filter((k) => !hasFieldsObj || !Object.prototype.hasOwnProperty.call(expectedFields, k));
+
+    if (!hasHash && (patchKeys.length === 0 || missingBasisKeys.length > 0)) {
+      const err = new Error(
+        missingBasisKeys.length > 0
+          ? `缺少以下待修改字段的原值依据（expectedFields）或文档版本（expectedHash）：${missingBasisKeys.join('、')}`
+          : '缺少文档版本（expectedHash）或字段原值依据（expectedFields）'
+      );
+      err.status = 428;
+      err.errorCode = 'missing_expected_basis';
+      throw err;
+    }
+
+    const valuesStructEqual = (liveExists, liveVal, expVal) => {
+      if (expVal === '__MISSING__') {
+        return !liveExists || liveVal === undefined;
+      }
+      if (!liveExists) return false;
+      if (expVal === null) return liveVal === null;
+      if (Array.isArray(expVal)) {
+        return (
+          Array.isArray(liveVal) &&
+          liveVal.length === expVal.length &&
+          expVal.every((item, idx) => valuesStructEqual(true, liveVal[idx], item))
+        );
+      }
+      if (typeof expVal === 'object') {
+        if (!liveVal || typeof liveVal !== 'object' || Array.isArray(liveVal)) return false;
+        const ek = Object.keys(expVal);
+        const lk = Object.keys(liveVal);
+        return ek.length === lk.length && ek.every((k) => Object.prototype.hasOwnProperty.call(liveVal, k) && valuesStructEqual(true, liveVal[k], expVal[k]));
+      }
+      return liveVal === expVal;
+    };
+
     return this.withNoteLock(cleanId, async () => {
       const absFile = this.resolveSafePath(cleanId);
       let diskRaw;
@@ -1316,15 +1356,18 @@ export class VaultService {
         throw err;
       }
       const diskHash = this.computeRawHash(diskRaw);
-      if (typeof expectedHash === 'string' && expectedHash && expectedHash !== diskHash) {
+      if (hasHash && expectedHash !== diskHash) {
         throw this.buildConflictError(cleanId, diskRaw, diskHash);
       }
       const baseName = path.posix.basename(cleanId, '.md');
       const liveParsed = parseNoteDocument(diskRaw, baseName);
-      if (expectedFields && typeof expectedFields === 'object') {
-        for (const [k, expVal] of Object.entries(expectedFields)) {
-          const liveVal = liveParsed.frontmatter?.[k] ?? (liveParsed[k] ?? undefined);
-          if (expVal !== undefined && String(liveVal ?? '') !== String(expVal ?? '')) {
+      if (!hasHash && hasFieldsObj) {
+        for (const k of patchKeys) {
+          const fm = liveParsed.frontmatter || {};
+          const liveExists = Object.prototype.hasOwnProperty.call(fm, k);
+          const liveVal = liveExists ? fm[k] : undefined;
+          const expVal = expectedFields[k];
+          if (!valuesStructEqual(liveExists, liveVal, expVal)) {
             throw this.buildConflictError(
               cleanId,
               diskRaw,

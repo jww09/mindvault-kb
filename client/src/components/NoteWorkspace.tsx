@@ -162,6 +162,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const [pendingUndoBody, setPendingUndoBody] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyItems, setHistoryItems] = useState<NoteHistoryItem[]>([]);
+  const [historyBaseHash, setHistoryBaseHash] = useState<string>('');
   const [historyPreview, setHistoryPreview] = useState<{ versionId: string; content: string } | null>(null);
   const [conflictState, setConflictState] = useState<{ diskNote: NoteDetail; diskHash: string } | null>(null);
   const [deletedExternally, setDeletedExternally] = useState(false);
@@ -619,6 +620,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const openHistoryModal = async () => {
     setHistoryOpen(true);
     setHistoryPreview(null);
+    setHistoryBaseHash(loadedHashRef.current.get(note.id) || note.rawHash || '');
     try {
       const res = await api.listNoteHistory(note.id);
       setHistoryItems(res.items);
@@ -1897,14 +1899,29 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                         type="button"
                         onClick={() => {
                           void (async () => {
+                            if (saveStateRef.current === 'dirty') {
+                              onToast('当前笔记有未保存草稿，请先保存或处理草稿后再恢复历史版本');
+                              return;
+                            }
                             try {
-                              const res = await api.restoreNoteHistory(note.id, historyPreview.versionId);
+                              const res = await api.restoreNoteHistory(
+                                note.id,
+                                historyPreview.versionId,
+                                historyBaseHash
+                              );
+                              if (res.note.rawHash) loadedHashRef.current.set(note.id, res.note.rawHash);
                               setBodyDraft(res.note.body);
                               setInlineTitle(res.note.title);
                               onNoteUpdated(res.note);
                               setHistoryOpen(false);
                               onToast('已成功恢复至所选历史版本');
                             } catch (err) {
+                              if (err instanceof ApiError && err.conflict && err.diskNote) {
+                                setHistoryOpen(false);
+                                setConflictState({ diskNote: err.diskNote, diskHash: err.diskHash || '' });
+                                onToast('预览期间外部修改了磁盘文件，已取消恢复并展示冲突对比');
+                                return;
+                              }
                               onToast(err instanceof Error ? err.message : '恢复失败');
                             }
                           })();

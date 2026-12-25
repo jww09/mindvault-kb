@@ -116,14 +116,30 @@ export async function createApp(options = {}) {
     }
     activeWrites += 1;
     let released = false;
-    const release = () => {
-      if (released) return;
+    let httpDone = false;
+    let holdCount = 0;
+    const maybeRelease = () => {
+      if (released || !httpDone || holdCount > 0) return;
       released = true;
       activeWrites = Math.max(0, activeWrites - 1);
       notifyDrain();
     };
-    res.on('finish', release);
-    res.on('close', release);
+    const markHttpDone = () => {
+      httpDone = true;
+      maybeRelease();
+    };
+    // Keeps WriteGate held until BOTH HTTP response ends AND actual async disk op completes (even if client aborts!)
+    res.locals.runWrite = async (fn) => {
+      holdCount += 1;
+      try {
+        return await fn();
+      } finally {
+        holdCount = Math.max(0, holdCount - 1);
+        maybeRelease();
+      }
+    };
+    res.on('finish', markHttpDone);
+    res.on('close', markHttpDone);
     next();
   });
 
@@ -258,13 +274,15 @@ export async function createApp(options = {}) {
   app.post('/api/notes', async (req, res, next) => {
     try {
       const { folder, title, content, templateId, frontmatter } = req.body || {};
-      const note = await vaultService.createNote({
-        folder,
-        title,
-        content,
-        templateId,
-        frontmatter,
-      });
+      const note = await res.locals.runWrite(() =>
+        vaultService.createNote({
+          folder,
+          title,
+          content,
+          templateId,
+          frontmatter,
+        })
+      );
       res.status(201).json(note);
     } catch (err) {
       next(err);
@@ -276,13 +294,15 @@ export async function createApp(options = {}) {
     try {
       const { id, rawContent, frontmatter, body, expectedHash } = req.body || {};
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const note = await vaultService.updateNote(id, {
-        rawContent,
-        frontmatter,
-        body,
-        expectedHash,
-        requireExpectedHash: true,
-      });
+      const note = await res.locals.runWrite(() =>
+        vaultService.updateNote(id, {
+          rawContent,
+          frontmatter,
+          body,
+          expectedHash,
+          requireExpectedHash: true,
+        })
+      );
       res.json(note);
     } catch (err) {
       if (err?.status === 428 || err?.status === 423 || err?.status === 503 || err?.conflict) {
@@ -304,14 +324,16 @@ export async function createApp(options = {}) {
     try {
       const { id, patch, expectedHash, expectedFields } = req.body || {};
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const note = await vaultService.patchNoteMetadata(id, {
-        patch,
-        expectedHash,
-        expectedFields,
-      });
+      const note = await res.locals.runWrite(() =>
+        vaultService.patchNoteMetadata(id, {
+          patch,
+          expectedHash,
+          expectedFields,
+        })
+      );
       res.json(note);
     } catch (err) {
-      if (err?.status === 423 || err?.status === 503 || err?.conflict) {
+      if (err?.status === 428 || err?.status === 423 || err?.status === 503 || err?.conflict) {
         return res.status(err.status || 409).json({
           error: err.message,
           errorCode: err.errorCode,
@@ -479,12 +501,14 @@ export async function createApp(options = {}) {
       if (!noteId || line === undefined) {
         return res.status(400).json({ error: '缺少 noteId 或行号' });
       }
-      const result = await vaultService.toggleTodo(noteId, line, done, {
-        expectedHash,
-        expectedText,
-        expectedDone,
-        requireExpectedHash: true,
-      });
+      const result = await res.locals.runWrite(() =>
+        vaultService.toggleTodo(noteId, line, done, {
+          expectedHash,
+          expectedText,
+          expectedDone,
+          requireExpectedHash: true,
+        })
+      );
       res.json(result);
     } catch (err) {
       if (err?.status === 428 || err?.status === 423 || err?.status === 503 || err?.conflict) {
@@ -766,11 +790,26 @@ export async function createApp(options = {}) {
 
   app.post('/api/notes/history/restore', async (req, res, next) => {
     try {
-      const { id, versionId } = req.body || {};
+      const { id, versionId, expectedHash } = req.body || {};
       if (!id || !versionId) return res.status(400).json({ error: '缺少参数' });
-      const note = await vaultService.restoreNoteHistory(id, versionId);
+      const note = await res.locals.runWrite(() =>
+        vaultService.restoreNoteHistory(id, versionId, {
+          expectedHash,
+          requireExpectedHash: true,
+        })
+      );
       res.json({ note });
     } catch (err) {
+      if (err?.status === 428 || err?.status === 423 || err?.status === 503 || err?.conflict) {
+        return res.status(err.status || 409).json({
+          error: err.message,
+          errorCode: err.errorCode,
+          conflict: Boolean(err.conflict),
+          deletedExternally: Boolean(err.deletedExternally),
+          diskHash: err.diskHash,
+          diskNote: err.diskNote,
+        });
+      }
       next(err);
     }
   });
@@ -1108,9 +1147,27 @@ export async function createApp(options = {}) {
     if (!gotLock) {
       return res.status(423).json({ error: '另一个恢复任务正在执行中，请稍候', errorCode: 'restore_locked' });
     }
-    const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-restore-'));
+    let extractDir = null;
     let safetyBackupDir = null;
+    let released = false;
+    const cleanupAndRelease = async () => {
+      if (released) return;
+      released = true;
+      try {
+        if (extractDir) await fs.rm(extractDir, { recursive: true, force: true });
+      } finally {
+        releaseExclusiveForRestore();
+      }
+    };
     try {
+      try {
+        extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-restore-'));
+      } catch (tmpErr) {
+        const err = new Error(`恢复临时目录创建失败: ${tmpErr.message}`);
+        err.status = 500;
+        err.errorCode = 'temp_dir_unavailable';
+        throw err;
+      }
       await extractZipBufferToDir(req.file.buffer, extractDir);
       // Re-inspect target AFTER draining all in-flight writes and acquiring exclusive lock!
       const [report, targetState] = await Promise.all([
@@ -1225,6 +1282,7 @@ export async function createApp(options = {}) {
         throw new Error(`恢复中断，已从安全快照回滚（快照路径：${safetyBackupDir || '无'}）: ${applyErr.message}`);
       }
 
+      await cleanupAndRelease();
       res.json({
         ok: true,
         noteCount: report.noteCount,
@@ -1234,14 +1292,19 @@ export async function createApp(options = {}) {
         safetyBackupDir,
       });
     } catch (err) {
-      res.status(vaultService.restoreFailedLock ? 503 : 400).json({
-        error: err.message,
-        errorCode: vaultService.restoreFailedLock ? 'restore_failed_lock' : (err.errorCode || 'restore_failed'),
-        safetyBackupDir,
-      });
+      await cleanupAndRelease();
+      const status = vaultService.restoreFailedLock
+        ? 503
+        : (err.status || (err.errorCode === 'temp_dir_unavailable' ? 500 : 400));
+      if (!res.headersSent) {
+        res.status(status).json({
+          error: err.message,
+          errorCode: vaultService.restoreFailedLock ? 'restore_failed_lock' : (err.errorCode || 'restore_failed'),
+          safetyBackupDir,
+        });
+      }
     } finally {
-      releaseExclusiveForRestore();
-      await fs.rm(extractDir, { recursive: true, force: true });
+      await cleanupAndRelease();
     }
   });
 
@@ -1370,6 +1433,7 @@ export async function createApp(options = {}) {
 
   // Error handler for API
   app.use('/api', (err, _req, res, _next) => {
+    if (res.headersSent) return;
     const status = err.status || (err.message?.includes('不存在') ? 404 : 400);
     res.status(status).json({
       error: err.message || '服务器处理失败',

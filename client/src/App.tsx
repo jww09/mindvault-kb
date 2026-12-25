@@ -302,7 +302,7 @@ export default function App() {
       const updated = await api.patchNoteMetadata({
         id: conflict.id,
         patch: { type: newType },
-        expectedFields: { type: conflict.currentType },
+        expectedFields: { type: conflict.currentType ?? '__MISSING__' },
       });
       if (activeNote?.id === conflict.id) setActiveNote(updated);
       await refreshOverview();
@@ -519,7 +519,7 @@ export default function App() {
         const updated = await api.patchNoteMetadata({
           id: note.id,
           patch: { status: nextStatus },
-          expectedFields: { status: note.status },
+          expectedFields: { status: note.status ?? '__MISSING__' },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
@@ -541,7 +541,10 @@ export default function App() {
             issueStatus: nextStatus,
             status: nextStatus === 'resolved' || nextStatus === 'archived' ? 'evergreen' : 'growing',
           },
-          expectedFields: { issueStatus: note.issueStatus ?? undefined },
+          expectedFields: {
+            issueStatus: note.issueStatus ?? '__MISSING__',
+            status: note.status ?? '__MISSING__',
+          },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
@@ -610,7 +613,7 @@ export default function App() {
         const updated = await api.patchNoteMetadata({
           id: note.id,
           patch: { pinned: !note.pinned },
-          expectedFields: { pinned: note.pinned },
+          expectedFields: { pinned: note.pinned ?? '__MISSING__' },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
