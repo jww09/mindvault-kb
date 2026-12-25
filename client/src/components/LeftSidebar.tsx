@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CalendarDays,
@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileCode2,
   FilePlus2,
   FileText,
   Folder,
@@ -27,7 +28,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { NoteSummary, VaultOverview, ViewMode } from '../types';
+import type { NoteSummary, VaultOverview, ViewMode, WorkFileItem } from '../types';
+import { formatFileSize, getFileVisual } from './WorkFileViewer';
 import {
   formatFolderDisplayName,
   noteMatchesSpace,
@@ -42,10 +44,12 @@ interface LeftSidebarProps {
   allSpaces: ResolvedSpace[];
   activeView: ViewMode;
   activeNoteId: string | null;
+  activeFileId?: string | null;
   selectedTag: string | null;
   onSelectSpace: (spaceId: string) => void;
   onChangeView: (view: ViewMode) => void;
   onSelectNote: (id: string) => void;
+  onSelectFile?: (file: WorkFileItem) => void;
   onSelectTag: (tag: string | null) => void;
   onOpenCommandPalette: () => void;
   onOpenCreateNote: (folder?: string) => void;
@@ -59,6 +63,11 @@ interface LeftSidebarProps {
   onRenameFolder?: (folderPath: string, newName: string) => Promise<void>;
   onDeleteFolder?: (folderPath: string, noteCount: number) => Promise<void>;
   onCreateSubfolder?: (parentFolder: string, subName: string) => Promise<void>;
+  onUploadFiles?: (files: FileList | File[], folder: string) => Promise<void>;
+  onCreateTextFile?: (folder: string, fileName: string) => Promise<void>;
+  onRenameFile?: (id: string, newName: string) => Promise<void>;
+  onDeleteFile?: (id: string) => Promise<void>;
+  onOpenFileExternal?: (id: string) => void;
   onRevealPath?: (relPath: string, selectFile?: boolean) => void;
   onToast?: (msg: string) => void;
   onDeleteCustomSpace?: (spaceId: string) => void;
@@ -78,10 +87,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   allSpaces,
   activeView,
   activeNoteId,
+  activeFileId,
   selectedTag,
   onSelectSpace,
   onChangeView,
   onSelectNote,
+  onSelectFile,
   onSelectTag,
   onOpenCommandPalette,
   onOpenCreateNote,
@@ -95,6 +106,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRenameFolder,
   onDeleteFolder,
   onCreateSubfolder,
+  onUploadFiles,
+  onCreateTextFile,
+  onRenameFile,
+  onDeleteFile,
+  onOpenFileExternal,
   onRevealPath,
   onToast,
   onDeleteCustomSpace,
@@ -107,6 +123,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [ctxMenu, setCtxMenu] = useState<
     | { kind: 'folder'; x: number; y: number; folder: string; displayName: string; noteCount: number }
     | { kind: 'note'; x: number; y: number; note: NoteSummary }
+    | { kind: 'file'; x: number; y: number; file: WorkFileItem }
     | { kind: 'empty'; x: number; y: number }
     | null
   >(null);
@@ -114,6 +131,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [renameFolderInput, setRenameFolderInput] = useState('');
   const [creatingSubParent, setCreatingSubParent] = useState<string | null>(null);
   const [subFolderInput, setSubFolderInput] = useState('');
+  const [creatingScriptFolder, setCreatingScriptFolder] = useState<string | null>(null);
+  const [scriptNameInput, setScriptNameInput] = useState('');
+  const [renamingFileId, setRenamingFileId] = useState<string | null>(null);
+  const [renameFileInput, setRenameFileInput] = useState('');
+  const [dragFolder, setDragFolder] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetFolderRef = useRef<string>('');
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -139,11 +163,42 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const openFolderContextMenu = (e: React.MouseEvent, folder: string, displayName: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const noteCount = (overview?.notes || []).filter(
+    const nCount = (overview?.notes || []).filter(
       (n) => n.folder === folder || n.folder.startsWith(`${folder}/`)
     ).length;
+    const fCount = (overview?.files || []).filter(
+      (f) => f.folder === folder || f.folder.startsWith(`${folder}/`)
+    ).length;
     const { x, y } = clampMenuPos(e.clientX, e.clientY);
-    setCtxMenu({ kind: 'folder', x, y, folder, displayName, noteCount });
+    setCtxMenu({ kind: 'folder', x, y, folder, displayName, noteCount: nCount + fCount });
+  };
+
+  const openFileContextMenu = (e: React.MouseEvent, file: WorkFileItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const { x, y } = clampMenuPos(e.clientX, e.clientY);
+    setCtxMenu({ kind: 'file', x, y, file });
+  };
+
+  const triggerUploadToFolder = (folder: string) => {
+    uploadTargetFolderRef.current = folder || activeSpace.defaultFolder || '01-Projects-当前项目';
+    uploadInputRef.current?.click();
+  };
+
+  const commitCreateScript = async (folder: string) => {
+    const fn = scriptNameInput.trim();
+    setCreatingScriptFolder(null);
+    setScriptNameInput('');
+    if (!fn || !onCreateTextFile) return;
+    await onCreateTextFile(folder, fn);
+    setExpandedFolders((prev) => ({ ...prev, [folder]: true }));
+  };
+
+  const commitRenameFile = async (file: WorkFileItem) => {
+    const next = renameFileInput.trim();
+    setRenamingFileId(null);
+    if (!next || next === file.fileName || !onRenameFile) return;
+    await onRenameFile(file.id, next);
   };
 
   const openNoteContextMenu = (e: React.MouseEvent, note: NoteSummary) => {
@@ -245,6 +300,79 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     if (!selectedStatusFilter) return scopedNotes.filter((n) => n.pinned);
     return scopedNotes.filter((n) => n.status === selectedStatusFilter);
   }, [scopedNotes, selectedStatusFilter]);
+
+  const scopedFiles = useMemo(() => {
+    if (!overview?.files) return [];
+    let list = overview.files.filter((f) => noteMatchesSpace(f.folder, activeSpace));
+    const q = filterText.trim().toLowerCase();
+    if (q) {
+      list = list.filter((f) => f.fileName.toLowerCase().includes(q) || f.ext.toLowerCase().includes(q));
+    }
+    return list;
+  }, [overview?.files, activeSpace, filterText]);
+
+  const filesByFolder = useMemo(() => {
+    const map = new Map<string, WorkFileItem[]>();
+    for (const folder of scopedFolders) map.set(folder, []);
+    for (const file of scopedFiles) {
+      const key = file.folder || '';
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(file);
+    }
+    return map;
+  }, [scopedFolders, scopedFiles]);
+
+  const renderFileRow = (file: WorkFileItem, indentPx = 10) => {
+    const isActive = activeView === 'file' && activeFileId === file.id;
+    const { Icon, color } = getFileVisual(file.kind);
+    return (
+      <div
+        key={`file:${file.id}`}
+        style={{ paddingLeft: `${indentPx}px` }}
+        onContextMenu={(e) => openFileContextMenu(e, file)}
+        className={`group flex items-center justify-between pr-1.5 py-1.5 rounded-lg transition-colors ${
+          isActive
+            ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+        }`}
+      >
+        {renamingFileId === file.id ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void commitRenameFile(file);
+            }}
+            className="flex items-center gap-1.5 flex-1 min-w-0"
+          >
+            <Icon className={`w-3.5 h-3.5 shrink-0 ${color}`} />
+            <input
+              autoFocus
+              value={renameFileInput}
+              onChange={(e) => setRenameFileInput(e.target.value)}
+              onBlur={() => void commitRenameFile(file)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setRenamingFileId(null);
+              }}
+              className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs text-[var(--text-primary)] focus:outline-none"
+            />
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onSelectFile?.(file)}
+            title={`${file.fileName} (${formatFileSize(file.size)})`}
+            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+          >
+            <Icon className={`w-3.5 h-3.5 shrink-0 ${color}`} />
+            <span className="truncate text-[12.5px]">{file.fileName}</span>
+          </button>
+        )}
+        <span className="text-[9.5px] uppercase text-[var(--text-muted)] shrink-0 ml-1 opacity-75">
+          {file.ext.replace('.', '') || 'file'}
+        </span>
+      </div>
+    );
+  };
 
   const renderNoteRow = (note: NoteSummary, indentPx = 10) => {
     const isActive = activeView === 'note' && activeNoteId === note.id;
@@ -439,9 +567,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   const isTopLevelOfSpace = activeSpace.folders.includes(folder);
                   if (isTopLevelOfSpace) {
                     return (
-                      <div key={folder} className="space-y-0.5">
-                        {notesInFolder.map((n) => renderNoteRow(n, 8))}
-                      </div>
+                    <div key={folder} className="space-y-0.5">
+                      {notesInFolder.map((n) => renderNoteRow(n, 8))}
+                      {(filesByFolder.get(folder) || []).map((f) => renderFileRow(f, 8))}
+                    </div>
                     );
                   }
                   const isOpen = isFolderExpanded(folder);
@@ -530,6 +659,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       {isOpen && (
                         <div className="space-y-0.5 mt-0.5">
                           {notesInFolder.map((n) => renderNoteRow(n, 22))}
+                          {(filesByFolder.get(folder) || []).map((f) => renderFileRow(f, 22))}
                         </div>
                       )}
                     </div>
@@ -557,25 +687,57 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               <div className="space-y-1">
                 <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
                   <span>全部目录</span>
-                  <button
-                    type="button"
-                    onClick={onOpenCreateFolder}
-                    title="新建文件夹"
-                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <FolderPlus className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    {onUploadFiles && (
+                      <button
+                        type="button"
+                        onClick={() => triggerUploadToFolder(activeSpace.defaultFolder || '01-Projects-当前项目')}
+                        title="上传工作文档 / PDF / Word / 脚本"
+                        className="p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onOpenCreateFolder}
+                      title="新建文件夹"
+                      className="p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 {scopedFolders.map((folder) => {
                   const isOpen = isFolderExpanded(folder);
                   const folderNotes = notesByFolder.get(folder) || [];
+                  const folderFiles = filesByFolder.get(folder) || [];
                   const depth = folder.split('/').length - 1;
                   const cleanName = formatFolderDisplayName(folder);
                   const targetSpaceId = findSpaceIdForFolder(folder);
+                  const isDragTarget = dragFolder === folder;
 
                   return (
-                    <div key={folder}>
+                    <div
+                      key={folder}
+                      onDragOver={(e) => {
+                        if (e.dataTransfer.types.includes('Files')) {
+                          e.preventDefault();
+                          setDragFolder(folder);
+                        }
+                      }}
+                      onDragLeave={() => dragFolder === folder && setDragFolder(null)}
+                      onDrop={(e) => {
+                        if (e.dataTransfer.files?.length && onUploadFiles) {
+                          e.preventDefault();
+                          setDragFolder(null);
+                          setExpandedFolders((prev) => ({ ...prev, [folder]: true }));
+                          void onUploadFiles(e.dataTransfer.files, folder);
+                        }
+                      }}
+                      className={isDragTarget ? 'rounded-lg ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : ''}
+                    >
                       <div
                         style={{ paddingLeft: `${8 + depth * 12}px` }}
                         onContextMenu={(e) => openFolderContextMenu(e, folder, cleanName)}
@@ -625,7 +787,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         )}
                         <div className="flex items-center gap-1 shrink-0">
                           <span className="text-[11px] text-[var(--text-muted)] px-1 group-hover:hidden">
-                            {folderNotes.length}
+                            {folderNotes.length + folderFiles.length}
                           </span>
                           <div className="hidden group-hover:flex items-center gap-0.5">
                             {targetSpaceId && (
@@ -676,9 +838,36 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         </form>
                       )}
 
-                      {isOpen && folderNotes.length > 0 && (
+                      {creatingScriptFolder === folder && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void commitCreateScript(folder);
+                          }}
+                          style={{ paddingLeft: `${26 + depth * 12}px` }}
+                          className="pr-2 py-1"
+                        >
+                          <input
+                            autoFocus
+                            value={scriptNameInput}
+                            onChange={(e) => setScriptNameInput(e.target.value)}
+                            onBlur={() => void commitCreateScript(folder)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setCreatingScriptFolder(null);
+                                setScriptNameInput('');
+                              }
+                            }}
+                            placeholder="如 deploy.sh / note.txt / fix.py"
+                            className="w-full px-2 py-1 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs focus:outline-none"
+                          />
+                        </form>
+                      )}
+
+                      {isOpen && (folderNotes.length > 0 || folderFiles.length > 0) && (
                         <div className="space-y-0.5 mt-0.5 mb-1">
                           {folderNotes.map((note) => renderNoteRow(note, 24 + depth * 12))}
+                          {folderFiles.map((file) => renderFileRow(file, 24 + depth * 12))}
                         </div>
                       )}
                     </div>
@@ -854,6 +1043,35 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <FolderPlus className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 <span>新建子文件夹</span>
               </button>
+              {onCreateTextFile && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingScriptFolder(ctxMenu.folder);
+                    setScriptNameInput('');
+                    setExpandedFolders((prev) => ({ ...prev, [ctxMenu.folder]: true }));
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <FileCode2 className="w-3.5 h-3.5 text-violet-500" />
+                  <span>新建脚本 / 文本文件</span>
+                </button>
+              )}
+              {onUploadFiles && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const f = ctxMenu.folder;
+                    setCtxMenu(null);
+                    triggerUploadToFolder(f);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <Upload className="w-3.5 h-3.5 text-sky-500" />
+                  <span>上传文档 (PDF/Word/脚本)</span>
+                </button>
+              )}
               {findSpaceIdForFolder(ctxMenu.folder) && (
                 <button
                   type="button"
@@ -1023,6 +1241,102 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </>
           )}
 
+          {ctxMenu.kind === 'file' && (
+            <>
+              <div className="px-3 py-1 text-[10.5px] font-semibold text-[var(--text-muted)] truncate border-b border-[var(--border-subtle)] mb-1">
+                📎 {ctxMenu.file.fileName}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectFile?.(ctxMenu.file);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FileText className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>{ctxMenu.file.editable ? '查看 / 编辑' : '打开预览'}</span>
+              </button>
+              {onOpenFileExternal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenFileExternal(ctxMenu.file.id);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>用本机程序打开</span>
+                </button>
+              )}
+              <a
+                href={`/api/files/download?id=${encodeURIComponent(ctxMenu.file.id)}`}
+                onClick={() => setCtxMenu(null)}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] text-left"
+              >
+                <Download className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>下载副本</span>
+              </a>
+              {onRevealPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRevealPath(ctxMenu.file.id, true);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <FolderOutput className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>在资源管理器中显示</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(ctxMenu.file.fileName);
+                  onToast?.('已复制文件名');
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>复制文件名</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingFileId(ctxMenu.file.id);
+                  setRenameFileInput(ctxMenu.file.fileName);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <Pencil className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>重命名</span>
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">F2</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = ctxMenu.file.id;
+                  setCtxMenu(null);
+                  void onDeleteFile?.(id);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-rose-500/12 text-rose-600 dark:text-rose-400 cursor-pointer text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>删除（移入回收站）</span>
+                </span>
+                <span className="text-[10px] opacity-70">Del</span>
+              </button>
+            </>
+          )}
+
           {ctxMenu.kind === 'empty' && (
             <>
               <button
@@ -1067,6 +1381,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           )}
         </div>
       )}
+      {/* Hidden multi-file uploader for PDF, Word, Excel, txt, scripts, etc. */}
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const list = e.target.files;
+          if (list && list.length > 0 && onUploadFiles) {
+            void onUploadFiles(list, uploadTargetFolderRef.current || activeSpace.defaultFolder || '01-Projects-当前项目');
+          }
+          e.target.value = '';
+        }}
+      />
     </aside>
   );
 };

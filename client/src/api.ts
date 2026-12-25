@@ -7,6 +7,7 @@ import type {
   TrashItem,
   VaultOverview,
   WeeklyReportResult,
+  WorkFileItem,
 } from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -104,10 +105,13 @@ export const api = {
   listTrash: () => requestJson<{ items: TrashItem[] }>('/api/trash'),
 
   restoreTrash: (trashId: string) =>
-    requestJson<{ note: NoteDetail }>('/api/trash/restore', {
-      method: 'POST',
-      body: JSON.stringify({ trashId }),
-    }),
+    requestJson<{ restoredType?: 'note' | 'file'; note?: NoteDetail; file?: WorkFileItem }>(
+      '/api/trash/restore',
+      {
+        method: 'POST',
+        body: JSON.stringify({ trashId }),
+      }
+    ),
 
   deleteTrashItem: (trashId?: string) =>
     requestJson<{ deletedTrashId?: string; cleared?: number }>(
@@ -144,6 +148,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path: relPath, selectFile }),
     }),
+
+  openWithDefaultApp: (relPath: string) =>
+    requestJson<{ ok: boolean }>('/api/fs/open', {
+      method: 'POST',
+      body: JSON.stringify({ path: relPath }),
+    }),
+
+  uploadWorkFiles: async (files: FileList | File[], folder: string) => {
+    const form = new FormData();
+    form.append('folder', folder);
+    Array.from(files).forEach((f) => form.append('files', f));
+    const res = await fetch(`/api/files/upload?folder=${encodeURIComponent(folder)}`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '上传文件失败');
+    return data as { uploadedCount: number; files: WorkFileItem[] };
+  },
+
+  createTextFile: (payload: { folder: string; fileName: string; content?: string }) =>
+    requestJson<WorkFileItem>('/api/files/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  readTextFile: (id: string) =>
+    requestJson<WorkFileItem & { content: string }>(`/api/files/text?id=${encodeURIComponent(id)}`),
+
+  saveTextFile: (id: string, content: string) =>
+    requestJson<WorkFileItem & { content: string }>('/api/files/text', {
+      method: 'PUT',
+      body: JSON.stringify({ id, content }),
+    }),
+
+  getDocxHtml: (id: string) =>
+    requestJson<{ id: string; fileName: string; html: string; messages: unknown[] }>(
+      `/api/files/docx-html?id=${encodeURIComponent(id)}`
+    ),
+
+  renameFile: (payload: { id: string; newName?: string; newFolder?: string }) =>
+    requestJson<WorkFileItem>('/api/files/rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFile: (id: string, permanent = false) =>
+    requestJson<{ deletedId: string; trashed: boolean; trashId?: string }>(
+      `/api/files?id=${encodeURIComponent(id)}${permanent ? '&permanent=true' : ''}`,
+      { method: 'DELETE' }
+    ),
 
   search: (params: { q?: string; tag?: string; folder?: string; status?: string; type?: string }) => {
     const qs = new URLSearchParams();

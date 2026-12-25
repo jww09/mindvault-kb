@@ -11,6 +11,38 @@ import {
 const IGNORED_DIRS = new Set(['_assets', '.trash', '.git', 'node_modules']);
 const TEMPLATE_DIR = '_templates';
 
+const TEXT_SCRIPT_EXTS = new Set([
+  '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.js', '.mjs', '.cjs',
+  '.ts', '.tsx', '.jsx', '.sql', '.go', '.java', '.c', '.cpp', '.h', '.rs',
+  '.php', '.rb', '.vue', '.css', '.scss', '.html', '.htm', '.xml', '.json',
+  '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg', '.properties', '.txt',
+  '.log', '.csv', '.tsv', '.env', '.gitignore',
+]);
+
+const SCRIPT_EXTS = new Set([
+  '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.js', '.mjs', '.cjs',
+  '.ts', '.tsx', '.jsx', '.sql', '.go', '.java', '.c', '.cpp', '.h', '.rs',
+  '.php', '.rb', '.vue', '.css', '.scss', '.html', '.htm',
+]);
+
+export function classifyWorkFile(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  let kind = 'other';
+  if (ext === '.pdf') kind = 'pdf';
+  else if (ext === '.docx' || ext === '.doc') kind = 'word';
+  else if (ext === '.xlsx' || ext === '.xls' || ext === '.csv' || ext === '.tsv') kind = 'sheet';
+  else if (ext === '.pptx' || ext === '.ppt') kind = 'slide';
+  else if (SCRIPT_EXTS.has(ext)) kind = 'script';
+  else if (TEXT_SCRIPT_EXTS.has(ext)) kind = 'text';
+  else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico'].includes(ext)) kind = 'image';
+  else if (['.zip', '.rar', '.7z', '.tar', '.gz'].includes(ext)) kind = 'archive';
+  return {
+    ext,
+    kind,
+    editable: TEXT_SCRIPT_EXTS.has(ext),
+  };
+}
+
 const PARA_LABELS = {
   '00-Inbox-灵感收件箱': { label: '电话虫速记', short: 'Inbox', color: '#f59e0b' },
   '01-Projects-当前项目': { label: '航路项目', short: 'Projects', color: '#0284c7' },
@@ -65,6 +97,7 @@ export class VaultService {
   constructor(vaultDir) {
     this.vaultDir = path.resolve(vaultDir);
     this.notes = new Map(); // id (posix relpath) -> full note record
+    this.files = new Map(); // id (posix relpath) -> non-md work files (pdf, word, txt, scripts, etc.)
     this.templates = []; // templates inside _templates/
     this.folders = []; // sorted posix folder paths (excluding ignored and _templates)
     this.backlinks = new Map(); // targetNoteId -> Array<{ sourceId, sourceTitle, line, snippet }>
@@ -124,6 +157,7 @@ export class VaultService {
     await this.ensureVaultStructure();
 
     const nextNotes = new Map();
+    const nextFiles = new Map();
     const nextTemplates = [];
     const nextFolders = new Set();
 
@@ -159,6 +193,23 @@ export class VaultService {
             mtimeMs: stat.mtimeMs,
             mtimeIso: stat.mtime.toISOString(),
             ...parsed,
+          });
+        } else if (entry.isFile()) {
+          const stat = await fs.stat(absChild);
+          const folder = relDir || '';
+          const topCategory = folder.split('/')[0] || '根目录';
+          const { ext, kind, editable } = classifyWorkFile(entry.name);
+          nextFiles.set(relChild, {
+            id: relChild,
+            fileName: entry.name,
+            ext,
+            kind,
+            editable,
+            folder,
+            topCategory,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            mtimeIso: stat.mtime.toISOString(),
           });
         }
       }
@@ -252,6 +303,7 @@ export class VaultService {
     nextTemplates.sort((a, b) => a.fileName.localeCompare(b.fileName, 'zh-CN'));
 
     this.notes = nextNotes;
+    this.files = nextFiles;
     this.templates = nextTemplates;
     this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
     this.backlinks = nextBacklinks;
@@ -402,13 +454,17 @@ export class VaultService {
     const randomReview =
       reviewPool.length > 0 ? reviewPool[Math.floor(Math.random() * reviewPool.length)] : null;
 
+    const files = Array.from(this.files.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
+
     return {
       folders: this.folders,
       notes,
+      files,
       tags,
       templates: this.templates.map(({ id, name, title, type }) => ({ id, name, title, type })),
       stats: {
         totalNotes: notes.length,
+        totalFiles: files.length,
         totalTags: tags.length,
         totalLinks,
         totalTasks,
@@ -961,9 +1017,30 @@ export class VaultService {
     }
     const entry = manifest[idx];
     const absTrashFile = path.join(this.getTrashDir(), entry.trashFileName);
-    const rawContent = await fs.readFile(absTrashFile, 'utf8');
 
     let targetId = entry.originalId;
+    if (entry.itemType === 'file') {
+      if (this.files.has(targetId)) {
+        const dir = path.posix.dirname(targetId);
+        const ext = path.posix.extname(targetId);
+        const base = path.posix.basename(targetId, ext);
+        targetId = dir === '.' ? `${base}-恢复${ext}` : `${dir}/${base}-恢复${ext}`;
+      }
+      const parentRel = path.posix.dirname(targetId);
+      if (parentRel && parentRel !== '.') {
+        await fs.mkdir(this.resolveSafePath(parentRel), { recursive: true });
+      }
+      const absTarget = this.resolveSafePath(targetId);
+      this.markInternalWrite();
+      await fs.copyFile(absTrashFile, absTarget);
+      await fs.unlink(absTrashFile).catch(() => {});
+      manifest.splice(idx, 1);
+      await this.writeTrashManifest(manifest);
+      await this.rebuildIndex();
+      return { restoredType: 'file', file: this.files.get(targetId) };
+    }
+
+    const rawContent = await fs.readFile(absTrashFile, 'utf8');
     if (this.notes.has(targetId)) {
       const dir = path.posix.dirname(targetId);
       const base = path.posix.basename(targetId, '.md');
@@ -1059,6 +1136,13 @@ export class VaultService {
         await this.deleteNote(n.id, false);
         trashedNotes += 1;
       }
+      const affectedFiles = Array.from(this.files.values()).filter(
+        (f) => f.folder === cleanFolder || f.folder.startsWith(`${cleanFolder}/`)
+      );
+      for (const f of affectedFiles) {
+        await this.deleteFile(f.id, false);
+        trashedNotes += 1;
+      }
       this.markInternalWrite();
       await fs.rm(absFolder, { recursive: true, force: true });
       await this.rebuildIndex();
@@ -1069,6 +1153,123 @@ export class VaultService {
     await fs.rmdir(absFolder);
     await this.rebuildIndex();
     return { deletedFolder: cleanFolder, trashedNotes: 0, folders: this.folders };
+  }
+
+  getFile(id) {
+    const cleanId = toPosix(id);
+    return this.files.get(cleanId) || null;
+  }
+
+  async createTextFile({ folder = '01-Projects-当前项目', fileName, content = '' }) {
+    const cleanFolder = toPosix(folder);
+    const rawName = String(fileName || '').trim();
+    if (!rawName) throw new Error('文件名不能为空');
+    const ext = path.extname(rawName);
+    const base = sanitizeFilename(ext ? rawName.slice(0, -ext.length) : rawName) || 'untitled';
+    const safeExt = (ext || '.txt').replace(/[^a-zA-Z0-9._-]/g, '').toLowerCase();
+    const finalName = `${base}${safeExt}`;
+    const relId = cleanFolder ? `${cleanFolder}/${finalName}` : finalName;
+    const absPath = this.resolveSafePath(relId);
+
+    try {
+      await fs.access(absPath);
+      throw new Error(`文件「${finalName}」已存在`);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+
+    await fs.mkdir(path.dirname(absPath), { recursive: true });
+    this.markInternalWrite();
+    await fs.writeFile(absPath, String(content ?? ''), 'utf8');
+    await this.rebuildIndex();
+    return this.getFile(relId);
+  }
+
+  async readTextFile(id) {
+    const entry = this.getFile(id);
+    if (!entry) throw new Error('文件不存在');
+    if (!entry.editable) throw new Error('该文件类型不支持在线文本编辑');
+    if (entry.size > 5 * 1024 * 1024) throw new Error('文件超过 5 MB，请下载后查看');
+    const absPath = this.resolveSafePath(entry.id);
+    const content = await fs.readFile(absPath, 'utf8');
+    return { ...entry, content };
+  }
+
+  async saveTextFile(id, content) {
+    const entry = this.getFile(id);
+    if (!entry) throw new Error('文件不存在');
+    if (!entry.editable) throw new Error('该文件类型不支持在线编辑');
+    const absPath = this.resolveSafePath(entry.id);
+    this.markInternalWrite();
+    await fs.writeFile(absPath, String(content ?? ''), 'utf8');
+    await this.rebuildIndex();
+    return { ...this.getFile(entry.id), content: String(content ?? '') };
+  }
+
+  async renameOrMoveFile(id, { newName, newFolder }) {
+    const entry = this.getFile(id);
+    if (!entry) throw new Error('文件不存在');
+    const targetFolder = newFolder !== undefined ? toPosix(newFolder) : entry.folder;
+    const desiredName = newName ? String(newName).trim() : entry.fileName;
+    const ext = path.extname(desiredName) || entry.ext;
+    const base = sanitizeFilename(path.extname(desiredName) ? desiredName.slice(0, -ext.length) : desiredName);
+    if (!base) throw new Error('文件名不能为空');
+    const safeExt = ext.replace(/[^a-zA-Z0-9._-]/g, '').toLowerCase();
+    const finalName = `${base}${safeExt}`;
+    const newId = targetFolder ? `${targetFolder}/${finalName}` : finalName;
+    if (newId === entry.id) return entry;
+
+    const absOld = this.resolveSafePath(entry.id);
+    const absNew = this.resolveSafePath(newId);
+    try {
+      await fs.access(absNew);
+      throw new Error(`目标位置已存在「${finalName}」`);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    await fs.mkdir(path.dirname(absNew), { recursive: true });
+    this.markInternalWrite();
+    await fs.rename(absOld, absNew);
+    await this.rebuildIndex();
+    return this.getFile(newId);
+  }
+
+  async deleteFile(id, permanent = false) {
+    const entry = this.getFile(id);
+    if (!entry) throw new Error('文件不存在');
+    const absPath = this.resolveSafePath(entry.id);
+
+    if (permanent) {
+      this.markInternalWrite();
+      await fs.unlink(absPath);
+      await this.rebuildIndex();
+      return { deletedId: entry.id, trashed: false };
+    }
+
+    const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const trashFileName = `${trashId}-${sanitizeFilename(entry.fileName) || 'file'}`;
+    await fs.mkdir(this.getTrashDir(), { recursive: true });
+    const absTrash = path.join(this.getTrashDir(), trashFileName);
+    await fs.copyFile(absPath, absTrash);
+
+    const manifest = await this.readTrashManifest();
+    manifest.unshift({
+      trashId,
+      trashFileName,
+      originalId: entry.id,
+      itemType: 'file',
+      fileKind: entry.kind,
+      title: entry.fileName,
+      folder: entry.folder,
+      excerpt: `${entry.kind.toUpperCase()} 文件 · ${(entry.size / 1024).toFixed(1)} KB`,
+      deletedAt: new Date().toISOString(),
+    });
+    await this.writeTrashManifest(manifest);
+
+    this.markInternalWrite();
+    await fs.unlink(absPath);
+    await this.rebuildIndex();
+    return { deletedId: entry.id, trashed: true, trashId };
   }
 
   async createFolder(folderPath) {

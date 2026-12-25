@@ -4,7 +4,7 @@ export type PriorityLevel = 'P0' | 'P1' | 'P2' | 'P3';
 export type IssueStatus = 'open' | 'investigating' | 'resolved' | 'archived';
 export type SkillLevel = 'kenbun' | 'buso' | 'haoshoku';
 export type ThemeMode = 'light' | 'dark' | 'system';
-export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai' | 'codex';
+export type ViewMode = 'dashboard' | 'note' | 'file' | 'graph' | 'ai' | 'codex';
 export type EditorLayout = 'live' | 'split' | 'read';
 
 export interface TaskStats {
@@ -155,13 +155,39 @@ export interface CategoryStat {
   count: number;
 }
 
+export type WorkFileKind =
+  | 'pdf'
+  | 'word'
+  | 'sheet'
+  | 'slide'
+  | 'script'
+  | 'text'
+  | 'image'
+  | 'archive'
+  | 'other';
+
+export interface WorkFileItem {
+  id: string;
+  fileName: string;
+  ext: string;
+  kind: WorkFileKind;
+  editable: boolean;
+  folder: string;
+  topCategory: string;
+  size: number;
+  mtimeMs: number;
+  mtimeIso: string;
+}
+
 export interface VaultOverview {
   folders: string[];
   notes: NoteSummary[];
+  files?: WorkFileItem[];
   tags: TagInfo[];
   templates: TemplateItem[];
   stats: {
     totalNotes: number;
+    totalFiles?: number;
     totalTags: number;
     totalLinks: number;
     totalTasks: number;
@@ -179,6 +205,8 @@ export interface TrashItem {
   trashId: string;
   trashFileName: string;
   originalId: string;
+  itemType?: 'note' | 'file';
+  fileKind?: WorkFileKind;
   title: string;
   folder: string;
   excerpt: string;

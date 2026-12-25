@@ -16,6 +16,7 @@ import type {
   TemplateItem,
   ThemeMode,
   TrashItem,
+  WorkFileItem,
 } from '../types';
 import { api } from '../api';
 import { ONE_PIECE_CHARACTERS } from '../data/onePieceCharacters';
@@ -784,8 +785,9 @@ export const TrashModal: React.FC<{
   open: boolean;
   onClose: () => void;
   onRestored: (note: NoteDetail) => void;
+  onRestoredFile?: (file: WorkFileItem) => void;
   onChanged: () => void;
-}> = ({ open, onClose, onRestored, onChanged }) => {
+}> = ({ open, onClose, onRestored, onRestoredFile, onChanged }) => {
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -809,7 +811,11 @@ export const TrashModal: React.FC<{
     const res = await api.restoreTrash(trashId);
     await loadTrash();
     onChanged();
-    onRestored(res.note);
+    if (res.restoredType === 'file' && res.file) {
+      onRestoredFile?.(res.file);
+    } else if (res.note) {
+      onRestored(res.note);
+    }
     onClose();
   };
 

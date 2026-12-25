@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import multer from 'multer';
 import archiver from 'archiver';
+import mammoth from 'mammoth';
 import {
   CLIENT_DIST_DIR,
   DEFAULT_DATA_DIR,
@@ -70,6 +71,44 @@ export async function createApp(options = {}) {
   const uploadMemory = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 10 * 1024 * 1024 },
+  });
+
+  // Multer for work documents & scripts stored inside any vault folder (PDF, Word, txt, scripts, etc.)
+  const workFileStorage = multer.diskStorage({
+    destination: async (req, _file, cb) => {
+      try {
+        const rawFolder = toPosix(String(req.query.folder || req.body?.folder || '01-Projects-当前项目'));
+        const absDir = rawFolder ? vaultService.resolveSafePath(rawFolder) : vaultDir;
+        await fs.mkdir(absDir, { recursive: true });
+        cb(null, absDir);
+      } catch (err) {
+        cb(err, vaultDir);
+      }
+    },
+    filename: async (req, file, cb) => {
+      try {
+        const original = Buffer.from(file.originalname, 'latin1').toString('utf8');
+        const ext = path.extname(original).toLowerCase();
+        const base = sanitizeFilename(path.basename(original, ext)) || 'file';
+        const safeExt = ext.replace(/[^a-zA-Z0-9._-]/g, '');
+        const rawFolder = toPosix(String(req.query.folder || req.body?.folder || '01-Projects-当前项目'));
+        const absDir = rawFolder ? vaultService.resolveSafePath(rawFolder) : vaultDir;
+        let candidate = `${base}${safeExt}`;
+        let counter = 1;
+        while (existsSync(path.join(absDir, candidate))) {
+          candidate = `${base}-${counter}${safeExt}`;
+          counter += 1;
+        }
+        cb(null, candidate);
+      } catch (err) {
+        cb(err, `file-${Date.now()}`);
+      }
+    },
+  });
+
+  const uploadWorkFiles = multer({
+    storage: workFileStorage,
+    limits: { fileSize: 100 * 1024 * 1024 },
   });
 
   // Health
@@ -261,8 +300,11 @@ export async function createApp(options = {}) {
     try {
       const { trashId } = req.body || {};
       if (!trashId) return res.status(400).json({ error: '缺少回收站 ID' });
-      const note = await vaultService.restoreFromTrash(trashId);
-      res.json({ note });
+      const result = await vaultService.restoreFromTrash(trashId);
+      if (result && result.restoredType === 'file') {
+        return res.json({ restoredType: 'file', file: result.file });
+      }
+      res.json({ restoredType: 'note', note: result });
     } catch (err) {
       next(err);
     }
@@ -365,6 +407,160 @@ export async function createApp(options = {}) {
       res.json({ ok: true, path: absTarget });
     } catch (err) {
       res.status(400).json({ error: err.message || '打开目录失败' });
+    }
+  });
+
+  // Open a local vault file in the OS default application (e.g. Word, WPS, Acrobat, VS Code)
+  app.post('/api/fs/open', (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      if (!relPath) return res.status(400).json({ error: '缺少文件路径' });
+      const absTarget = vaultService.resolveSafePath(relPath);
+      if (process.platform === 'win32') {
+        spawn('explorer.exe', [absTarget], { detached: true, stdio: 'ignore' }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', [absTarget], { detached: true, stdio: 'ignore' }).unref();
+      } else {
+        spawn('xdg-open', [absTarget], { detached: true, stdio: 'ignore' }).unref();
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err.message || '调用本机程序失败' });
+    }
+  });
+
+  // Work files (PDF, Word, Excel, txt, scripts, code, zip, etc.)
+  app.post('/api/files/upload', uploadWorkFiles.array('files', 20), async (req, res, next) => {
+    try {
+      const folder = toPosix(String(req.query.folder || req.body?.folder || '01-Projects-当前项目'));
+      vaultService.markInternalWrite();
+      await vaultService.rebuildIndex();
+      const uploaded = (req.files || []).map((f) => {
+        const relId = folder ? `${folder}/${f.filename}` : f.filename;
+        return vaultService.getFile(relId) || { id: relId, fileName: f.filename, size: f.size };
+      });
+      res.status(201).json({ uploadedCount: uploaded.length, files: uploaded });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/files/create', async (req, res, next) => {
+    try {
+      const { folder, fileName, content } = req.body || {};
+      const file = await vaultService.createTextFile({ folder, fileName, content });
+      res.status(201).json(file);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/files/text', async (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      const data = await vaultService.readTextFile(id);
+      res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/files/text', async (req, res, next) => {
+    try {
+      const { id, content } = req.body || {};
+      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
+      const data = await vaultService.saveTextFile(id, content);
+      res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/files/docx-html', async (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      const entry = vaultService.getFile(id);
+      if (!entry) return res.status(404).json({ error: '文件不存在' });
+      if (entry.ext !== '.docx') {
+        return res.status(400).json({ error: '仅 .docx 格式支持在线直读预览（.doc 请点击「用本机程序打开」）' });
+      }
+      const absPath = vaultService.resolveSafePath(entry.id);
+      const result = await mammoth.convertToHtml({ path: absPath });
+      res.json({
+        id: entry.id,
+        fileName: entry.fileName,
+        html: result.value,
+        messages: (result.messages || []).slice(0, 8),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/files/raw', (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      const entry = vaultService.getFile(id);
+      if (!entry) return res.status(404).json({ error: '文件不存在' });
+      const absPath = vaultService.resolveSafePath(entry.id);
+      const safeInlineMime = {
+        '.pdf': 'application/pdf',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+        '.gif': 'image/gif',
+        '.bmp': 'image/bmp',
+      };
+      const mime = safeInlineMime[entry.ext];
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (mime) {
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(entry.fileName)}`);
+      } else {
+        // Force download for non-safe inline types (e.g. .html, .svg, scripts) to avoid XSS
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(entry.fileName)}`);
+      }
+      res.sendFile(absPath);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/files/download', (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      const entry = vaultService.getFile(id);
+      if (!entry) return res.status(404).json({ error: '文件不存在' });
+      const absPath = vaultService.resolveSafePath(entry.id);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(entry.fileName)}`);
+      res.sendFile(absPath);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/files/rename', async (req, res, next) => {
+    try {
+      const { id, newName, newFolder } = req.body || {};
+      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
+      const file = await vaultService.renameOrMoveFile(id, { newName, newFolder });
+      res.json(file);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/files', async (req, res, next) => {
+    try {
+      const id = String(req.query.id || req.body?.id || '');
+      const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
+      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
+      const result = await vaultService.deleteFile(id, permanent);
+      res.json(result);
+    } catch (err) {
+      next(err);
     }
   });
 

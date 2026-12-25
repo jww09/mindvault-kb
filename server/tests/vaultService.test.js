@@ -337,3 +337,49 @@ test('VaultService renames folders and force-deletes non-empty folders safely to
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('VaultService indexes, creates, edits, renames, trashes, and restores work files', async () => {
+  const dir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir);
+    await vault.createFolder('01-Projects-当前项目');
+
+    const script = await vault.createTextFile({
+      folder: '01-Projects-当前项目',
+      fileName: 'deploy.sh',
+      content: '#!/bin/bash\necho "hello"\n',
+    });
+    assert.equal(script.kind, 'script');
+    assert.equal(script.editable, true);
+
+    await vault.saveTextFile(script.id, '#!/bin/bash\necho "updated"\n');
+    const readBack = await vault.readTextFile(script.id);
+    assert.match(readBack.content, /updated/);
+
+    const renamed = await vault.renameOrMoveFile(script.id, { newName: 'release.sh' });
+    assert.equal(renamed.fileName, 'release.sh');
+
+    const overview = vault.getOverview();
+    assert.equal(overview.stats.totalFiles, 1);
+    assert.equal(overview.files[0].fileName, 'release.sh');
+
+    // Simulate binary PDF file inside vault
+    const pdfAbs = path.join(dir, '01-Projects-当前项目', '需求规格.pdf');
+    const fakePdf = Buffer.from('%PDF-1.4\n%fake\n', 'utf8');
+    await fs.writeFile(pdfAbs, fakePdf);
+    await vault.rebuildIndex();
+    assert.equal(vault.getFile('01-Projects-当前项目/需求规格.pdf')?.kind, 'pdf');
+
+    const del = await vault.deleteFile('01-Projects-当前项目/需求规格.pdf', false);
+    assert.equal(del.trashed, true);
+    const trashed = await vault.listTrash();
+    assert.equal(trashed[0].itemType, 'file');
+
+    const restored = await vault.restoreFromTrash(del.trashId);
+    assert.equal(restored.restoredType, 'file');
+    assert.equal(restored.file.fileName, '需求规格.pdf');
+    assert.deepEqual(await fs.readFile(pdfAbs), fakePdf);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

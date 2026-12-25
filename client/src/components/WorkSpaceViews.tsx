@@ -9,8 +9,10 @@ import {
   Plus,
   Sparkles,
   Swords,
+  Upload,
 } from 'lucide-react';
-import type { IssueStatus, NoteSummary } from '../types';
+import type { IssueStatus, NoteSummary, WorkFileItem } from '../types';
+import { getFileVisual, formatFileSize } from './WorkFileViewer';
 import {
   DevilFruitIcon,
   ISSUE_STATUS_META,
@@ -28,11 +30,24 @@ import {
 export const ProjectSpaceView: React.FC<{
   notes: NoteSummary[];
   allNotes: NoteSummary[];
+  files?: WorkFileItem[];
   onSelectNote: (id: string) => void;
+  onSelectFile?: (file: WorkFileItem) => void;
+  onUploadProjectFiles?: (files: FileList | File[]) => Promise<void>;
   onCreateProject: () => void;
   onUpdateProjectStatus: (note: NoteSummary, nextStatus: string) => void;
-}> = ({ notes, allNotes, onSelectNote, onCreateProject, onUpdateProjectStatus }) => {
+}> = ({
+  notes,
+  allNotes,
+  files = [],
+  onSelectNote,
+  onSelectFile,
+  onUploadProjectFiles,
+  onCreateProject,
+  onUpdateProjectStatus,
+}) => {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const issueCountByProject = useMemo(() => {
     const map = new Map<string, { open: number; total: number }>();
@@ -173,6 +188,30 @@ export const ProjectSpaceView: React.FC<{
             </button>
           </div>
 
+          {onUploadProjectFiles && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) void onUploadProjectFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-xs font-medium cursor-pointer"
+                title="上传 PDF / Word / 文本 / 脚本等项目文档"
+              >
+                <Upload className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                <span>上传文档/脚本</span>
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             onClick={onCreateProject}
@@ -210,6 +249,59 @@ export const ProjectSpaceView: React.FC<{
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{notes.map(renderCard)}</div>
       )}
+
+      {/* Project Files Section (PDF / Word / Text / Scripts) */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">
+              项目资料与脚本库 ({files.length})
+            </h2>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              支持 PDF、Word (.docx/.doc)、表格、纯文本、Shell/Python/PS1/SQL 脚本；点击直接在线预览或编辑
+            </p>
+          </div>
+          {onUploadProjectFiles && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-xs cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>添加文件</span>
+            </button>
+          )}
+        </div>
+        {files.length === 0 ? (
+          <div className="py-5 text-center text-xs text-[var(--text-muted)] border border-dashed border-[var(--border-strong)] rounded-xl">
+            暂无项目附件，点击右上角「上传文档/脚本」或直接把电脑文件拖到左侧「航路项目」目录即可归档。
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {files.map((f) => {
+              const { Icon, color, label } = getFileVisual(f.kind);
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => onSelectFile?.(f)}
+                  className="flex items-center gap-2.5 p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 hover:border-[var(--accent)] text-left transition-colors cursor-pointer min-w-0"
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${color}`} />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {f.fileName}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                      {label} · {formatFileSize(f.size)}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

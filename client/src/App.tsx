@@ -10,6 +10,7 @@ import type {
   ThemeMode,
   VaultOverview,
   ViewMode,
+  WorkFileItem,
 } from './types';
 import { api } from './api';
 import { resolveAllSpaces } from './spaces';
@@ -18,6 +19,7 @@ import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
 import { CrewCodexView } from './components/CrewCodexView';
 import { BrookReviewModal, ChopperCheckupModal } from './components/CrewAbilitiesModal';
+import { WorkFileViewer } from './components/WorkFileViewer';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -62,6 +64,7 @@ export default function App() {
 
   const [activeView, setActiveView] = useState<ViewMode>('dashboard');
   const [activeNote, setActiveNote] = useState<NoteDetail | null>(null);
+  const [activeFile, setActiveFile] = useState<WorkFileItem | null>(null);
   const [editorLayout, setEditorLayout] = useState<EditorLayout>('live');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -580,10 +583,15 @@ export default function App() {
           allSpaces={allSpaces}
           activeView={activeView}
           activeNoteId={activeNote?.id || null}
+          activeFileId={activeFile?.id || null}
           selectedTag={selectedTag}
           onSelectSpace={handleSelectSpace}
           onChangeView={setActiveView}
           onSelectNote={(id) => void openNoteById(id)}
+          onSelectFile={(file) => {
+            setActiveFile(file);
+            setActiveView('file');
+          }}
           onSelectTag={(tag) => setSelectedTag(tag)}
           onOpenCommandPalette={() => setCommandOpen(true)}
           onOpenCreateNote={(folder) =>
@@ -671,6 +679,58 @@ export default function App() {
               showToast(err instanceof Error ? err.message : '新建子文件夹失败');
             }
           }}
+          onUploadFiles={async (files, folder) => {
+            try {
+              const res = await api.uploadWorkFiles(files, folder);
+              await refreshOverview();
+              showToast(`已保存 ${res.uploadedCount} 个文档/脚本到「${folder.split('/').pop() || folder}」`);
+              if (res.files?.[0]) {
+                setActiveFile(res.files[0]);
+                setActiveView('file');
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '上传文件失败');
+            }
+          }}
+          onCreateTextFile={async (folder, fileName) => {
+            try {
+              const created = await api.createTextFile({ folder, fileName, content: '' });
+              await refreshOverview();
+              setActiveFile(created);
+              setActiveView('file');
+              showToast(`已新建文件「${created.fileName}」`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '新建文件失败');
+            }
+          }}
+          onRenameFile={async (id, newName) => {
+            try {
+              const updated = await api.renameFile({ id, newName });
+              await refreshOverview();
+              if (activeFile?.id === id) setActiveFile(updated);
+              showToast(`已重命名为「${updated.fileName}」`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '重命名文件失败');
+            }
+          }}
+          onDeleteFile={async (id) => {
+            try {
+              await api.deleteFile(id, false);
+              if (activeFile?.id === id) {
+                setActiveFile(null);
+                setActiveView('dashboard');
+              }
+              await refreshOverview();
+              showToast('文件已移入回收站');
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '删除文件失败');
+            }
+          }}
+          onOpenFileExternal={(id) => {
+            void api
+              .openWithDefaultApp(id)
+              .catch((err) => showToast(err instanceof Error ? err.message : '打开失败'));
+          }}
           onRevealPath={(relPath, selectFile) => {
             void api
               .revealInExplorer(relPath, selectFile)
@@ -708,6 +768,23 @@ export default function App() {
             captainAvatar={captainAvatar}
             onQuickCapture={handleQuickCapture}
             onSelectNote={(id) => void openNoteById(id)}
+            onSelectFile={(file) => {
+              setActiveFile(file);
+              setActiveView('file');
+            }}
+            onUploadFiles={async (files, folder) => {
+              try {
+                const res = await api.uploadWorkFiles(files, folder);
+                await refreshOverview();
+                showToast(`已归档 ${res.uploadedCount} 个项目文件`);
+                if (res.files?.[0]) {
+                  setActiveFile(res.files[0]);
+                  setActiveView('file');
+                }
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : '上传失败');
+              }
+            }}
             onSelectSpace={handleSelectSpace}
             onOpenCreateNote={(folder, templateId) =>
               setCreateNoteState({
@@ -764,6 +841,30 @@ export default function App() {
             onDeleteNote={(id) => void handleDeleteNote(id)}
             onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
             projectsList={overview?.stats.workStats?.projectsList || []}
+            onToast={showToast}
+          />
+        )}
+
+        {activeView === 'file' && activeFile && (
+          <WorkFileViewer
+            file={activeFile}
+            onFileUpdated={(updated) => {
+              setActiveFile(updated);
+              void refreshOverview();
+            }}
+            onDeleteFile={(id) => {
+              void (async () => {
+                try {
+                  await api.deleteFile(id, false);
+                  setActiveFile(null);
+                  setActiveView('dashboard');
+                  await refreshOverview();
+                  showToast('文件已移入回收站');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : '删除失败');
+                }
+              })();
+            }}
             onToast={showToast}
           />
         )}
@@ -906,6 +1007,12 @@ export default function App() {
           setActiveView('note');
           registerNoteInTabsAndHistory(note, true);
           showToast(`已恢复笔记：${note.title}`);
+        }}
+        onRestoredFile={(file) => {
+          setActiveFile(file);
+          setActiveView('file');
+          void refreshOverview();
+          showToast(`已恢复文件：${file.fileName}`);
         }}
         onChanged={() => void refreshOverview()}
       />

@@ -10,7 +10,7 @@ import {
   Sparkles,
   Swords,
 } from 'lucide-react';
-import type { IssueStatus, NoteSummary, VaultOverview, ViewMode } from '../types';
+import type { IssueStatus, NoteSummary, VaultOverview, ViewMode, WorkFileItem } from '../types';
 import { noteMatchesSpace, type ResolvedSpace } from '../spaces';
 import {
   CompassWatermark,
@@ -41,6 +41,8 @@ interface HomeDashboardProps {
   captainAvatar: string;
   onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string) => Promise<void>;
   onSelectNote: (id: string) => void;
+  onSelectFile?: (file: WorkFileItem) => void;
+  onUploadFiles?: (files: FileList | File[], folder: string) => Promise<void>;
   onSelectSpace: (spaceId: string) => void;
   onOpenCreateNote: (folder?: string, templateId?: string) => void;
   onOpenDailyNote: () => void;
@@ -64,6 +66,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   captainAvatar,
   onQuickCapture,
   onSelectNote,
+  onSelectFile,
+  onUploadFiles,
   onSelectSpace,
   onOpenCreateNote,
   onOpenDailyNote,
@@ -228,13 +232,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   };
 
   if (activeSpace.id === 'projects') {
+    const projectFiles = (overview?.files || []).filter((f) => noteMatchesSpace(f.folder, activeSpace));
     return (
       <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <ProjectSpaceView
             notes={scopedNotes}
             allNotes={allNotes}
+            files={projectFiles}
             onSelectNote={onSelectNote}
+            onSelectFile={onSelectFile}
+            onUploadProjectFiles={
+              onUploadFiles ? (fl) => onUploadFiles(fl, '01-Projects-当前项目') : undefined
+            }
             onCreateProject={() =>
               onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md')
             }
