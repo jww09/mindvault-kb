@@ -17,6 +17,12 @@ import {
   PRIORITY_META,
   SKILL_LEVEL_META,
 } from './OnePieceEmblems';
+import { CharacterAvatar } from './CharacterAvatar';
+import {
+  ISSUE_PRIORITY_BOSS,
+  SKILL_LEVEL_MASTER,
+  getCharacterById,
+} from '../data/onePieceCharacters';
 
 /* -------------------- Project Kanban / List View -------------------- */
 export const ProjectSpaceView: React.FC<{
@@ -130,14 +136,17 @@ export const ProjectSpaceView: React.FC<{
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold flex items-center gap-2">
-            <span>🗺️ 航路项目看板</span>
-            <span className="text-xs font-normal text-[var(--text-muted)]">({notes.length} 个项目)</span>
-          </h1>
-          <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            管理工作中的项目目标、里程碑与关联问题，完成后悬赏金自动上涨
-          </p>
+        <div className="flex items-center gap-3">
+          <CharacterAvatar characterId="franky" size="lg" rounded="xl" className="op-portrait-tint" />
+          <div>
+            <h1 className="text-xl font-bold flex items-center gap-2">
+              <span>🗺️ 航路项目看板</span>
+              <span className="text-xs font-normal text-[var(--text-muted)]">({notes.length} 个项目)</span>
+            </h1>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              船匠弗兰奇监造 · 管理工作项目目标、里程碑与关联问题，完成后悬赏金自动上涨
+            </p>
+          </div>
         </div>
 
         <div className="flex items-center gap-2">
@@ -240,14 +249,17 @@ export const BountyIssuesView: React.FC<{
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold flex items-center gap-2">
-            <Swords className="w-5 h-5 text-red-600 dark:text-red-400" />
-            <span>悬赏问题台账（WANTED）</span>
-          </h1>
-          <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            每解决一个工作问题就能领取对应贝里悬赏，还可一键「沉淀为技能」形成闭环经验库
-          </p>
+        <div className="flex items-center gap-3">
+          <CharacterAvatar characterId="zoro" size="lg" rounded="xl" className="op-portrait-tint" />
+          <div>
+            <h1 className="text-xl font-bold flex items-center gap-2">
+              <Swords className="w-5 h-5 text-red-600 dark:text-red-400" />
+              <span>悬赏问题台账（WANTED）</span>
+            </h1>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              剑士索隆坐镇 · 斩断每一个线上疑难杂症，解决后可一键「沉淀为技能」形成闭环经验库
+            </p>
+          </div>
         </div>
 
         <button
@@ -314,15 +326,24 @@ export const BountyIssuesView: React.FC<{
       <div className="space-y-2.5">
         {filtered.map((n) => {
           const prio = PRIORITY_META[n.priority || 'P2'] || PRIORITY_META.P2;
+          const bossId = ISSUE_PRIORITY_BOSS[n.priority || 'P2'] || 'crocodile';
           const stKey = (n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open')) as IssueStatus;
           const stMeta = ISSUE_STATUS_META[stKey] || ISSUE_STATUS_META.open;
 
           return (
             <div
               key={n.id}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 hover:border-[var(--accent)] transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 hover:border-[var(--accent)] transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             >
-              <div className="min-w-0 space-y-1.5 flex-1">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <CharacterAvatar
+                  characterId={bossId}
+                  size="md"
+                  rounded="poster"
+                  className="op-portrait-tint hidden sm:inline-flex"
+                  title={`${prio.label} · 对应悬赏强敌`}
+                />
+                <div className="min-w-0 space-y-1.5 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className={`px-2 py-0.5 rounded border text-[11px] font-bold tracking-tight ${prio.badge}`}>
                     {prio.short} · {prio.belly}
@@ -344,6 +365,7 @@ export const BountyIssuesView: React.FC<{
                 <p className="text-xs text-[var(--text-muted)] line-clamp-1">
                   {n.outcome ? `结论：${n.outcome}` : n.excerpt || '点击补充排查过程与根因'}
                 </p>
+                </div>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -434,14 +456,17 @@ export const SkillMatrixView: React.FC<{
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold flex items-center gap-2">
-            <DevilFruitIcon className="w-5 h-5 text-violet-600 dark:text-violet-400" />
-            <span>恶魔果实 · 个人技能库</span>
-          </h1>
-          <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            把项目经验与踩坑排查固化成你的「三色霸气」可复用技能体系
-          </p>
+        <div className="flex items-center gap-3">
+          <CharacterAvatar characterId="robin" size="lg" rounded="xl" className="op-portrait-tint" />
+          <div>
+            <h1 className="text-xl font-bold flex items-center gap-2">
+              <DevilFruitIcon className="w-5 h-5 text-violet-600 dark:text-violet-400" />
+              <span>恶魔果实 · 个人技能库</span>
+            </h1>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              考古学家罗宾典藏 · 把项目经验与踩坑排查固化成你的「三色霸气」可复用技能体系
+            </p>
+          </div>
         </div>
         <button
           type="button"
@@ -457,25 +482,32 @@ export const SkillMatrixView: React.FC<{
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {(['kenbun', 'buso', 'haoshoku'] as const).map((lvl) => {
           const meta = SKILL_LEVEL_META[lvl];
+          const master = getCharacterById(SKILL_LEVEL_MASTER[lvl]);
           const active = levelFilter === lvl;
           return (
             <button
               key={lvl}
               type="button"
               onClick={() => setLevelFilter(active ? 'ALL' : lvl)}
-              className={`text-left p-4 rounded-2xl border transition-all cursor-pointer ${
+              className={`group text-left p-4 rounded-2xl border transition-all cursor-pointer flex items-center gap-3 ${
                 active
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)] shadow-sm'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]'
               }`}
             >
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-bold" style={{ color: meta.color }}>
-                  {meta.label}
-                </span>
-                <span className="text-xl font-bold text-[var(--text-primary)]">{countsByLevel[lvl]}</span>
+              <CharacterAvatar character={master} size="lg" rounded="full" className="op-portrait-tint" />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-bold" style={{ color: meta.color }}>
+                    {meta.label}
+                  </span>
+                  <span className="text-xl font-bold text-[var(--text-primary)]">{countsByLevel[lvl]}</span>
+                </div>
+                <div className="text-xs text-[var(--text-muted)] mt-0.5 truncate">{meta.desc}</div>
+                <div className="text-[10.5px] text-[var(--text-muted)]/80 mt-0.5 truncate">
+                  代表：{master.name}
+                </div>
               </div>
-              <div className="text-xs text-[var(--text-muted)] mt-1">{meta.desc}</div>
             </button>
           );
         })}

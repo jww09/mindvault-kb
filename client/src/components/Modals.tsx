@@ -18,6 +18,8 @@ import type {
   TrashItem,
 } from '../types';
 import { api } from '../api';
+import { ONE_PIECE_CHARACTERS } from '../data/onePieceCharacters';
+import { CharacterAvatar } from './CharacterAvatar';
 
 /* -------------------- Create Note Modal -------------------- */
 export const CreateNoteModal: React.FC<{
@@ -466,6 +468,8 @@ export const SettingsModal: React.FC<{
   const [kbName, setKbName] = useState('伟大航路 · 航海志');
   const [kbSubtitle, setKbSubtitle] = useState('记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀');
   const [captainName, setCaptainName] = useState('草帽船长');
+  const [captainAvatar, setCaptainAvatar] = useState('luffy');
+  const [aiAvatar, setAiAvatar] = useState('robin');
   const [theme, setTheme] = useState<ThemeMode>('system');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('gpt-4o-mini');
@@ -479,6 +483,8 @@ export const SettingsModal: React.FC<{
       setKbName(settings.kbName);
       setKbSubtitle(settings.kbSubtitle);
       setCaptainName(settings.captainName || '草帽船长');
+      setCaptainAvatar(settings.captainAvatar || 'luffy');
+      setAiAvatar(settings.aiAvatar || 'robin');
       setTheme(settings.theme);
       setBaseUrl(settings.ai.baseUrl);
       setModel(settings.ai.model);
@@ -497,6 +503,8 @@ export const SettingsModal: React.FC<{
         kbName: kbName.trim() || '伟大航路 · 航海志',
         kbSubtitle: kbSubtitle.trim(),
         captainName: captainName.trim() || '草帽船长',
+        captainAvatar,
+        aiAvatar,
         theme,
         ai: {
           ...(settings?.ai || {
@@ -588,6 +596,50 @@ export const SettingsModal: React.FC<{
               className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1.5">悬赏令船长头像</label>
+              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                {ONE_PIECE_CHARACTERS.slice(0, 14).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCaptainAvatar(c.id)}
+                    title={c.name}
+                    className={`rounded-full p-0.5 shrink-0 cursor-pointer border-2 transition-all ${
+                      captainAvatar === c.id ? 'border-red-600 scale-105' : 'border-transparent hover:border-amber-500/60'
+                    }`}
+                  >
+                    <CharacterAvatar character={c} size="sm" ring={false} />
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1.5">AI 副船长头像</label>
+              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                {ONE_PIECE_CHARACTERS.filter((c) =>
+                  ['robin', 'chopper', 'nami', 'vegapunk', 'rayleigh', 'law', 'shanks', 'franky', 'jinbe', 'brook', 'luffy', 'zoro'].includes(c.id)
+                ).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setAiAvatar(c.id)}
+                    title={c.name}
+                    className={`rounded-full p-0.5 shrink-0 cursor-pointer border-2 transition-all ${
+                      aiAvatar === c.id ? 'border-violet-600 scale-105' : 'border-transparent hover:border-amber-500/60'
+                    }`}
+                  >
+                    <CharacterAvatar character={c} size="sm" ring={false} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <p className="text-[10.5px] text-[var(--text-muted)]">
+            想从全部 {ONE_PIECE_CHARACTERS.length}+ 位海贼王人物里挑选？点击左侧栏的「海贼图鉴」即可自由更换。
+          </p>
         </div>
 
         {/* AI Settings */}

@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, Loader2, Send, Settings, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, Loader2, Send, Settings, Trash2 } from 'lucide-react';
 import type { AiChatMessage, AiSourceRef, AppSettings, NoteSummary } from '../types';
 import { api } from '../api';
 import { MarkdownPreview } from './MarkdownPreview';
+import { CharacterAvatar } from './CharacterAvatar';
+import { getCharacterById } from '../data/onePieceCharacters';
 
 interface AiVaultViewProps {
   isDark: boolean;
@@ -51,6 +53,7 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
     }
   }, [messages]);
 
+  const aiChar = getCharacterById(settings?.aiAvatar || 'robin');
   const hasRemoteKey = Boolean(settings?.ai?.hasApiKey);
   const isLocalUrl = Boolean(
     settings?.ai?.baseUrl &&
@@ -141,8 +144,8 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
     <div className="h-full flex flex-col">
       <header className="h-12 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
-          <Sparkles className="w-4 h-4 text-violet-500" />
-          <h2 className="text-sm font-semibold">AI 知识库问答助手</h2>
+          <CharacterAvatar character={aiChar} size="sm" rounded="full" />
+          <h2 className="text-sm font-semibold">AI 副船长 · {aiChar.name.replace(/^.*·/, '')}</h2>
           <span
             className={`text-[11px] px-2 py-0.5 rounded-full ${
               aiConfigured
@@ -183,11 +186,9 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
           {messages.length === 0 && (
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-6 space-y-4">
               <div className="flex items-start gap-3">
-                <div className="p-2.5 rounded-xl bg-violet-500/10 text-violet-500">
-                  <Sparkles className="w-5 h-5" />
-                </div>
+                <CharacterAvatar character={aiChar} size="lg" rounded="xl" className="op-portrait-tint" />
                 <div>
-                  <h3 className="text-base font-semibold">向你的整个知识库提问（支持流式回答与引用持久化）</h3>
+                  <h3 className="text-base font-semibold">向你的 AI 副船长 {aiChar.name} 提问（流式回答 + 引用留痕）</h3>
                   <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
                     系统会自动从本地 {notes.length} 篇 Markdown 笔记中检索最相关的上下文作为回答依据。点击下方引用笔记跳转查看后，对话记录会自动保留不会丢失。
                   </p>
@@ -217,6 +218,14 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
               key={msg.id}
               className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
             >
+              {msg.role === 'assistant' && (
+                <div className="flex items-center gap-1.5 mb-1 pl-1">
+                  <CharacterAvatar character={aiChar} size="xs" rounded="full" />
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    {aiChar.name} · AI 副船长
+                  </span>
+                </div>
+              )}
               <div
                 className={`max-w-[90%] rounded-2xl px-4 py-3 text-sm ${
                   msg.role === 'user'

@@ -16,6 +16,7 @@ import { resolveAllSpaces } from './spaces';
 import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
+import { CrewCodexView } from './components/CrewCodexView';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -545,6 +546,8 @@ export default function App() {
   const kbName = settings?.kbName || '伟大航路 · 航海志';
   const kbSubtitle = settings?.kbSubtitle || '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀';
   const captainName = settings?.captainName || '草帽船长';
+  const captainAvatar = settings?.captainAvatar || 'luffy';
+  const aiAvatar = settings?.aiAvatar || 'robin';
   const showSidebar = !sidebarCollapsed && !focusMode;
 
   return (
@@ -620,6 +623,7 @@ export default function App() {
             kbName={kbName}
             kbSubtitle={kbSubtitle}
             captainName={captainName}
+            captainAvatar={captainAvatar}
             onQuickCapture={handleQuickCapture}
             onSelectNote={(id) => void openNoteById(id)}
             onSelectSpace={handleSelectSpace}
@@ -676,6 +680,27 @@ export default function App() {
             onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
             projectsList={overview?.stats.workStats?.projectsList || []}
             onToast={showToast}
+          />
+        )}
+
+        {activeView === 'codex' && (
+          <CrewCodexView
+            captainAvatar={captainAvatar}
+            aiAvatar={aiAvatar}
+            onSelectCaptainAvatar={(charId) => {
+              void (async () => {
+                const saved = await api.saveSettings({ captainAvatar: charId });
+                setSettings(saved);
+                showToast('已更新悬赏令船长头像！');
+              })();
+            }}
+            onSelectAiAvatar={(charId) => {
+              void (async () => {
+                const saved = await api.saveSettings({ aiAvatar: charId });
+                setSettings(saved);
+                showToast('已更新 AI 副船长头像！');
+              })();
+            }}
           />
         )}
 

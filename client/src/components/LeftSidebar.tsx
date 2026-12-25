@@ -30,6 +30,8 @@ import {
   noteMatchesSpace,
   type ResolvedSpace,
 } from '../spaces';
+import { CharacterAvatar } from './CharacterAvatar';
+import { SPACE_MASCOT_MAP } from '../data/onePieceCharacters';
 
 interface LeftSidebarProps {
   overview: VaultOverview | null;
@@ -222,9 +224,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onClick={() => onChangeView('dashboard')}
           className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
         >
-          <span
-            className="w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: activeSpace.color }}
+          <CharacterAvatar
+            characterId={SPACE_MASCOT_MAP[activeSpace.id] || 'luffy'}
+            size="xs"
+            rounded="full"
+            className="op-portrait-tint"
           />
           <span className="font-semibold text-[13.5px] truncate text-[var(--text-primary)] group-hover:text-[var(--accent)]">
             {activeSpace.name}

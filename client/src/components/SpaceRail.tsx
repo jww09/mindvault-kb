@@ -17,6 +17,7 @@ import {
   Sun,
   Swords,
   Trash2,
+  Users,
 } from 'lucide-react';
 import type { ViewMode } from '../types';
 import type { ResolvedSpace } from '../spaces';
@@ -91,7 +92,11 @@ export const SpaceRail: React.FC<SpaceRailProps> = ({
 
         {spaces.map((sp) => {
           const Icon = SPACE_ICON_MAP[sp.icon] || Folder;
-          const isActive = activeSpaceId === sp.id && activeView !== 'graph' && activeView !== 'ai';
+          const isActive =
+            activeSpaceId === sp.id &&
+            activeView !== 'graph' &&
+            activeView !== 'ai' &&
+            activeView !== 'codex';
           return (
             <button
               key={sp.id}
@@ -133,6 +138,19 @@ export const SpaceRail: React.FC<SpaceRailProps> = ({
 
       {/* Bottom: Graph, AI, Trash, Settings, Theme */}
       <div className="flex flex-col items-center gap-1 w-full px-1.5 pt-2 border-t border-[var(--border-subtle)] shrink-0">
+        <button
+          type="button"
+          onClick={() => onChangeView('codex')}
+          title="海贼图鉴（草帽团与全员人物）"
+          className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+            activeView === 'codex'
+              ? 'bg-red-600/12 text-red-600 dark:text-amber-400'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+        </button>
+
         <button
           type="button"
           onClick={() => onChangeView('graph')}

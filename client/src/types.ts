@@ -4,7 +4,7 @@ export type PriorityLevel = 'P0' | 'P1' | 'P2' | 'P3';
 export type IssueStatus = 'open' | 'investigating' | 'resolved' | 'archived';
 export type SkillLevel = 'kenbun' | 'buso' | 'haoshoku';
 export type ThemeMode = 'light' | 'dark' | 'system';
-export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai';
+export type ViewMode = 'dashboard' | 'note' | 'graph' | 'ai' | 'codex';
 export type EditorLayout = 'live' | 'split' | 'read';
 
 export interface TaskStats {
@@ -244,6 +244,8 @@ export interface AppSettings {
   kbName: string;
   kbSubtitle: string;
   captainName?: string;
+  captainAvatar?: string;
+  aiAvatar?: string;
   theme: ThemeMode;
   defaultFolder: string;
   dailyFolder: string;

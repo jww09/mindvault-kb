@@ -18,10 +18,17 @@ import {
   LogPoseCompass,
   ONE_PIECE_QUOTES,
   PRIORITY_META,
-  StrawHatLogo,
   formatBelly,
 } from './OnePieceEmblems';
 import { BountyIssuesView, ProjectSpaceView, SkillMatrixView } from './WorkSpaceViews';
+import { CharacterAvatar } from './CharacterAvatar';
+import {
+  ISSUE_PRIORITY_BOSS,
+  SPACE_MASCOT_MAP,
+  STRAW_HAT_CREW,
+  findCharacterByName,
+  getCharacterById,
+} from '../data/onePieceCharacters';
 
 export type QuickCaptureKind = 'fleeting' | 'issue' | 'project' | 'skill';
 
@@ -31,6 +38,7 @@ interface HomeDashboardProps {
   kbName: string;
   kbSubtitle: string;
   captainName: string;
+  captainAvatar: string;
   onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string) => Promise<void>;
   onSelectNote: (id: string) => void;
   onSelectSpace: (spaceId: string) => void;
@@ -50,6 +58,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   kbName,
   kbSubtitle,
   captainName,
+  captainAvatar,
   onQuickCapture,
   onSelectNote,
   onSelectSpace,
@@ -59,6 +68,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onUpdateProjectStatus,
   onUpdateIssueStatus,
   onPromoteIssueToSkill,
+  onChangeView,
   onRefreshOverview,
 }) => {
   const [quickText, setQuickText] = useState('');
@@ -124,6 +134,22 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     )
   );
   const currentQuote = ONE_PIECE_QUOTES[quoteIdx % ONE_PIECE_QUOTES.length];
+  const quoteChar = findCharacterByName(currentQuote.author) || getCharacterById('luffy');
+  const captainChar = getCharacterById(captainAvatar);
+  const spaceMascotId = SPACE_MASCOT_MAP[activeSpace.id] || 'luffy';
+
+  const CREW_SPACE_JUMP: Record<string, string> = {
+    luffy: 'all',
+    zoro: 'issues',
+    nami: 'daily',
+    usopp: 'inbox',
+    sanji: 'skills',
+    chopper: 'issues',
+    robin: 'skills',
+    franky: 'projects',
+    brook: 'archives',
+    jinbe: 'knowledge',
+  };
 
   if (activeSpace.id === 'projects') {
     return (
@@ -187,16 +213,28 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
           <div className="lg:col-span-2 flex flex-col justify-between gap-4 py-1">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--gold-soft)] text-[var(--gold)] text-xs font-semibold mb-2.5 border border-amber-500/25">
-                <LogPoseCompass className="w-4 h-4" />
-                <span>{isSingleSpace ? `航路空间 · ${activeSpace.name}` : '伟大航路 · 工作项目与技能沉淀台'}</span>
+              <div className="flex items-center gap-3.5">
+                <CharacterAvatar
+                  characterId={spaceMascotId}
+                  size="xl"
+                  rounded="xl"
+                  className="op-portrait-tint hidden sm:inline-flex"
+                  onClick={() => onChangeView('codex')}
+                  title="点击打开海贼图鉴切换头像"
+                />
+                <div className="min-w-0">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--gold-soft)] text-[var(--gold)] text-xs font-semibold mb-2 border border-amber-500/25">
+                    <LogPoseCompass className="w-4 h-4" />
+                    <span>{isSingleSpace ? `航路空间 · ${activeSpace.name}` : '伟大航路 · 工作项目与技能沉淀台'}</span>
+                  </div>
+                  <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-[var(--text-primary)]">
+                    {isSingleSpace ? activeSpace.name : kbName}
+                  </h1>
+                  <p className="text-sm text-[var(--text-muted)] mt-1">
+                    {isSingleSpace ? `当前空间共有 ${scopedNotes.length} 篇记录，已专注屏蔽其它目录` : kbSubtitle}
+                  </p>
+                </div>
               </div>
-              <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-[var(--text-primary)]">
-                {isSingleSpace ? activeSpace.name : kbName}
-              </h1>
-              <p className="text-sm text-[var(--text-muted)] mt-1">
-                {isSingleSpace ? `当前空间共有 ${scopedNotes.length} 篇记录，已专注屏蔽其它目录` : kbSubtitle}
-              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -266,19 +304,26 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
 
           {/* One Piece WANTED Captain Bounty Poster */}
-          <div className="op-wanted-card rounded-2xl p-4 flex flex-col justify-between gap-2.5 text-center">
-            <div>
+          <div className="op-wanted-card rounded-2xl p-3.5 flex flex-col justify-between gap-2 text-center">
+            <div className="flex flex-col items-center gap-1.5">
               <div className="text-[11px] font-black tracking-[0.28em] text-[#78350f] dark:text-amber-400">
                 WANTED
               </div>
-              <div className="flex items-center justify-center gap-2 mt-1">
-                <StrawHatLogo className="w-7 h-7" />
-                <span className="text-base font-extrabold tracking-wide text-[var(--text-primary)]">
+              <CharacterAvatar
+                character={captainChar}
+                size="poster"
+                rounded="poster"
+                onClick={() => onChangeView('codex')}
+                title="点击打开海贼图鉴更换悬赏令人物头像"
+                className="op-portrait-tint border-2 border-amber-800/35 dark:border-amber-400/40"
+              />
+              <div className="leading-tight">
+                <div className="text-sm font-extrabold tracking-wide text-[var(--text-primary)]">
                   {captainName}
-                </span>
-              </div>
-              <div className="text-[11px] font-semibold mt-0.5" style={{ color: bounty.rankColor }}>
-                {bounty.rankTitle}
+                </div>
+                <div className="text-[10.5px] font-semibold mt-0.5" style={{ color: bounty.rankColor }}>
+                  {bounty.rankTitle} · {captainChar.name.replace(/^.*·/, '')}
+                </div>
               </div>
             </div>
 
@@ -307,6 +352,55 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </div>
           </div>
         </div>
+
+        {!isSingleSpace && (
+          /* Straw Hat Full Crew Strip (All 10 members!) */
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-4 py-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-2">
+                <span>草帽一伙 · 航路同行（10 人全员）</span>
+                <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
+                  点击伙伴直达对应工作区
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onChangeView('codex')}
+                className="text-xs font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>查看全员海贼图鉴</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="flex items-center gap-3 overflow-x-auto pb-1">
+              {STRAW_HAT_CREW.map((member) => (
+                <button
+                  key={member.id}
+                  type="button"
+                  onClick={() => {
+                    const targetSpace = CREW_SPACE_JUMP[member.id];
+                    if (targetSpace) onSelectSpace(targetSpace);
+                  }}
+                  className="group flex flex-col items-center gap-1 shrink-0 w-16 cursor-pointer"
+                  title={`${member.name} · ${member.role}（${member.bounty}）`}
+                >
+                  <CharacterAvatar
+                    character={member}
+                    size="lg"
+                    rounded="full"
+                    className="op-portrait-tint group-hover:scale-105 group-hover:border-[var(--accent)] transition-all"
+                  />
+                  <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate w-full text-center">
+                    {member.name.replace(/^.*·/, '')}
+                  </span>
+                  <span className="text-[9.5px] leading-none text-[var(--text-muted)] truncate w-full text-center">
+                    {member.role}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Den Den Mushi Quick Capture Box */}
         <form
@@ -469,28 +563,37 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <div className="space-y-2">
                   {urgentIssues.map((iss) => {
                     const prio = PRIORITY_META[iss.priority || 'P2'] || PRIORITY_META.P2;
+                    const bossId = ISSUE_PRIORITY_BOSS[iss.priority || 'P2'] || 'crocodile';
                     return (
                       <button
                         key={iss.id}
                         type="button"
                         onClick={() => onSelectNote(iss.id)}
-                        className="w-full text-left p-3 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/60 transition-colors cursor-pointer space-y-1"
+                        className="group w-full text-left p-2.5 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/60 transition-colors cursor-pointer flex items-center gap-2.5"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-2 min-w-0">
-                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${prio.badge}`}>
-                              {prio.short}
+                        <CharacterAvatar
+                          characterId={bossId}
+                          size="sm"
+                          rounded="poster"
+                          className="op-portrait-tint"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${prio.badge}`}>
+                                {prio.short}
+                              </span>
+                              <span className="text-sm font-semibold truncate">{iss.title}</span>
                             </span>
-                            <span className="text-sm font-semibold truncate">{iss.title}</span>
-                          </span>
-                          <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400 shrink-0">
-                            {prio.belly}
-                          </span>
+                            <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400 shrink-0">
+                              {prio.belly}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--text-muted)] truncate">
+                            {iss.project ? `项目：${iss.project} · ` : ''}
+                            {iss.excerpt}
+                          </p>
                         </div>
-                        <p className="text-xs text-[var(--text-muted)] truncate">
-                          {iss.project ? `项目：${iss.project} · ` : ''}
-                          {iss.excerpt}
-                        </p>
                       </button>
                     );
                   })}
@@ -538,7 +641,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 flex flex-col justify-between gap-2">
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 flex flex-col justify-between gap-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--gold)]">
                     <Sparkles className="w-3.5 h-3.5" />
@@ -556,9 +659,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     <RefreshCw className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <p className="text-xs text-[var(--text-secondary)] leading-relaxed italic">
-                  “{currentQuote.text}”
-                </p>
+                <div className="flex items-center gap-3">
+                  <CharacterAvatar
+                    character={quoteChar}
+                    size="lg"
+                    rounded="full"
+                    onClick={() => onChangeView('codex')}
+                    className="op-portrait-tint"
+                  />
+                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed italic flex-1">
+                    “{currentQuote.text}”
+                  </p>
+                </div>
                 <div className="text-[11px] text-right text-[var(--text-muted)]">
                   —— {currentQuote.author}
                 </div>

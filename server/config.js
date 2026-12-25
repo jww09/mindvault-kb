@@ -15,6 +15,8 @@ export const DEFAULT_SETTINGS = {
   kbName: '伟大航路 · 航海志',
   kbSubtitle: '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀',
   captainName: '草帽船长',
+  captainAvatar: 'luffy',
+  aiAvatar: 'robin',
   theme: 'system', // 'light' | 'dark' | 'system'
   defaultFolder: '00-Inbox-灵感收件箱',
   dailyFolder: '05-Daily-日记复盘',
