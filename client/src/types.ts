@@ -51,6 +51,13 @@ export interface NoteSummary {
   verifiedStatus?: 'unverified' | 'offline' | 'hardware' | 'outdated' | 'invalid' | null;
   verifiedAt?: string | null;
   sourceIssue?: string | null;
+  rawHash?: string;
+  rawFields?: {
+    type: unknown;
+    status: unknown;
+    issueStatus: unknown;
+    pinned: unknown;
+  };
 }
 
 export interface ClassificationConflict {
@@ -58,6 +65,7 @@ export interface ClassificationConflict {
   title: string;
   folder: string;
   currentType: string;
+  rawType?: unknown;
   folderType: string;
   reason: string;
 }

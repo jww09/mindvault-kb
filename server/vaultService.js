@@ -740,6 +740,13 @@ export class VaultService {
     const backlinkCount = (this.backlinks.get(note.id) || []).length;
     const outgoingCount = note.outgoingLinks.filter((l) => l.resolved).length;
     const { effectiveType, typeSource } = this.classifyNote(note);
+    const rawFm = note.frontmatter || {};
+    const rawFieldBasis = (key) => {
+      if (!Object.prototype.hasOwnProperty.call(rawFm, key) || rawFm[key] === undefined) {
+        return '__MISSING__';
+      }
+      return rawFm[key];
+    };
     return {
       id: note.id,
       fileName: note.fileName,
@@ -779,6 +786,13 @@ export class VaultService {
       verifiedStatus: note.verifiedStatus,
       verifiedAt: note.verifiedAt,
       sourceIssue: note.sourceIssue,
+      rawHash: this.computeRawHash(note.rawContent),
+      rawFields: {
+        type: rawFieldBasis('type'),
+        status: rawFieldBasis('status'),
+        issueStatus: rawFieldBasis('issueStatus'),
+        pinned: rawFieldBasis('pinned'),
+      },
     };
   }
 
@@ -898,6 +912,7 @@ export class VaultService {
           title: n.title,
           folder: n.folder,
           currentType: eff,
+          rawType: n.rawFields?.type ?? '__MISSING__',
           folderType: folderExpected,
           reason: `位于「${n.topCategory}」目录下，但显式类型设为「${eff}」；统计已按显式类型处理`,
         });

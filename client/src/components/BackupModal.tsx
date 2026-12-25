@@ -36,6 +36,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [inspectResult, setInspectResult] = useState<BackupInspectResult | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    summary: string;
+    warning: string;
+    safetyBackupDir: string | null;
+    tempDir: string | null;
+  } | null>(null);
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -45,6 +51,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
     setSelectedFile(file);
     setInspectResult(null);
     setInspectError(null);
+    setCleanupNotice(null);
     setOverwrite(false);
     setBusy(true);
     try {
@@ -60,15 +67,27 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
   const handleRestore = async () => {
     if (!selectedFile || !inspectResult?.valid || busy) return;
     setBusy(true);
+    setInspectError(null);
+    setCleanupNotice(null);
     try {
       const res = await api.restoreBackup(selectedFile, overwrite);
       await onRestored();
-      onToast(
+      const summary =
         `已恢复 ${res.noteCount} 篇笔记、${res.fileCount} 个附件、${res.historyCount} 项历史记录` +
-          (res.safetyBackupDir ? '（覆盖前已自动留存原库安全备份）' : '')
-      );
+        (res.safetyBackupDir ? '（覆盖前已自动留存原库安全备份）' : '');
       setSelectedFile(null);
       setInspectResult(null);
+      if (res.cleanupWarning) {
+        setCleanupNotice({
+          summary,
+          warning: res.cleanupWarning,
+          safetyBackupDir: res.safetyBackupDir,
+          tempDir: res.tempDir ?? null,
+        });
+        onToast('已恢复，临时文件清理失败（无需重试恢复）');
+        return;
+      }
+      onToast(summary);
       onClose();
     } catch (err) {
       setInspectError(err instanceof Error ? err.message : '恢复失败，原库未变更');
@@ -177,6 +196,25 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
             <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{inspectError}</span>
+            </div>
+          )}
+
+          {cleanupNotice && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-amber-900 dark:text-amber-200 space-y-1">
+              <div className="font-semibold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>已恢复，临时文件清理失败（无需重试恢复）</span>
+              </div>
+              <div className="text-[11px] leading-relaxed">{cleanupNotice.summary}</div>
+              <div className="text-[11px] leading-relaxed break-all">{cleanupNotice.warning}</div>
+              {cleanupNotice.safetyBackupDir && (
+                <div className="text-[11px] leading-relaxed break-all">
+                  <strong>安全快照位置：</strong>{cleanupNotice.safetyBackupDir}
+                </div>
+              )}
+              <div className="text-[11px] opacity-85">
+                建议：确认知识库内容正常后，可手动删除上述临时目录；切勿再次点击恢复以免重复写入。
+              </div>
             </div>
           )}
 

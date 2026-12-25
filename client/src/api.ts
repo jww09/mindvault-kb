@@ -350,6 +350,10 @@ export const api = {
     if (!res.ok) throw new Error(data.error || '恢复失败');
     return data as {
       ok: boolean;
+      committed?: boolean;
+      rolledBack?: boolean;
+      cleanupWarning?: string | null;
+      tempDir?: string | null;
       noteCount: number;
       fileCount: number;
       historyCount: number;

@@ -1163,3 +1163,358 @@ test('Round-6 P0-3: restore lock is released even when fs.mkdtemp fails', async 
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+// Helper: export a full backup ZIP buffer from a source vault/data directory
+async function exportFullBackupZipFrom(srcDir, srcData) {
+  const srcApp = await createApp({ vaultDir: srcDir, dataDir: srcData, clientDistDir: null, enableWatcher: false });
+  const srcServer = await new Promise((r) => { const s = srcApp.app.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const res = await fetch(`http://127.0.0.1:${srcServer.address().port}/api/export/full-backup`);
+    assert.equal(res.status, 200);
+    return Buffer.from(await res.arrayBuffer());
+  } finally {
+    await new Promise((r) => srcServer.close(r));
+  }
+}
+
+async function waitWithTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out (${ms}ms): ${label}`)), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('Round-7 P0-1: empty library restore failure actually rolls back files, history, settings, and index', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  try {
+    const srcVault = new VaultService(srcDir, { dataDir: srcData });
+    const srcNote = await srcVault.createNote({
+      folder: 'SRC',
+      title: 'New',
+      content: '---\ntitle: New\n---\n# New\n\nV1\n',
+    });
+    await srcVault.updateNote(srcNote.id, { body: '# New\n\nV2\n', expectedHash: srcNote.rawHash });
+    await fs.writeFile(
+      path.join(srcData, 'settings.json'),
+      JSON.stringify({ kbName: 'ImportedName', theme: 'dark' }, null, 2),
+      'utf8'
+    );
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+    const origRebuild = vaultService.rebuildIndex.bind(vaultService);
+    let injected = false;
+    vaultService.rebuildIndex = async () => {
+      if (!injected) {
+        injected = true;
+        throw new Error('simulated post-restore rebuildIndex failure');
+      }
+      return origRebuild();
+    };
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const form = new FormData();
+      form.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      form.append('replaceAll', 'true');
+      const res = await fetch(`${base}/api/backup/restore`, { method: 'POST', body: form });
+      const body = await res.json();
+      assert.equal(res.status, 500, `Internal restore failure should return 500, got ${res.status}: ${body.error}`);
+      assert.equal(body.committed, false);
+      assert.equal(body.rolledBack, true);
+
+      // Verify disk is truly empty (no New.md, no imported history, no imported settings)
+      const existsNew = await fs.access(path.join(dstDir, 'SRC', 'New.md')).then(() => true, () => false);
+      const existsHist = await fs.access(path.join(dstData, 'history')).then(() => true, () => false);
+      const existsSet = await fs.access(path.join(dstData, 'settings.json')).then(() => true, () => false);
+      assert.equal(existsNew, false, 'New.md must NOT remain on disk after rolled-back empty restore');
+      assert.equal(existsHist, false, 'Imported history must NOT remain on disk after rolled-back empty restore');
+      assert.equal(existsSet, false, 'Imported settings.json must NOT remain on disk after rolled-back empty restore');
+      assert.equal(vaultService.notes.size, 0, 'In-memory index must stay empty');
+
+      // Verify fresh restart sees empty vault
+      const restarted = new VaultService(dstDir, { dataDir: dstData });
+      await restarted.rebuildIndex();
+      assert.equal(restarted.notes.size, 0, 'Restarted service must still see 0 notes');
+    } finally {
+      vaultService.rebuildIndex = origRebuild;
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-7 P0-2: client aborting POST /api/notes/rename keeps WriteGate held until rename actually finishes', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  let releaseRename;
+  try {
+    const srcVault = new VaultService(srcDir, { dataDir: srcData });
+    await srcVault.createNote({ folder: 'SRC', title: 'Replacement', content: '---\ntitle: Replacement\n---\nREPLACED\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    const events = [];
+    let renameEnteredResolve;
+    const renameEnteredPromise = new Promise((r) => { renameEnteredResolve = r; });
+    const renameGate = new Promise((r) => { releaseRename = r; });
+    let snapshotStartedResolve;
+    const snapshotStartedPromise = new Promise((r) => { snapshotStartedResolve = r; });
+
+    const { app, vaultService } = await createApp({
+      vaultDir: dstDir,
+      dataDir: dstData,
+      clientDistDir: null,
+      enableWatcher: false,
+      __testHooks: {
+        afterRestoreSnapshot: async () => {
+          events.push('restore_snapshot_started');
+          snapshotStartedResolve();
+        },
+      },
+    });
+    const note = await vaultService.createNote({ folder: 'DST', title: 'Orig', content: '---\ntitle: Orig\n---\nORIG\n' });
+    const origRename = vaultService.renameOrMoveNote.bind(vaultService);
+    vaultService.renameOrMoveNote = async (...args) => {
+      events.push('rename_entered');
+      renameEnteredResolve();
+      await renameGate;
+      try {
+        return await origRename(...args);
+      } finally {
+        events.push('rename_finished');
+      }
+    };
+
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const ac = new AbortController();
+      const renameReq = fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, newTitle: 'RenamedAfterAbort' }),
+        signal: ac.signal,
+      }).catch(() => null);
+
+      await waitWithTimeout(renameEnteredPromise, 5000, 'rename_entered');
+      ac.abort();
+      events.push('client_aborted');
+      await renameReq;
+      // Allow socket close event to propagate to Express
+      await new Promise((r) => setTimeout(r, 80));
+
+      const f = new FormData();
+      f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      f.append('replaceAll', 'true');
+      events.push('restore_requested');
+      const restorePromise = fetch(`${base}/api/backup/restore`, { method: 'POST', body: f });
+
+      // While rename is paused and restore is waiting, new writes MUST be rejected with 423
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        events.includes('restore_snapshot_started'),
+        false,
+        `Restore snapshot must NOT start before rename finishes! events=${JSON.stringify(events)}`
+      );
+      const blockedWrite = await fetch(`${base}/api/notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder: 'DST', title: 'ShouldBlock' }),
+      });
+      assert.equal(blockedWrite.status, 423, 'New writes during restore drain must return 423');
+
+      releaseRename();
+      await waitWithTimeout(snapshotStartedPromise, 5000, 'restore_snapshot_started');
+      const restoreRes = await waitWithTimeout(restorePromise, 5000, 'restore_finished');
+      assert.equal(restoreRes.status, 200);
+      assert.ok(
+        events.indexOf('rename_finished') !== -1 &&
+          events.indexOf('rename_finished') < events.indexOf('restore_snapshot_started'),
+        `rename_finished must precede restore_snapshot_started, got ${JSON.stringify(events)}`
+      );
+      assert.equal(vaultService.restoreInProgress, false);
+    } finally {
+      releaseRename?.();
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    releaseRename?.();
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-7 P1-1: temp dir cleanup failure after commit still returns 200 committed with cleanupWarning', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  const origRm = fs.rm.bind(fs);
+  const leakedDirs = [];
+  try {
+    const srcVault = new VaultService(srcDir, { dataDir: srcData });
+    await srcVault.createNote({ folder: 'SRC', title: 'New', content: '---\ntitle: New\n---\nNEW_DATA\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+    await vaultService.createNote({ folder: 'DST', title: 'Original', content: '---\ntitle: Original\n---\nORIG_DATA\n' });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      fs.rm = async (target, opts) => {
+        if (typeof target === 'string' && path.basename(target).startsWith('kb-restore-')) {
+          leakedDirs.push(target);
+          throw new Error('simulated EBUSY cleaning kb-restore temp dir');
+        }
+        return origRm(target, opts);
+      };
+      const f = new FormData();
+      f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      f.append('replaceAll', 'true');
+      const res = await fetch(`${base}/api/backup/restore`, { method: 'POST', body: f });
+      fs.rm = origRm;
+      const body = await res.json();
+      assert.equal(res.status, 200, `Committed restore with cleanup fail must return 200, got ${res.status}: ${body.error}`);
+      assert.equal(body.ok, true);
+      assert.equal(body.committed, true);
+      assert.equal(body.rolledBack, false);
+      assert.match(String(body.cleanupWarning || ''), /清理|EBUSY/);
+      assert.ok(body.safetyBackupDir, 'safetyBackupDir should still be reported');
+      assert.equal(vaultService.restoreInProgress, false, 'Lock must be released even if temp cleanup fails');
+
+      const existsNew = await fs.access(path.join(dstDir, 'SRC', 'New.md')).then(() => true, () => false);
+      const existsOrig = await fs.access(path.join(dstDir, 'DST', 'Original.md')).then(() => true, () => false);
+      assert.equal(existsNew, true);
+      assert.equal(existsOrig, false);
+
+      const restarted = new VaultService(dstDir, { dataDir: dstData });
+      await restarted.rebuildIndex();
+      assert.ok(restarted.getNote('SRC/New.md'));
+      assert.equal(restarted.getNote('DST/Original.md'), null);
+    } finally {
+      fs.rm = origRm;
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    fs.rm = origRm;
+    for (const d of leakedDirs) await origRm(d, { recursive: true, force: true }).catch(() => {});
+    await origRm(srcDir, { recursive: true, force: true });
+    await origRm(srcData, { recursive: true, force: true });
+    await origRm(dstDir, { recursive: true, force: true });
+    await origRm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-7 P1-2: summary exposes rawFields so missing YAML pinned/status/issueStatus do not cause false 409', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const plain = await vaultService.createNote({
+      folder: 'R7P2',
+      title: 'NoPinned',
+      content: '---\ntitle: NoPinned\n---\n# NoPinned\n\nBody\n',
+    });
+    const proj = await vaultService.createNote({
+      folder: '01-Projects-当前项目',
+      title: 'NoStatusProj',
+      content: '---\ntitle: NoStatusProj\ntype: project\n---\n# NoStatusProj\n\nBody\n',
+    });
+    const issue = await vaultService.createNote({
+      folder: '07-Issues-悬赏问题',
+      title: 'NoStatusIssue',
+      content: '---\ntitle: NoStatusIssue\ntype: issue\n---\n# NoStatusIssue\n\nBody\n',
+    });
+    const explicitFalse = await vaultService.createNote({
+      folder: 'R7P2',
+      title: 'ExplicitFalse',
+      content: '---\ntitle: ExplicitFalse\npinned: false\nstatus: seed\n---\n# ExplicitFalse\n',
+    });
+
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const ov = await (await fetch(`${base}/api/vault/overview`)).json();
+      const sPlain = ov.notes.find((n) => n.id === plain.id);
+      const sProj = ov.notes.find((n) => n.id === proj.id);
+      const sIssue = ov.notes.find((n) => n.id === issue.id);
+      const sFalse = ov.notes.find((n) => n.id === explicitFalse.id);
+
+      assert.equal(sPlain.pinned, false, 'Display default stays false');
+      assert.equal(sProj.status, 'seed', 'Display default stays seed');
+      assert.equal(sPlain.rawFields?.pinned, '__MISSING__', 'Missing YAML pinned must be marked __MISSING__');
+      assert.equal(sProj.rawFields?.status, '__MISSING__', 'Missing YAML status must be marked __MISSING__');
+      assert.equal(sIssue.rawFields?.issueStatus, '__MISSING__');
+      assert.equal(sFalse.rawFields?.pinned, false, 'Explicit false must stay false, not __MISSING__');
+      assert.equal(sFalse.rawFields?.status, 'seed', 'Explicit seed must stay seed, not __MISSING__');
+
+      // First pin/unpin without YAML pinned
+      const rPin = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: plain.id, patch: { pinned: true }, expectedFields: { pinned: sPlain.rawFields.pinned } }),
+      });
+      assert.equal(rPin.status, 200);
+      const rUnpin = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: plain.id, patch: { pinned: false }, expectedFields: { pinned: true } }),
+      });
+      assert.equal(rUnpin.status, 200);
+
+      // First stage change on project without YAML status
+      const rStage = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: proj.id, patch: { status: 'growing' }, expectedFields: { status: sProj.rawFields.status } }),
+      });
+      assert.equal(rStage.status, 200);
+
+      // First issueStatus set without YAML issueStatus/status
+      const rIssue = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: issue.id,
+          patch: { issueStatus: 'investigating', status: 'growing' },
+          expectedFields: { issueStatus: sIssue.rawFields.issueStatus, status: sIssue.rawFields.status },
+        }),
+      });
+      assert.equal(rIssue.status, 200);
+
+      // External real change MUST still return 409!
+      const absProj = path.join(dir, '01-Projects-当前项目', 'NoStatusProj.md');
+      await fs.writeFile(absProj, '---\ntitle: NoStatusProj\ntype: project\nstatus: evergreen\n---\n# NoStatusProj\n', 'utf8');
+      const rConflict = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: proj.id, patch: { status: 'seed' }, expectedFields: { status: 'growing' } }),
+      });
+      assert.equal(rConflict.status, 409, 'Real external modification must still return 409');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

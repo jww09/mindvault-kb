@@ -122,6 +122,7 @@ export async function createApp(options = {}) {
       if (released || !httpDone || holdCount > 0) return;
       released = true;
       activeWrites = Math.max(0, activeWrites - 1);
+      testHooks?.onWriteGateEvent?.({ event: 'released', method: req.method, path: req.path, activeWrites });
       notifyDrain();
     };
     const markHttpDone = () => {
@@ -138,10 +139,29 @@ export async function createApp(options = {}) {
         maybeRelease();
       }
     };
+    testHooks?.onWriteGateEvent?.({ event: 'acquired', method: req.method, path: req.path, activeWrites });
     res.on('finish', markHttpDone);
     res.on('close', markHttpDone);
     next();
   });
+
+  // Helper: ensure EVERY mutating route (and multipart upload + handler pair) holds WriteGate until real settlement
+  const runWriteRoute = (handler) => (req, res, next) => {
+    const exec = () => handler(req, res);
+    const p = res.locals.runWrite ? res.locals.runWrite(exec) : exec();
+    Promise.resolve(p).catch(next);
+  };
+
+  const runUploadAndWrite = (uploadMiddleware, handler) => (req, res, next) => {
+    const exec = async () => {
+      await new Promise((resolve, reject) => {
+        uploadMiddleware(req, res, (err) => (err ? reject(err) : resolve()));
+      });
+      await handler(req, res);
+    };
+    const p = res.locals.runWrite ? res.locals.runWrite(exec) : exec();
+    Promise.resolve(p).catch(next);
+  };
 
   // SSE clients for live vault file updates
   const sseClients = new Set();
@@ -251,14 +271,10 @@ export async function createApp(options = {}) {
     res.json(vaultService.getOverview());
   });
 
-  app.post('/api/vault/reindex', async (_req, res, next) => {
-    try {
-      await vaultService.rebuildIndex();
-      res.json(vaultService.getOverview());
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.post('/api/vault/reindex', runWriteRoute(async (_req, res) => {
+    await vaultService.rebuildIndex();
+    if (!res.headersSent && !res.destroyed) res.json(vaultService.getOverview());
+  }));
 
   // Get single note
   app.get('/api/notes/get', (req, res) => {
@@ -348,65 +364,60 @@ export async function createApp(options = {}) {
   });
 
   // Rename or move note (auto-updates wikilinks!)
-  app.post('/api/notes/rename', async (req, res, next) => {
-    try {
-      const { id, newTitle, newFolder } = req.body || {};
-      if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const result = await vaultService.renameOrMoveNote(id, { newTitle, newFolder });
-      res.json(result);
-    } catch (err) {
-      next(err);
+  app.post('/api/notes/rename', runWriteRoute(async (req, res) => {
+    const { id, newTitle, newFolder } = req.body || {};
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少笔记 ID' });
+      return;
     }
-  });
+    const result = await vaultService.renameOrMoveNote(id, { newTitle, newFolder });
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Delete note (moves to .trash by default; pass ?permanent=true to delete permanently)
-  app.delete('/api/notes', async (req, res, next) => {
-    try {
-      const id = String(req.query.id || req.body?.id || '');
-      const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
-      if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const result = await vaultService.deleteNote(id, { permanent });
-      res.json(result);
-    } catch (err) {
-      next(err);
+  app.delete('/api/notes', runWriteRoute(async (req, res) => {
+    const id = String(req.query.id || req.body?.id || '');
+    const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少笔记 ID' });
+      return;
     }
-  });
+    const result = await vaultService.deleteNote(id, { permanent });
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Duplicate note
-  app.post('/api/notes/duplicate', async (req, res, next) => {
-    try {
-      const { id } = req.body || {};
-      if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const note = await vaultService.duplicateNote(id);
-      res.status(201).json(note);
-    } catch (err) {
-      next(err);
+  app.post('/api/notes/duplicate', runWriteRoute(async (req, res) => {
+    const { id } = req.body || {};
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少笔记 ID' });
+      return;
     }
-  });
+    const note = await vaultService.duplicateNote(id);
+    if (!res.headersSent && !res.destroyed) res.status(201).json(note);
+  }));
 
   // Convert unlinked mention to [[wikilink]]
-  app.post('/api/notes/link-mention', async (req, res, next) => {
-    try {
-      const { sourceId, targetTitle } = req.body || {};
-      if (!sourceId || !targetTitle) return res.status(400).json({ error: '缺少源笔记或目标标题' });
-      const result = await vaultService.linkMention({ sourceId, targetTitle });
-      res.json(result);
-    } catch (err) {
-      next(err);
+  app.post('/api/notes/link-mention', runWriteRoute(async (req, res) => {
+    const { sourceId, targetTitle } = req.body || {};
+    if (!sourceId || !targetTitle) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少源笔记或目标标题' });
+      return;
     }
-  });
+    const result = await vaultService.linkMention({ sourceId, targetTitle });
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Promote a resolved issue into a reusable Skill / SOP note
-  app.post('/api/issues/promote-skill', async (req, res, next) => {
-    try {
-      const { issueId } = req.body || {};
-      if (!issueId) return res.status(400).json({ error: '缺少问题笔记 ID' });
-      const skillNote = await vaultService.promoteIssueToSkill(issueId);
-      res.status(201).json({ skillNote });
-    } catch (err) {
-      next(err);
+  app.post('/api/issues/promote-skill', runWriteRoute(async (req, res) => {
+    const { issueId } = req.body || {};
+    if (!issueId) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少问题笔记 ID' });
+      return;
     }
-  });
+    const skillNote = await vaultService.promoteIssueToSkill(issueId);
+    if (!res.headersSent && !res.destroyed) res.status(201).json({ skillNote });
+  }));
 
   // Generate weekly work report from recent projects, resolved issues, skills, and logs
   app.post('/api/reports/weekly', async (req, res, next) => {
@@ -456,43 +467,37 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.post('/api/trash/restore', async (req, res, next) => {
-    try {
-      const { trashId } = req.body || {};
-      if (!trashId) return res.status(400).json({ error: '缺少回收站 ID' });
-      const result = await vaultService.restoreFromTrash(trashId);
+  app.post('/api/trash/restore', runWriteRoute(async (req, res) => {
+    const { trashId } = req.body || {};
+    if (!trashId) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少回收站 ID' });
+      return;
+    }
+    const result = await vaultService.restoreFromTrash(trashId);
+    if (!res.headersSent && !res.destroyed) {
       if (result && result.restoredType === 'file') {
-        return res.json({ restoredType: 'file', file: result.file });
+        res.json({ restoredType: 'file', file: result.file });
+      } else {
+        res.json({ restoredType: 'note', note: result });
       }
-      res.json({ restoredType: 'note', note: result });
-    } catch (err) {
-      next(err);
     }
-  });
+  }));
 
-  app.delete('/api/trash', async (req, res, next) => {
-    try {
-      const trashId = req.query.trashId ? String(req.query.trashId) : null;
-      const result = trashId
-        ? await vaultService.deleteTrashItem(trashId)
-        : await vaultService.emptyTrash();
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.delete('/api/trash', runWriteRoute(async (req, res) => {
+    const trashId = req.query.trashId ? String(req.query.trashId) : null;
+    const result = trashId
+      ? await vaultService.deleteTrashItem(trashId)
+      : await vaultService.emptyTrash();
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Daily note
-  app.post('/api/notes/daily', async (req, res, next) => {
-    try {
-      const settings = await settingsStore.loadSettings();
-      const dateStr = req.body?.date;
-      const result = await vaultService.ensureDailyNote(dateStr, settings.dailyFolder);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.post('/api/notes/daily', runWriteRoute(async (req, res) => {
+    const settings = await settingsStore.loadSettings();
+    const dateStr = req.body?.date;
+    const result = await vaultService.ensureDailyNote(dateStr, settings.dailyFolder);
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Todos (aggregated across all markdown notes; strict version + text + state verification)
   app.post('/api/todos/toggle', async (req, res, next) => {
@@ -524,72 +529,60 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.post('/api/todos/add', async (req, res, next) => {
-    try {
-      const { text, folder, noteId } = req.body || {};
-      const result = await vaultService.addTodo({ text, folder, noteId });
-      res.status(201).json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.post('/api/todos/add', runWriteRoute(async (req, res) => {
+    const { text, folder, noteId } = req.body || {};
+    const result = await vaultService.addTodo({ text, folder, noteId });
+    if (!res.headersSent && !res.destroyed) res.status(201).json(result);
+  }));
 
   // Create / rename / delete / reveal folder
-  app.post('/api/folders', async (req, res, next) => {
-    try {
-      const { folderPath } = req.body || {};
-      const result = await vaultService.createFolder(folderPath);
-      res.status(201).json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.post('/api/folders', runWriteRoute(async (req, res) => {
+    const { folderPath } = req.body || {};
+    const result = await vaultService.createFolder(folderPath);
+    if (!res.headersSent && !res.destroyed) res.status(201).json(result);
+  }));
 
-  app.post('/api/folders/rename', async (req, res, next) => {
-    try {
-      const { folderPath, newName } = req.body || {};
-      if (!folderPath || !newName) {
-        return res.status(400).json({ error: '缺少原文件夹路径或新名称' });
-      }
-      const result = await vaultService.renameFolder(folderPath, newName);
-      const settings = await settingsStore.loadSettings();
-      if (Array.isArray(settings.customSpaces) && settings.customSpaces.length > 0) {
-        let changed = false;
-        const nextSpaces = settings.customSpaces.map((sp) => {
-          const nextFolders = (sp.folders || []).map((f) => {
-            if (f === result.oldFolder) {
-              changed = true;
-              return result.newFolder;
-            }
-            if (f.startsWith(`${result.oldFolder}/`)) {
-              changed = true;
-              return `${result.newFolder}${f.slice(result.oldFolder.length)}`;
-            }
-            return f;
-          });
-          return { ...sp, folders: nextFolders };
+  app.post('/api/folders/rename', runWriteRoute(async (req, res) => {
+    const { folderPath, newName } = req.body || {};
+    if (!folderPath || !newName) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少原文件夹路径或新名称' });
+      return;
+    }
+    const result = await vaultService.renameFolder(folderPath, newName);
+    const settings = await settingsStore.loadSettings();
+    if (Array.isArray(settings.customSpaces) && settings.customSpaces.length > 0) {
+      let changed = false;
+      const nextSpaces = settings.customSpaces.map((sp) => {
+        const nextFolders = (sp.folders || []).map((f) => {
+          if (f === result.oldFolder) {
+            changed = true;
+            return result.newFolder;
+          }
+          if (f.startsWith(`${result.oldFolder}/`)) {
+            changed = true;
+            return `${result.newFolder}${f.slice(result.oldFolder.length)}`;
+          }
+          return f;
         });
-        if (changed) {
-          await settingsStore.saveSettings({ customSpaces: nextSpaces });
-        }
+        return { ...sp, folders: nextFolders };
+      });
+      if (changed) {
+        await settingsStore.saveSettings({ customSpaces: nextSpaces });
       }
-      res.json(result);
-    } catch (err) {
-      next(err);
     }
-  });
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
-  app.delete('/api/folders', async (req, res, next) => {
-    try {
-      const folderPath = String(req.query.folderPath || req.body?.folderPath || '');
-      const force = req.query.force === 'true' || req.body?.force === true;
-      if (!folderPath) return res.status(400).json({ error: '缺少文件夹路径' });
-      const result = await vaultService.deleteFolder(folderPath, { force });
-      res.json(result);
-    } catch (err) {
-      next(err);
+  app.delete('/api/folders', runWriteRoute(async (req, res) => {
+    const folderPath = String(req.query.folderPath || req.body?.folderPath || '');
+    const force = req.query.force === 'true' || req.body?.force === true;
+    if (!folderPath) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少文件夹路径' });
+      return;
     }
-  });
+    const result = await vaultService.deleteFolder(folderPath, { force });
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   app.post('/api/fs/reveal', (req, res) => {
     try {
@@ -630,8 +623,9 @@ export async function createApp(options = {}) {
   });
 
   // Work files (PDF, Word, Excel, txt, scripts, code, zip, etc.)
-  app.post('/api/files/upload', uploadWorkFiles.array('files', 20), async (req, res, next) => {
-    try {
+  app.post(
+    '/api/files/upload',
+    runUploadAndWrite(uploadWorkFiles.array('files', 20), async (req, res) => {
       const folder = toPosix(String(req.query.folder || req.body?.folder || '01-Projects-当前项目'));
       vaultService.markInternalWrite();
       await vaultService.rebuildIndex();
@@ -639,21 +633,17 @@ export async function createApp(options = {}) {
         const relId = folder ? `${folder}/${f.filename}` : f.filename;
         return vaultService.getFile(relId) || { id: relId, fileName: f.filename, size: f.size };
       });
-      res.status(201).json({ uploadedCount: uploaded.length, files: uploaded });
-    } catch (err) {
-      next(err);
-    }
-  });
+      if (!res.headersSent && !res.destroyed) {
+        res.status(201).json({ uploadedCount: uploaded.length, files: uploaded });
+      }
+    })
+  );
 
-  app.post('/api/files/create', async (req, res, next) => {
-    try {
-      const { folder, fileName, content } = req.body || {};
-      const file = await vaultService.createTextFile({ folder, fileName, content });
-      res.status(201).json(file);
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.post('/api/files/create', runWriteRoute(async (req, res) => {
+    const { folder, fileName, content } = req.body || {};
+    const file = await vaultService.createTextFile({ folder, fileName, content });
+    if (!res.headersSent && !res.destroyed) res.status(201).json(file);
+  }));
 
   app.get('/api/files/text', async (req, res, next) => {
     try {
@@ -665,16 +655,15 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.put('/api/files/text', async (req, res, next) => {
-    try {
-      const { id, content } = req.body || {};
-      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
-      const data = await vaultService.saveTextFile(id, content);
-      res.json(data);
-    } catch (err) {
-      next(err);
+  app.put('/api/files/text', runWriteRoute(async (req, res) => {
+    const { id, content } = req.body || {};
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少文件 ID' });
+      return;
     }
-  });
+    const data = await vaultService.saveTextFile(id, content);
+    if (!res.headersSent && !res.destroyed) res.json(data);
+  }));
 
   app.get('/api/files/docx-html', async (req, res, next) => {
     try {
@@ -741,28 +730,26 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.post('/api/files/rename', async (req, res, next) => {
-    try {
-      const { id, newName, newFolder } = req.body || {};
-      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
-      const file = await vaultService.renameOrMoveFile(id, { newName, newFolder });
-      res.json(file);
-    } catch (err) {
-      next(err);
+  app.post('/api/files/rename', runWriteRoute(async (req, res) => {
+    const { id, newName, newFolder } = req.body || {};
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少文件 ID' });
+      return;
     }
-  });
+    const file = await vaultService.renameOrMoveFile(id, { newName, newFolder });
+    if (!res.headersSent && !res.destroyed) res.json(file);
+  }));
 
-  app.delete('/api/files', async (req, res, next) => {
-    try {
-      const id = String(req.query.id || req.body?.id || '');
-      const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
-      if (!id) return res.status(400).json({ error: '缺少文件 ID' });
-      const result = await vaultService.deleteFile(id, permanent);
-      res.json(result);
-    } catch (err) {
-      next(err);
+  app.delete('/api/files', runWriteRoute(async (req, res) => {
+    const id = String(req.query.id || req.body?.id || '');
+    const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
+    if (!id) {
+      if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少文件 ID' });
+      return;
     }
-  });
+    const result = await vaultService.deleteFile(id, permanent);
+    if (!res.headersSent && !res.destroyed) res.json(result);
+  }));
 
   // Note version history (automatic local snapshots in data/history/)
   app.get('/api/notes/history', async (req, res, next) => {
@@ -856,16 +843,22 @@ export async function createApp(options = {}) {
   });
 
   // Asset upload & serving
-  app.post('/api/assets', uploadAsset.single('file'), (req, res) => {
-    if (!req.file) {
-      return res.status(400).json({ error: '未收到上传文件' });
-    }
-    const filename = req.file.filename;
-    res.status(201).json({
-      filename,
-      url: `/api/assets/${encodeURIComponent(filename)}`,
-    });
-  });
+  app.post(
+    '/api/assets',
+    runUploadAndWrite(uploadAsset.single('file'), async (req, res) => {
+      if (!req.file) {
+        if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '未收到上传文件' });
+        return;
+      }
+      const filename = req.file.filename;
+      if (!res.headersSent && !res.destroyed) {
+        res.status(201).json({
+          filename,
+          url: `/api/assets/${encodeURIComponent(filename)}`,
+        });
+      }
+    })
+  );
 
   app.get('/api/assets/:filename', (req, res) => {
     const safeName = path.basename(String(req.params.filename || ''));
@@ -878,12 +871,16 @@ export async function createApp(options = {}) {
   });
 
   // Batch import .md files
-  app.post('/api/import', uploadMemory.array('files', 100), async (req, res, next) => {
-    try {
+  app.post(
+    '/api/import',
+    runUploadAndWrite(uploadMemory.array('files', 100), async (req, res) => {
       const targetFolder = toPosix(req.body?.folder || '00-Inbox-灵感收件箱');
       const files = req.files || [];
       if (files.length === 0) {
-        return res.status(400).json({ error: '请选择至少一个 Markdown (.md) 文件' });
+        if (!res.headersSent && !res.destroyed) {
+          res.status(400).json({ error: '请选择至少一个 Markdown (.md) 文件' });
+        }
+        return;
       }
       const imported = [];
       for (const file of files) {
@@ -898,11 +895,11 @@ export async function createApp(options = {}) {
         });
         imported.push({ id: created.id, title: created.title });
       }
-      res.status(201).json({ importedCount: imported.length, imported });
-    } catch (err) {
-      next(err);
-    }
-  });
+      if (!res.headersSent && !res.destroyed) {
+        res.status(201).json({ importedCount: imported.length, imported });
+      }
+    })
+  );
 
   // Export notes & attachments only as zip (does NOT include data/history or data/settings.json)
   app.get('/api/export/zip', (_req, res, next) => {
@@ -968,19 +965,142 @@ export async function createApp(options = {}) {
     return extractZipBufferCrossPlatform(zipBuffer, outDir);
   }
 
+  async function captureDirStateForBackup(baseDir, skipDirs = new Set()) {
+    const files = new Map();
+    const dirs = new Set();
+    const dirExists = existsSync(baseDir);
+    if (!dirExists) return { exists: false, files, dirs };
+    async function walk(cur, rel) {
+      let entries = [];
+      try {
+        entries = await fs.readdir(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (skipDirs.has(ent.name) || ent.name.endsWith('.tmp')) continue;
+        const abs = path.join(cur, ent.name);
+        const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          dirs.add(nextRel);
+          await walk(abs, nextRel);
+        } else if (ent.isFile()) {
+          const buf = await fs.readFile(abs);
+          const sha = crypto.createHash('sha256').update(buf).digest('hex');
+          files.set(nextRel, sha);
+        }
+      }
+    }
+    await walk(baseDir, '');
+    return { exists: true, files, dirs };
+  }
+
+  async function captureRestoreBaseline() {
+    const vaultSnap = await captureDirStateForBackup(vaultDir, new Set(['node_modules']));
+    const historyDir = path.join(dataDir, 'history');
+    const historySnap = await captureDirStateForBackup(historyDir);
+    const settingsPath = path.join(dataDir, 'settings.json');
+    let hadSettings = false;
+    let settingsSha256 = null;
+    if (existsSync(settingsPath)) {
+      hadSettings = true;
+      const buf = await fs.readFile(settingsPath);
+      settingsSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    }
+    // Count indexed notes expected for this baseline (matches VaultService.rebuildIndex rules)
+    let baselineIndexedNoteCount = 0;
+    for (const rel of vaultSnap.files.keys()) {
+      const parts = rel.split('/');
+      if (parts.some((p) => p.startsWith('.') && p !== '.gitkeep')) continue;
+      if (parts.some((p) => p === '_assets' || p === '.trash' || p === '.git' || p === 'node_modules' || p === '_templates')) continue;
+      if (rel.toLowerCase().endsWith('.md')) baselineIndexedNoteCount += 1;
+    }
+    return {
+      vaultFiles: vaultSnap.files,
+      vaultDirs: vaultSnap.dirs,
+      historyFiles: historySnap.files,
+      historyDirs: historySnap.dirs,
+      hadHistoryDir: historySnap.exists,
+      hadSettings,
+      settingsSha256,
+      baselineIndexedNoteCount,
+      hasAnyContent: vaultSnap.files.size > 0 || historySnap.files.size > 0 || hadSettings,
+    };
+  }
+
+  function fileMapsEqual(a, b) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a.entries()) {
+      if (!b.has(k) || b.get(k) !== v) return false;
+    }
+    return true;
+  }
+
+  async function verifyRestoreBaseline(baseline) {
+    const after = await captureRestoreBaseline();
+    const mismatches = [];
+    if (!fileMapsEqual(baseline.vaultFiles, after.vaultFiles)) {
+      mismatches.push(`vault 文件不一致（期望 ${baseline.vaultFiles.size}，实际 ${after.vaultFiles.size}）`);
+    }
+    if (!fileMapsEqual(baseline.historyFiles, after.historyFiles)) {
+      mismatches.push(`history 文件不一致（期望 ${baseline.historyFiles.size}，实际 ${after.historyFiles.size}）`);
+    }
+    if (baseline.hadHistoryDir !== after.hadHistoryDir) {
+      mismatches.push(`history 目录存在性不一致（期望 ${baseline.hadHistoryDir}，实际 ${after.hadHistoryDir}）`);
+    }
+    if (baseline.hadSettings !== after.hadSettings || baseline.settingsSha256 !== after.settingsSha256) {
+      mismatches.push('settings.json 状态或内容不一致');
+    }
+    if (vaultService.notes.size !== baseline.baselineIndexedNoteCount) {
+      mismatches.push(`内存索引笔记数不一致（期望 ${baseline.baselineIndexedNoteCount}，实际 ${vaultService.notes.size}）`);
+    }
+    return { ok: mismatches.length === 0, mismatches };
+  }
+
+  async function pruneEmptyDirsNotInBaseline(baseDir, keepDirs, skipTop = new Set()) {
+    async function walk(cur, rel) {
+      let entries;
+      try {
+        entries = await fs.readdir(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (!rel && skipTop.has(ent.name)) continue;
+        const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+        const abs = path.join(cur, ent.name);
+        await walk(abs, nextRel);
+        if (!keepDirs.has(nextRel)) {
+          const left = await fs.readdir(abs).catch(() => ['nonempty']);
+          if (left.length === 0) {
+            await fs.rmdir(abs).catch(() => {});
+          }
+        }
+      }
+    }
+    await walk(baseDir, '');
+  }
+
   async function validateExtractedBackup(extractDir) {
     const manifestPath = path.join(extractDir, 'manifest.json');
+    const makeInputError = (message, errorCode = 'invalid_backup') => {
+      const err = new Error(message);
+      err.status = 400;
+      err.errorCode = errorCode;
+      return err;
+    };
     let manifest;
     try {
       manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
     } catch {
-      throw new Error('缺少有效 manifest.json：这不是「完整备份」包（仅笔记附件 ZIP 请直接解压到 vault 目录）');
+      throw makeInputError('缺少有效 manifest.json：这不是「完整备份」包（仅笔记附件 ZIP 请直接解压到 vault 目录）');
     }
     if (manifest?.app !== 'grandline-logbook') {
-      throw new Error('备份包应用标识不匹配');
+      throw makeInputError('备份包应用标识不匹配');
     }
     if (manifest?.formatVersion !== 1) {
-      throw new Error(`不兼容的备份格式版本: ${manifest?.formatVersion}（当前仅支持版本 1）`);
+      throw makeInputError(`不兼容的备份格式版本: ${manifest?.formatVersion}（当前仅支持版本 1）`);
     }
 
     const fileHashes = manifest.fileHashes && typeof manifest.fileHashes === 'object' ? manifest.fileHashes : {};
@@ -992,11 +1112,11 @@ export async function createApp(options = {}) {
     for (const [zipRel, expectedSha] of Object.entries(fileHashes)) {
       const normalized = toPosix(zipRel);
       if (normalized.includes('..') || path.isAbsolute(normalized)) {
-        throw new Error(`备份包包含非法路径: ${zipRel}`);
+        throw makeInputError(`备份包包含非法路径: ${zipRel}`);
       }
       const absExtracted = path.resolve(extractDir, normalized);
       if (!absExtracted.startsWith(path.resolve(extractDir) + path.sep)) {
-        throw new Error(`备份包路径越界: ${zipRel}`);
+        throw makeInputError(`备份包路径越界: ${zipRel}`);
       }
       try {
         const buf = await fs.readFile(absExtracted);
@@ -1033,6 +1153,7 @@ export async function createApp(options = {}) {
       noteCount,
       fileCount,
       vaultItems,
+      historyItems,
       historyCount: historyItems.length,
       hasSettings: Boolean(portableSettings),
       portableSettings,
@@ -1138,23 +1259,35 @@ export async function createApp(options = {}) {
 
   app.post('/api/backup/restore', uploadBackupZip.single('backup'), async (req, res) => {
     if (!req.file?.buffer) {
-      return res.status(400).json({ error: '请选择备份 ZIP 文件' });
+      return res.status(400).json({ error: '请选择备份 ZIP 文件', errorCode: 'missing_backup', committed: false, rolledBack: false });
     }
-    // P0-1: Ordinary restore NEVER mutates or clobbers a non-empty library's history index!
+    // Ordinary restore NEVER mutates or clobbers a non-empty library's history index!
     // Full replacement requires explicit `replaceAll: true`.
     const replaceAll = req.body?.replaceAll === 'true' || req.body?.replaceAll === true;
     const gotLock = await acquireExclusiveForRestore();
     if (!gotLock) {
-      return res.status(423).json({ error: '另一个恢复任务正在执行中，请稍候', errorCode: 'restore_locked' });
+      return res.status(423).json({
+        error: '另一个恢复任务正在执行中，请稍候',
+        errorCode: 'restore_locked',
+        committed: false,
+        rolledBack: false,
+      });
     }
     let extractDir = null;
     let safetyBackupDir = null;
+    let committed = false;
+    let rolledBack = false;
+    let cleanupWarning = null;
     let released = false;
     const cleanupAndRelease = async () => {
       if (released) return;
       released = true;
       try {
-        if (extractDir) await fs.rm(extractDir, { recursive: true, force: true });
+        if (extractDir) {
+          await fs.rm(extractDir, { recursive: true, force: true });
+        }
+      } catch (rmErr) {
+        cleanupWarning = `临时目录清理失败（可手动删除 ${extractDir}）：${rmErr.message}`;
       } finally {
         releaseExclusiveForRestore();
       }
@@ -1168,25 +1301,42 @@ export async function createApp(options = {}) {
         err.errorCode = 'temp_dir_unavailable';
         throw err;
       }
-      await extractZipBufferToDir(req.file.buffer, extractDir);
+      try {
+        await extractZipBufferToDir(req.file.buffer, extractDir);
+      } catch (zipErr) {
+        const err = new Error(zipErr.message || '备份 ZIP 解压失败');
+        err.status = 400;
+        err.errorCode = zipErr.errorCode || 'invalid_backup';
+        throw err;
+      }
       // Re-inspect target AFTER draining all in-flight writes and acquiring exclusive lock!
       const [report, targetState] = await Promise.all([
         validateExtractedBackup(extractDir),
         inspectTargetLibraryState(),
       ]);
       if (!report.valid) {
+        await cleanupAndRelease();
         return res.status(400).json({
           error: `备份校验失败（${report.checksumErrors.length} 个文件校验不通过），未修改当前知识库`,
           errorCode: 'checksum_mismatch',
+          committed: false,
+          rolledBack: false,
+          cleanupWarning,
+          tempDir: cleanupWarning ? extractDir : null,
           checksumErrors: report.checksumErrors,
         });
       }
       if ((targetState.targetNonEmpty || report.conflicts.length > 0) && !replaceAll) {
+        await cleanupAndRelease();
         return res.status(409).json({
           error:
             `目标库非空（现有 ${targetState.existingNotes} 篇笔记、${targetState.existingFiles} 个附件、${targetState.existingHistoryFiles} 项历史记录）。` +
             `为避免覆盖现有历史索引，普通恢复已拒绝写入；请恢复到新空库，或显式选择「清空并完整替换」。`,
           errorCode: 'target_non_empty',
+          committed: false,
+          rolledBack: false,
+          cleanupWarning,
+          tempDir: cleanupWarning ? extractDir : null,
           targetNonEmpty: true,
           targetSummary: targetState,
           conflictsCount: report.conflicts.length,
@@ -1194,39 +1344,63 @@ export async function createApp(options = {}) {
         });
       }
 
-      // Verifiable safety snapshot before ANY write to a non-empty target (vault + history + settings)
-      if (targetState.targetNonEmpty || targetState.hasUserSettings) {
+      // Capture verifiable pre-restore baseline for BOTH empty and non-empty targets!
+      const baseline = await captureRestoreBaseline();
+      const targetHistDir = path.join(dataDir, 'history');
+      const liveSettingsFile = path.join(dataDir, 'settings.json');
+      const extractedVault = path.join(extractDir, 'vault');
+      const extractedHistory = path.join(extractDir, 'history');
+      const extractedVaultFiles = existsSync(extractedVault)
+        ? await walkFilesForBackup(extractedVault, new Set(['node_modules']))
+        : [];
+      const extractedHistoryFiles = existsSync(extractedHistory)
+        ? await walkFilesForBackup(extractedHistory)
+        : [];
+      const plannedNewVaultRels = extractedVaultFiles
+        .map((f) => f.rel)
+        .filter((rel) => !baseline.vaultFiles.has(rel));
+      const plannedNewHistoryRels = extractedHistoryFiles
+        .map((f) => f.rel)
+        .filter((rel) => !baseline.historyFiles.has(rel));
+      let appliedSettings = false;
+
+      // Create verified safety snapshot whenever target has ANY existing vault/history/settings content (incl. .trash / _templates)
+      if (baseline.hasAnyContent) {
         safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
-        await fs.mkdir(safetyBackupDir, { recursive: true });
-        const srcVaultList = await walkFilesForBackup(vaultDir, new Set(['node_modules']));
-        await fs.cp(vaultDir, path.join(safetyBackupDir, 'vault'), { recursive: true });
-        const snapVaultList = await walkFilesForBackup(path.join(safetyBackupDir, 'vault'), new Set(['node_modules']));
-        if (snapVaultList.length < srcVaultList.length) {
-          throw new Error('安全快照校验失败（vault 文件数不一致），已中止恢复');
-        }
-        const liveHistDir = path.join(dataDir, 'history');
-        if (existsSync(liveHistDir)) {
-          const srcHistList = await walkFilesForBackup(liveHistDir);
-          await fs.cp(liveHistDir, path.join(safetyBackupDir, 'history'), { recursive: true });
-          const snapHistList = await walkFilesForBackup(path.join(safetyBackupDir, 'history'));
-          if (snapHistList.length < srcHistList.length) {
-            throw new Error('安全快照校验失败（history 文件数不一致），已中止恢复');
+        try {
+          await fs.mkdir(safetyBackupDir, { recursive: true });
+          const srcVaultList = await walkFilesForBackup(vaultDir, new Set(['node_modules']));
+          await fs.cp(vaultDir, path.join(safetyBackupDir, 'vault'), { recursive: true });
+          const snapVaultList = await walkFilesForBackup(path.join(safetyBackupDir, 'vault'), new Set(['node_modules']));
+          if (snapVaultList.length < srcVaultList.length) {
+            throw new Error('安全快照校验失败（vault 文件数不一致），已中止恢复');
           }
-        }
-        const liveSettingsFile = path.join(dataDir, 'settings.json');
-        if (existsSync(liveSettingsFile)) {
-          await fs.copyFile(liveSettingsFile, path.join(safetyBackupDir, 'settings.json'));
+          if (baseline.hadHistoryDir) {
+            const srcHistList = await walkFilesForBackup(targetHistDir);
+            await fs.cp(targetHistDir, path.join(safetyBackupDir, 'history'), { recursive: true });
+            const snapHistList = await walkFilesForBackup(path.join(safetyBackupDir, 'history'));
+            if (snapHistList.length < srcHistList.length) {
+              throw new Error('安全快照校验失败（history 文件数不一致），已中止恢复');
+            }
+          }
+          if (baseline.hadSettings) {
+            await fs.copyFile(liveSettingsFile, path.join(safetyBackupDir, 'settings.json'));
+          }
+        } catch (snapErr) {
+          const err = new Error(`创建恢复前安全快照失败，未修改当前知识库: ${snapErr.message}`);
+          err.status = 500;
+          err.errorCode = 'safety_snapshot_failed';
+          throw err;
         }
       }
 
       if (testHooks?.afterRestoreSnapshot) {
-        await testHooks.afterRestoreSnapshot({ safetyBackupDir });
+        await testHooks.afterRestoreSnapshot({ safetyBackupDir, emptyBaseline: !baseline.hasAnyContent });
       }
 
-      // Apply restore with automatic rollback on any mid-operation failure
+      // Apply restore with verifiable rollback on ANY mid-operation failure (even on empty targets!)
       vaultService.markInternalWrite();
       try {
-        const extractedVault = path.join(extractDir, 'vault');
         if (replaceAll) {
           const curEntries = await fs.readdir(vaultDir);
           for (const name of curEntries) {
@@ -1237,72 +1411,150 @@ export async function createApp(options = {}) {
         if (existsSync(extractedVault)) {
           await fs.cp(extractedVault, vaultDir, { recursive: true, force: true });
         }
+        await testHooks?.onRestoreStage?.('after_vault_copy');
 
-        const targetHistDir = path.join(dataDir, 'history');
         if (replaceAll && existsSync(targetHistDir)) {
           await fs.rm(targetHistDir, { recursive: true, force: true });
         }
-        const extractedHistory = path.join(extractDir, 'history');
         if (existsSync(extractedHistory)) {
           await fs.cp(extractedHistory, targetHistDir, { recursive: true, force: true });
         }
+        await testHooks?.onRestoreStage?.('after_history_copy');
 
         if (report.portableSettings) {
+          appliedSettings = true;
           await settingsStore.saveSettings(report.portableSettings);
         }
+        await testHooks?.onRestoreStage?.('after_settings_save');
+
         await vaultService.rebuildIndex();
+        await testHooks?.onRestoreStage?.('after_reindex');
+        committed = true;
       } catch (applyErr) {
         try {
           if (safetyBackupDir && existsSync(safetyBackupDir)) {
             const snapVault = path.join(safetyBackupDir, 'vault');
-            if (existsSync(snapVault)) {
+            if (replaceAll) {
               const curEntries = await fs.readdir(vaultDir);
               for (const name of curEntries) {
                 if (name === 'node_modules') continue;
                 await fs.rm(path.join(vaultDir, name), { recursive: true, force: true });
               }
-              await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
+              if (existsSync(snapVault)) {
+                await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
+              }
+            } else {
+              // Non-replace rollback: only remove newly added files and restore pre-existing ones (never delete unrelated files!)
+              for (const rel of plannedNewVaultRels) {
+                await fs.rm(path.join(vaultDir, rel), { force: true });
+              }
+              if (existsSync(snapVault)) {
+                await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
+              }
+              await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules']));
             }
-            const snapHist = path.join(safetyBackupDir, 'history');
-            const targetHistDir = path.join(dataDir, 'history');
-            await fs.rm(targetHistDir, { recursive: true, force: true });
-            if (existsSync(snapHist)) {
-              await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
+
+            if (baseline.hadHistoryDir) {
+              const snapHist = path.join(safetyBackupDir, 'history');
+              if (replaceAll) {
+                await fs.rm(targetHistDir, { recursive: true, force: true });
+                if (existsSync(snapHist)) {
+                  await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
+                } else {
+                  await fs.mkdir(targetHistDir, { recursive: true });
+                }
+              } else {
+                for (const rel of plannedNewHistoryRels) {
+                  await fs.rm(path.join(targetHistDir, rel), { force: true });
+                }
+                if (existsSync(snapHist)) {
+                  await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
+                }
+                await pruneEmptyDirsNotInBaseline(targetHistDir, baseline.historyDirs);
+              }
+            } else {
+              await fs.rm(targetHistDir, { recursive: true, force: true });
             }
+
             const snapSettings = path.join(safetyBackupDir, 'settings.json');
-            if (existsSync(snapSettings)) {
-              await fs.copyFile(snapSettings, path.join(dataDir, 'settings.json'));
+            if (baseline.hadSettings && existsSync(snapSettings)) {
+              await fs.copyFile(snapSettings, liveSettingsFile);
+            } else if (!baseline.hadSettings && appliedSettings) {
+              await fs.rm(liveSettingsFile, { force: true });
             }
-            await vaultService.rebuildIndex();
+          } else {
+            // Empty baseline rollback: strictly remove only files added by this restore + restore empty history/settings absence
+            for (const rel of plannedNewVaultRels) {
+              await fs.rm(path.join(vaultDir, rel), { force: true });
+            }
+            await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules']));
+            if (!baseline.hadHistoryDir) {
+              await fs.rm(targetHistDir, { recursive: true, force: true });
+            } else {
+              for (const rel of plannedNewHistoryRels) {
+                await fs.rm(path.join(targetHistDir, rel), { force: true });
+              }
+              await pruneEmptyDirsNotInBaseline(targetHistDir, baseline.historyDirs);
+            }
+            if (!baseline.hadSettings && appliedSettings) {
+              await fs.rm(liveSettingsFile, { force: true });
+            }
           }
+
+          await vaultService.rebuildIndex();
+          const verified = await verifyRestoreBaseline(baseline);
+          if (!verified.ok) {
+            throw new Error(`回滚后状态核对不一致：${verified.mismatches.join('；')}`);
+          }
+          rolledBack = true;
         } catch (rbErr) {
           vaultService.restoreFailedLock = true;
-          throw new Error(`恢复失败且自动回滚失败，知识库已锁定（快照路径：${safetyBackupDir}）: ${rbErr.message}`);
+          const lockErr = new Error(
+            `恢复失败且自动回滚或状态核对未通过，知识库已进入故障保护锁定（请人工检查${safetyBackupDir ? `安全快照 ${safetyBackupDir}` : '空库目标目录'}，核对后再重启服务）: ${rbErr.message}`
+          );
+          lockErr.status = 503;
+          lockErr.errorCode = 'restore_failed_lock';
+          throw lockErr;
         }
-        throw new Error(`恢复中断，已从安全快照回滚（快照路径：${safetyBackupDir || '无'}）: ${applyErr.message}`);
+        const rbOkErr = new Error(
+          `恢复中断，已回滚并核对恢复前状态一致（${safetyBackupDir ? `安全快照：${safetyBackupDir}` : '基线：空库'}）: ${applyErr.message}`
+        );
+        rbOkErr.status = 500;
+        rbOkErr.errorCode = 'restore_rolled_back';
+        throw rbOkErr;
       }
 
+      // Commit succeeded! Temp dir cleanup failures NEVER turn a committed restore into failure.
       await cleanupAndRelease();
-      res.json({
-        ok: true,
-        noteCount: report.noteCount,
-        fileCount: report.fileCount,
-        historyCount: report.historyCount,
-        restoredSettings: report.hasSettings,
-        safetyBackupDir,
-      });
-    } catch (err) {
-      await cleanupAndRelease();
-      const status = vaultService.restoreFailedLock
-        ? 503
-        : (err.status || (err.errorCode === 'temp_dir_unavailable' ? 500 : 400));
-      if (!res.headersSent) {
-        res.status(status).json({
-          error: err.message,
-          errorCode: vaultService.restoreFailedLock ? 'restore_failed_lock' : (err.errorCode || 'restore_failed'),
+      if (!res.headersSent && !res.destroyed) {
+        res.json({
+          ok: true,
+          committed: true,
+          rolledBack: false,
+          cleanupWarning,
+          tempDir: cleanupWarning ? extractDir : null,
+          noteCount: report.noteCount,
+          fileCount: report.fileCount,
+          historyCount: report.historyCount,
+          restoredSettings: report.hasSettings,
           safetyBackupDir,
         });
       }
+    } catch (err) {
+      await cleanupAndRelease();
+      if (committed || res.headersSent || res.destroyed) return;
+      const status = vaultService.restoreFailedLock
+        ? 503
+        : (err.status || (err.errorCode === 'temp_dir_unavailable' ? 500 : 500));
+      res.status(status).json({
+        error: err.message,
+        errorCode: vaultService.restoreFailedLock ? 'restore_failed_lock' : (err.errorCode || 'restore_internal_error'),
+        committed: false,
+        rolledBack,
+        cleanupWarning,
+        tempDir: cleanupWarning ? extractDir : null,
+        safetyBackupDir,
+      });
     } finally {
       await cleanupAndRelease();
     }
@@ -1318,14 +1570,10 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.put('/api/settings', async (req, res, next) => {
-    try {
-      const saved = await settingsStore.saveSettings(req.body || {});
-      res.json(settingsStore.toClientSettings(saved));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.put('/api/settings', runWriteRoute(async (req, res) => {
+    const saved = await settingsStore.saveSettings(req.body || {});
+    if (!res.headersSent && !res.destroyed) res.json(settingsStore.toClientSettings(saved));
+  }));
 
   // AI endpoints
   app.post('/api/ai/test', async (req, res) => {
@@ -1433,7 +1681,7 @@ export async function createApp(options = {}) {
 
   // Error handler for API
   app.use('/api', (err, _req, res, _next) => {
-    if (res.headersSent) return;
+    if (res.headersSent || res.destroyed) return;
     const status = err.status || (err.message?.includes('不存在') ? 404 : 400);
     res.status(status).json({
       error: err.message || '服务器处理失败',
