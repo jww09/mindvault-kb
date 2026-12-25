@@ -14,6 +14,7 @@ import type {
 
 export class ApiError extends Error {
   status: number;
+  errorCode?: string;
   conflict?: boolean;
   deletedExternally?: boolean;
   diskHash?: string;
@@ -21,10 +22,17 @@ export class ApiError extends Error {
   constructor(
     message: string,
     status: number,
-    extra?: { conflict?: boolean; deletedExternally?: boolean; diskHash?: string; diskNote?: NoteDetail }
+    extra?: {
+      errorCode?: string;
+      conflict?: boolean;
+      deletedExternally?: boolean;
+      diskHash?: string;
+      diskNote?: NoteDetail;
+    }
   ) {
     super(message);
     this.status = status;
+    this.errorCode = extra?.errorCode;
     this.conflict = extra?.conflict;
     this.deletedExternally = extra?.deletedExternally;
     this.diskHash = extra?.diskHash;
@@ -53,6 +61,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(data.error || `请求失败 (${res.status})`, res.status, {
+      errorCode: data.errorCode,
       conflict: data.conflict,
       deletedExternally: data.deletedExternally,
       diskHash: data.diskHash,
@@ -92,11 +101,21 @@ export const api = {
     rawContent?: string;
     frontmatter?: Record<string, unknown>;
     body?: string;
-    expectedHash?: string;
-    forceOverwrite?: boolean;
+    expectedHash: string;
   }) =>
     requestJson<NoteDetail>('/api/notes', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  patchNoteMetadata: (payload: {
+    id: string;
+    patch: Record<string, unknown>;
+    expectedHash?: string;
+    expectedFields?: Record<string, unknown>;
+  }) =>
+    requestJson<NoteDetail>('/api/notes/metadata', {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
@@ -159,7 +178,14 @@ export const api = {
       body: JSON.stringify({ date }),
     }),
 
-  toggleTodo: (payload: { noteId: string; line: number; done?: boolean }) =>
+  toggleTodo: (payload: {
+    noteId: string;
+    line: number;
+    done?: boolean;
+    expectedHash: string;
+    expectedText?: string;
+    expectedDone?: boolean;
+  }) =>
     requestJson<{ noteId: string; line: number; done: boolean }>('/api/todos/toggle', {
       method: 'POST',
       body: JSON.stringify(payload),

@@ -39,7 +39,7 @@ import type {
 } from '../types';
 import { ApiError, api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
-import { splitDuplicateLeadingH1 } from '../utils/noteLabels';
+import { buildMarkdownWithFrontmatter, splitDuplicateLeadingH1 } from '../utils/noteLabels';
 import {
   clearPersistedDraftIfRev,
   forceClearPersistedDraft,
@@ -210,6 +210,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         const unsavedBody = bodyDraftRef.current;
         const rev = revByNoteRef.current.get(prevId) || 1;
         const baseHash = loadedHashRef.current.get(prevId);
+        if (!baseHash) {
+          onToast('上一篇笔记缺少版本依据，草稿已保留在本地存储');
+          return;
+        }
         const saveDraftRes = savePersistedDraft(vaultKeyRef.current, prevId, { body: unsavedBody, baseHash, rev });
         if (!saveDraftRes.ok) {
           onToast('浏览器本地草稿存储失败（空间不足或已禁用），请尽快复制正文备份');
@@ -273,7 +277,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const persistBody = async (
     nextBody: string,
     fmPatch?: Record<string, unknown>,
-    opts?: { forceOverwrite?: boolean; overrideExpectedHash?: string; rawContentOverride?: string }
+    opts?: { overrideExpectedHash?: string; rawContentOverride?: string }
   ) => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
@@ -282,8 +286,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     const target = latestNoteRef.current;
     const targetId = target.id;
     const myRev = revByNoteRef.current.get(targetId) || bumpNoteRev(targetId);
-    // Always send expectedHash (even on user-confirmed overwrite, verify disk hasn't changed AGAIN since review!)
-    const expectedHash = opts?.overrideExpectedHash ?? loadedHashRef.current.get(targetId);
+    const expectedHash = opts?.overrideExpectedHash ?? loadedHashRef.current.get(targetId) ?? '';
 
     setSaveState('saving');
     try {
@@ -293,7 +296,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               id: targetId,
               rawContent: opts.rawContentOverride,
               expectedHash,
-              forceOverwrite: Boolean(opts?.forceOverwrite),
             }
           : {
               id: targetId,
@@ -303,7 +305,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               },
               body: nextBody,
               expectedHash,
-              forceOverwrite: Boolean(opts?.forceOverwrite),
             };
       const updated = await api.updateNote(payload);
       if (updated.rawHash) loadedHashRef.current.set(targetId, updated.rawHash);
@@ -465,6 +466,25 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   }, [layout, note.id]);
 
   const handleFrontmatterUpdate = async (patch: Record<string, unknown>) => {
+    if (saveStateRef.current === 'saved') {
+      try {
+        const target = latestNoteRef.current;
+        const updated = await api.patchNoteMetadata({
+          id: target.id,
+          patch,
+          expectedHash: loadedHashRef.current.get(target.id),
+        });
+        if (updated.rawHash) loadedHashRef.current.set(target.id, updated.rawHash);
+        if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
+        else onNoteUpdated(updated);
+      } catch (err) {
+        if (err instanceof ApiError && err.conflict && err.diskNote) {
+          setConflictState({ diskNote: err.diskNote, diskHash: err.diskHash || '' });
+        }
+        onToast(err instanceof Error ? err.message : '更新属性失败');
+      }
+      return;
+    }
     await persistBody(bodyDraft, patch);
   };
 
@@ -512,10 +532,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         id: note.id,
         newFolder: '06-Archives-归档库',
       });
-      const updated = await api.updateNote({
+      const updated = await api.patchNoteMetadata({
         id: res.note.id,
-        frontmatter: { ...res.note.frontmatter, status: 'archived' },
-        body: res.note.body,
+        patch: { status: 'archived' },
+        expectedHash: res.note.rawHash,
       });
       onNoteUpdated(updated);
       onToast('已归档到 归档库');
@@ -1274,12 +1294,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               onClick={() => {
                 void (async () => {
                   try {
+                    const fm = { ...note.frontmatter, title: `${note.title}-恢复草稿` };
                     const created = await api.createNote({
                       folder: note.folder,
                       title: `${note.title}-恢复草稿`,
-                      frontmatter: { ...note.frontmatter, title: `${note.title}-恢复草稿` },
+                      frontmatter: fm,
+                      content: buildMarkdownWithFrontmatter(fm, bodyDraft),
                     });
-                    await api.updateNote({ id: created.id, body: bodyDraft });
                     forceClearPersistedDraft(vaultKey, note.id);
                     setDeletedExternally(false);
                     onNoteUpdated(created);
@@ -1353,12 +1374,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                 onClick={() => {
                   void (async () => {
                     try {
+                      const fm = { ...note.frontmatter, title: `${note.title}-冲突副本` };
                       const copy = await api.createNote({
                         folder: note.folder,
                         title: `${note.title}-冲突副本`,
-                        frontmatter: { ...note.frontmatter, title: `${note.title}-冲突副本` },
+                        frontmatter: fm,
+                        content: buildMarkdownWithFrontmatter(fm, bodyDraft),
                       });
-                      await api.updateNote({ id: copy.id, body: bodyDraft });
                       forceClearPersistedDraft(vaultKey, note.id);
                       setConflictState(null);
                       onToast(`已将本地草稿另存为：${copy.title}`);
@@ -1393,7 +1415,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                 onClick={() =>
                   void persistBody(bodyDraft, undefined, {
                     overrideExpectedHash: conflictState.diskHash,
-                    forceOverwrite: false,
                   })
                 }
                 className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"

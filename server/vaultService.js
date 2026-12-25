@@ -111,6 +111,8 @@ export class VaultService {
     this.noteLocks = new Map();
     this.historyIndexLock = Promise.resolve();
     this.restoreInProgress = false;
+    this.restoreFailedLock = false;
+    this.__testHooks = options.__testHooks || null;
   }
 
   /** Serializes all read-check-snapshot-write-index steps for the same document ID (single process). */
@@ -455,6 +457,7 @@ export class VaultService {
 
       const versionId = `${Date.now()}-${contentHash}`;
       const fileName = `${versionId}.md`;
+      const prevManifest = [...list];
       await fs.writeFile(path.join(dir, fileName), rawContent, 'utf8');
       list.unshift({
         versionId,
@@ -470,8 +473,24 @@ export class VaultService {
         await fs.unlink(path.join(dir, old.fileName)).catch(() => {});
       }
       await fs.writeFile(manifestFile, JSON.stringify(trimmed, null, 2), 'utf8');
+      return { dir, fileName, prevManifest };
     } catch {
       // Never block note save if snapshot write fails
+      return null;
+    }
+  }
+
+  async rollbackHistorySnapshot(snapMeta) {
+    if (!snapMeta) return;
+    try {
+      await fs.unlink(path.join(snapMeta.dir, snapMeta.fileName)).catch(() => {});
+      await fs.writeFile(
+        path.join(snapMeta.dir, 'manifest.json'),
+        JSON.stringify(snapMeta.prevManifest, null, 2),
+        'utf8'
+      );
+    } catch {
+      // best effort cleanup
     }
   }
 
@@ -503,9 +522,13 @@ export class VaultService {
     return { ...entry, content };
   }
 
-  async restoreNoteHistory(noteId, versionId) {
+  async restoreNoteHistory(noteId, versionId, { expectedHash, requireExpectedHash = false } = {}) {
     const snap = await this.getNoteHistoryContent(noteId, versionId);
-    return this.updateNote(noteId, { rawContent: snap.content });
+    return this.updateNote(noteId, {
+      rawContent: snap.content,
+      expectedHash,
+      requireExpectedHash,
+    });
   }
 
   getTrashDir() {
@@ -801,14 +824,23 @@ export class VaultService {
     const todos = [];
     for (const fullNote of this.notes.values()) {
       const lines = String(fullNote.body || '').split(/\r?\n/);
-      let inCode = false;
+      const rawHash = this.computeRawHash(fullNote.rawContent);
+      let inFence = false;
+      let fenceChar = '';
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
-        if (/^\s*```/.test(line)) {
-          inCode = !inCode;
+        const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fm) {
+          if (!inFence) {
+            inFence = true;
+            fenceChar = fm[1][0];
+          } else if (fm[1][0] === fenceChar && /^\s*(`{3,}|~{3,})\s*$/.test(line)) {
+            inFence = false;
+            fenceChar = '';
+          }
           continue;
         }
-        if (inCode) continue;
+        if (inFence) continue;
         const m = line.match(/^(\s*-\s*)\[([ xX])\]\s+(.+)$/);
         if (m) {
           todos.push({
@@ -821,6 +853,7 @@ export class VaultService {
             done: m[2].toLowerCase() === 'x',
             text: m[3].trim(),
             updated: fullNote.updated || fullNote.mtimeIso.slice(0, 10),
+            rawHash,
           });
         }
       }
@@ -1106,17 +1139,109 @@ export class VaultService {
     return this.getNote(relPath);
   }
 
-  async updateNote(id, { rawContent, frontmatter, body, expectedHash, forceOverwrite = false }) {
+  buildConflictError(cleanId, diskRaw, diskHash, message = '检测到外部修改冲突：磁盘文件已被其他程序或标签页更新') {
+    const cached = this.notes.get(cleanId);
+    const baseName = path.posix.basename(cleanId, '.md');
+    const folder = path.posix.dirname(cleanId) === '.' ? '' : path.posix.dirname(cleanId);
+    const diskParsed = parseNoteDocument(diskRaw, baseName);
+    const conflictErr = new Error(message);
+    conflictErr.status = 409;
+    conflictErr.conflict = true;
+    conflictErr.errorCode = 'hash_mismatch';
+    conflictErr.diskHash = diskHash;
+    conflictErr.diskNote = {
+      id: cleanId,
+      fileName: path.posix.basename(cleanId),
+      baseName,
+      folder,
+      topCategory: folder.split('/')[0] || '根目录',
+      ...diskParsed,
+      rawContent: diskRaw,
+      rawHash: diskHash,
+      mtimeMs: Date.now(),
+      mtimeIso: new Date().toISOString(),
+      backlinkCount: cached?.backlinkCount || 0,
+      outgoingCount: diskParsed.outgoingLinks?.length || 0,
+      headings: diskParsed.headings || [],
+      outgoingLinks: diskParsed.outgoingLinks || [],
+      backlinks: [],
+      unlinkedMentions: [],
+      relatedNotes: [],
+    };
+    return conflictErr;
+  }
+
+  async commitWithPreRenameCheck(cleanId, absFile, expectedHash, nextRaw) {
+    const tmpPath = `${absFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+    await fs.writeFile(tmpPath, nextRaw, 'utf8');
+    let snapMeta = null;
+    try {
+      const liveBeforeSnap = await fs.readFile(absFile, 'utf8');
+      const beforeHash = this.computeRawHash(liveBeforeSnap);
+      if (typeof expectedHash === 'string' && expectedHash && expectedHash !== beforeHash) {
+        throw this.buildConflictError(cleanId, liveBeforeSnap, beforeHash);
+      }
+      if (liveBeforeSnap) {
+        snapMeta = await this.saveHistorySnapshot(cleanId, liveBeforeSnap);
+      }
+      if (this.__testHooks?.afterSnapshot) {
+        await this.__testHooks.afterSnapshot({ id: cleanId, absFile });
+      }
+      // P1: final pre-rename live disk check shrinks the external-edit race window
+      let liveBeforeRename;
+      try {
+        liveBeforeRename = await fs.readFile(absFile, 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          const delErr = new Error(`原文件已被外部删除或移动，未重建原路径: ${cleanId}`);
+          delErr.status = 409;
+          delErr.conflict = true;
+          delErr.deletedExternally = true;
+          throw delErr;
+        }
+        throw err;
+      }
+      const renameHash = this.computeRawHash(liveBeforeRename);
+      if (renameHash !== beforeHash) {
+        throw this.buildConflictError(
+          cleanId,
+          liveBeforeRename,
+          renameHash,
+          '保存前检测到外部再次修改了磁盘文件，已取消覆盖并保留双方内容'
+        );
+      }
+      this.markInternalWrite();
+      await fs.rename(tmpPath, absFile);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      await this.rollbackHistorySnapshot(snapMeta);
+      throw err;
+    }
+  }
+
+  async updateNote(id, { rawContent, frontmatter, body, expectedHash, requireExpectedHash = false }) {
     const cleanId = toPosix(id);
-    if (this.restoreInProgress) {
-      const err = new Error('正在执行完整备份恢复，请稍后再保存');
+    if (this.restoreFailedLock) {
+      const err = new Error('上次恢复回滚失败，知识库已锁定以防止继续损坏，请先人工检查安全快照');
       err.status = 503;
+      err.errorCode = 'restore_failed_lock';
+      throw err;
+    }
+    if (this.restoreInProgress) {
+      const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再保存');
+      err.status = 423;
       err.conflict = true;
+      err.errorCode = 'restore_locked';
+      throw err;
+    }
+    if (requireExpectedHash && (typeof expectedHash !== 'string' || !expectedHash.trim())) {
+      const err = new Error('缺少文档版本依据（expectedHash），已拒绝覆盖以保护最新内容；请刷新后重试');
+      err.status = 428;
+      err.errorCode = 'missing_expected_hash';
       throw err;
     }
     return this.withNoteLock(cleanId, async () => {
       const absFile = this.resolveSafePath(cleanId);
-      // P0-2: ALWAYS read the actual live file on disk inside the lock (never trust stale in-memory cache!)
       let diskRaw;
       try {
         diskRaw = await fs.readFile(absFile, 'utf8');
@@ -1132,43 +1257,11 @@ export class VaultService {
       }
 
       const diskHash = this.computeRawHash(diskRaw);
-      const cached = this.notes.get(cleanId);
+      if (typeof expectedHash === 'string' && expectedHash && expectedHash !== diskHash) {
+        throw this.buildConflictError(cleanId, diskRaw, diskHash);
+      }
+
       const baseName = path.posix.basename(cleanId, '.md');
-      const folder = path.posix.dirname(cleanId) === '.' ? '' : path.posix.dirname(cleanId);
-
-      if (typeof expectedHash === 'string' && expectedHash && expectedHash !== diskHash && !forceOverwrite) {
-        const diskParsed = parseNoteDocument(diskRaw, baseName);
-        const conflictErr = new Error('检测到外部修改冲突：磁盘文件已被其他程序或标签页更新');
-        conflictErr.status = 409;
-        conflictErr.conflict = true;
-        conflictErr.diskHash = diskHash;
-        conflictErr.diskNote = {
-          id: cleanId,
-          fileName: path.posix.basename(cleanId),
-          baseName,
-          folder,
-          topCategory: folder.split('/')[0] || '根目录',
-          ...diskParsed,
-          rawContent: diskRaw,
-          rawHash: diskHash,
-          mtimeMs: Date.now(),
-          mtimeIso: new Date().toISOString(),
-          backlinkCount: cached?.backlinkCount || 0,
-          outgoingCount: diskParsed.outgoingLinks?.length || 0,
-          headings: diskParsed.headings || [],
-          outgoingLinks: diskParsed.outgoingLinks || [],
-          backlinks: [],
-          unlinkedMentions: [],
-          relatedNotes: [],
-        };
-        throw conflictErr;
-      }
-
-      // Snapshot the ACTUAL live disk bytes being replaced
-      if (diskRaw) {
-        await this.saveHistorySnapshot(cleanId, diskRaw);
-      }
-
       const liveParsed = parseNoteDocument(diskRaw, baseName);
       let nextRaw;
       if (typeof rawContent === 'string') {
@@ -1183,8 +1276,72 @@ export class VaultService {
         nextRaw = serializeNoteDocument(nextFm, nextBody);
       }
 
-      this.markInternalWrite();
-      await this.writeFileAtomic(absFile, nextRaw);
+      await this.commitWithPreRenameCheck(cleanId, absFile, expectedHash || diskHash, nextRaw);
+      await this.rebuildIndex();
+      return this.getNote(cleanId);
+    });
+  }
+
+  /** Field-only metadata merge: NEVER overwrites live disk body or unrelated frontmatter keys. */
+  async patchNoteMetadata(id, { patch = {}, expectedHash, expectedFields } = {}) {
+    const cleanId = toPosix(id);
+    if (this.restoreFailedLock || this.restoreInProgress) {
+      const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再试');
+      err.status = this.restoreFailedLock ? 503 : 423;
+      err.errorCode = this.restoreFailedLock ? 'restore_failed_lock' : 'restore_locked';
+      throw err;
+    }
+    const ALLOWED_KEYS = new Set([
+      'type', 'status', 'priority', 'severity', 'project', 'issueStatus', 'skillLevel',
+      'due', 'outcome', 'device', 'env', 'nextAction', 'blocked', 'blockedReason',
+      'verifiedStatus', 'verifiedAt', 'pinned', 'archived', 'tags',
+    ]);
+    const safePatch = {};
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (ALLOWED_KEYS.has(k)) safePatch[k] = v;
+    }
+    return this.withNoteLock(cleanId, async () => {
+      const absFile = this.resolveSafePath(cleanId);
+      let diskRaw;
+      try {
+        diskRaw = await fs.readFile(absFile, 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          const missingErr = new Error(`原文件已被外部删除或移动: ${cleanId}`);
+          missingErr.status = 409;
+          missingErr.conflict = true;
+          missingErr.deletedExternally = true;
+          throw missingErr;
+        }
+        throw err;
+      }
+      const diskHash = this.computeRawHash(diskRaw);
+      if (typeof expectedHash === 'string' && expectedHash && expectedHash !== diskHash) {
+        throw this.buildConflictError(cleanId, diskRaw, diskHash);
+      }
+      const baseName = path.posix.basename(cleanId, '.md');
+      const liveParsed = parseNoteDocument(diskRaw, baseName);
+      if (expectedFields && typeof expectedFields === 'object') {
+        for (const [k, expVal] of Object.entries(expectedFields)) {
+          const liveVal = liveParsed.frontmatter?.[k] ?? (liveParsed[k] ?? undefined);
+          if (expVal !== undefined && String(liveVal ?? '') !== String(expVal ?? '')) {
+            throw this.buildConflictError(
+              cleanId,
+              diskRaw,
+              diskHash,
+              `字段「${k}」已被外部修改，请刷新后重新操作`
+            );
+          }
+        }
+      }
+      const nextFm = { ...liveParsed.frontmatter };
+      for (const [k, v] of Object.entries(safePatch)) {
+        if (v === undefined || v === null) delete nextFm[k];
+        else nextFm[k] = v;
+      }
+      nextFm.updated = formatLocalDate();
+      const nextRaw = serializeNoteDocument(nextFm, liveParsed.body);
+      await this.commitWithPreRenameCheck(cleanId, absFile, diskHash, nextRaw);
       await this.rebuildIndex();
       return this.getNote(cleanId);
     });
@@ -1381,17 +1538,21 @@ export class VaultService {
       ),
     });
 
-    // Update the source issue to resolved & append backlink reference if missing
+    // Update the source issue to resolved & append backlink reference safely using live disk hash
     if (!issue.body.includes(`[[${skillNote.title}]]`)) {
-      const nextBody = `${issue.body.trimEnd()}\n\n## 沉淀技能\n\n- 已提炼为技能手册：[[${skillNote.title}]]\n`;
-      await this.updateNote(cleanId, {
-        frontmatter: {
-          ...issue.frontmatter,
-          issueStatus: 'resolved',
-          status: 'evergreen',
-        },
-        body: nextBody,
-      });
+      const freshIssue = this.getNote(cleanId);
+      if (freshIssue) {
+        const nextBody = `${freshIssue.body.trimEnd()}\n\n## 沉淀技能\n\n- 已提炼为技能手册：[[${skillNote.title}]]\n`;
+        await this.updateNote(cleanId, {
+          frontmatter: {
+            ...freshIssue.frontmatter,
+            issueStatus: 'resolved',
+            status: 'evergreen',
+          },
+          body: nextBody,
+          expectedHash: freshIssue.rawHash,
+        });
+      }
     }
 
     return skillNote;
@@ -1683,11 +1844,27 @@ export class VaultService {
     return { oldFolder: cleanOld, newFolder: newRel, folders: this.folders };
   }
 
-  async toggleTodo(noteId, lineIndex, nextDone) {
+  async toggleTodo(noteId, lineIndex, nextDone, guard = {}) {
     const cleanId = toPosix(noteId);
+    if (this.restoreFailedLock || this.restoreInProgress) {
+      const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再试');
+      err.status = this.restoreFailedLock ? 503 : 423;
+      err.errorCode = this.restoreFailedLock ? 'restore_failed_lock' : 'restore_locked';
+      throw err;
+    }
+    if (guard.requireExpectedHash && (typeof guard.expectedHash !== 'string' || !guard.expectedHash.trim())) {
+      const err = new Error('缺少待办所属文档版本依据，请刷新后重试');
+      err.status = 428;
+      err.errorCode = 'missing_expected_hash';
+      throw err;
+    }
     return this.withNoteLock(cleanId, async () => {
       const absFile = this.resolveSafePath(cleanId);
       const raw = await fs.readFile(absFile, 'utf8');
+      const liveHash = this.computeRawHash(raw);
+      if (guard.expectedHash && guard.expectedHash !== liveHash) {
+        throw this.buildConflictError(cleanId, raw, liveHash, '任务已变化，请重新确认');
+      }
       // Locate exact frontmatter boundary preserving original CRLF / LF line endings & YAML byte-for-byte
       const fmMatch = raw.match(/^(---\r?\n[\s\S]*?\r?\n---\r?\n)/);
       const fmPrefix = fmMatch ? fmMatch[1] : '';
@@ -1696,17 +1873,41 @@ export class VaultService {
       const idx = Number(lineIndex);
       const slot = idx * 2;
       if (!Number.isInteger(idx) || idx < 0 || slot >= rawLines.length) {
-        throw new Error('待办行号无效');
+        const err = new Error('任务已变化，请重新确认');
+        err.status = 409;
+        err.conflict = true;
+        err.errorCode = 'todo_line_missing';
+        throw err;
       }
       const line = rawLines[slot];
-      const m = line.match(/^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/);
-      if (!m) throw new Error('该行不是有效的待办事项');
-      const shouldCheck = typeof nextDone === 'boolean' ? nextDone : m[2].toLowerCase() !== 'x';
-      rawLines[slot] = `${m[1]}${shouldCheck ? 'x' : ' '}${m[3]}`;
+      const m = line.match(/^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*)$/);
+      if (!m) {
+        const err = new Error('任务已变化，请重新确认');
+        err.status = 409;
+        err.conflict = true;
+        err.errorCode = 'todo_line_changed';
+        throw err;
+      }
+      const liveDone = m[2].toLowerCase() === 'x';
+      const liveText = m[4].trim();
+      if (guard.expectedText !== undefined && liveText !== String(guard.expectedText).trim()) {
+        const err = new Error('任务已变化，请重新确认');
+        err.status = 409;
+        err.conflict = true;
+        err.errorCode = 'todo_text_mismatch';
+        throw err;
+      }
+      if (guard.expectedDone !== undefined && liveDone !== Boolean(guard.expectedDone)) {
+        const err = new Error('任务状态已变更，请重新确认');
+        err.status = 409;
+        err.conflict = true;
+        err.errorCode = 'todo_state_mismatch';
+        throw err;
+      }
+      const shouldCheck = typeof nextDone === 'boolean' ? nextDone : !liveDone;
+      rawLines[slot] = `${m[1]}${shouldCheck ? 'x' : ' '}${m[3]}${m[4]}`;
       const patchedRaw = `${fmPrefix}${rawLines.join('')}`;
-      if (raw) await this.saveHistorySnapshot(cleanId, raw);
-      this.markInternalWrite();
-      await this.writeFileAtomic(absFile, patchedRaw);
+      await this.commitWithPreRenameCheck(cleanId, absFile, liveHash, patchedRaw);
       await this.rebuildIndex();
       return { noteId: cleanId, line: idx, done: shouldCheck };
     });
@@ -1716,22 +1917,27 @@ export class VaultService {
     const cleanText = String(text || '').trim();
     if (!cleanText) throw new Error('待办内容不能为空');
 
+    const appendToNote = async (targetRel) =>
+      this.withNoteLock(targetRel, async () => {
+        const absFile = this.resolveSafePath(targetRel);
+        const liveRaw = await fs.readFile(absFile, 'utf8');
+        const liveHash = this.computeRawHash(liveRaw);
+        const eol = liveRaw.includes('\r\n') ? '\r\n' : '\n';
+        const trimmed = liveRaw.replace(/(\r?\n)+$/, '');
+        const nextRaw = `${trimmed}${eol}- [ ] ${cleanText}${eol}`;
+        await this.commitWithPreRenameCheck(targetRel, absFile, liveHash, nextRaw);
+        await this.rebuildIndex();
+        return { noteId: targetRel, text: cleanText };
+      });
+
     if (noteId && this.notes.has(toPosix(noteId))) {
-      const note = this.notes.get(toPosix(noteId));
-      const trimmed = String(note.body || '').trimEnd();
-      const nextBody = `${trimmed}\n- [ ] ${cleanText}\n`;
-      await this.updateNote(note.id, { body: nextBody });
-      return { noteId: note.id, text: cleanText };
+      return appendToNote(toPosix(noteId));
     }
 
     const cleanFolder = toPosix(folder);
     const targetId = cleanFolder ? `${cleanFolder}/待办清单.md` : '待办清单.md';
     if (this.notes.has(targetId)) {
-      const note = this.notes.get(targetId);
-      const trimmed = String(note.body || '').trimEnd();
-      const nextBody = `${trimmed}\n- [ ] ${cleanText}\n`;
-      await this.updateNote(targetId, { body: nextBody });
-      return { noteId: targetId, text: cleanText };
+      return appendToNote(targetId);
     }
 
     const today = formatLocalDate();

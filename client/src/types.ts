@@ -227,6 +227,7 @@ export interface TodoItem {
   done: boolean;
   text: string;
   updated: string;
+  rawHash?: string;
 }
 
 export interface VaultOverview {

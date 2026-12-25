@@ -721,3 +721,250 @@ test('Round-4 P0-3: concurrent saves with same expectedHash succeed exactly once
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-5 P0-A: PUT /api/notes rejects missing expectedHash with 428 and forceOverwrite cannot bypass mismatch', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const note = await vaultService.createNote({
+      folder: 'P0A',
+      title: 'Proj',
+      content: '---\ntitle: Proj\ntype: project\nstatus: growing\n---\n# Proj\n\nV1\n',
+    });
+    const abs = path.join(dir, 'P0A', 'Proj.md');
+    await fs.writeFile(abs, '---\ntitle: Proj\ntype: project\nstatus: growing\n---\n# Proj\n\nexternal2\n', 'utf8');
+
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // Missing expectedHash MUST return 428 and keep external2
+      const missingRes = await fetch(`${base}/api/notes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: note.id, rawContent: '---\ntitle: Proj\n---\n# Proj\n\nstale\n' }),
+      });
+      assert.equal(missingRes.status, 428, 'Missing expectedHash must return 428 Precondition Required');
+      assert.match(await fs.readFile(abs, 'utf8'), /external2/);
+
+      // forceOverwrite=true with stale hash MUST still return 409
+      const forceRes = await fetch(`${base}/api/notes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          rawContent: '---\ntitle: Proj\n---\n# Proj\n\nforce_stale\n',
+          expectedHash: note.rawHash,
+          forceOverwrite: true,
+        }),
+      });
+      assert.equal(forceRes.status, 409, 'forceOverwrite cannot bypass stale expectedHash');
+      assert.match(await fs.readFile(abs, 'utf8'), /external2/);
+
+      // Field-only PATCH updates status while preserving external2 body verbatim!
+      const patchRes = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { status: 'evergreen' },
+          expectedFields: { status: 'growing' },
+        }),
+      });
+      assert.equal(patchRes.status, 200, 'PATCH metadata must succeed when target field unchanged');
+      const patchedDisk = await fs.readFile(abs, 'utf8');
+      assert.match(patchedDisk, /external2/);
+      assert.match(patchedDisk, /status: evergreen/);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-5 P0-B: toggleTodo rejects stale swapped lines instead of toggling wrong task', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    await vaultService.createNote({
+      folder: 'P0B',
+      title: 'Tasks',
+      content: '---\ntitle: Tasks\n---\n- [ ] 任务A\n- [ ] 任务B\n',
+    });
+    const ov = vaultService.getOverview();
+    const todoA = ov.todos.find((t) => t.text === '任务A');
+    const abs = path.join(dir, 'P0B', 'Tasks.md');
+
+    // Externally swap line order: B becomes line 0, A becomes line 1!
+    await fs.writeFile(abs, '---\ntitle: Tasks\n---\n- [ ] 任务B\n- [ ] 任务A\n', 'utf8');
+    await vaultService.rebuildIndex();
+
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/todos/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          noteId: todoA.noteId,
+          line: todoA.line,
+          done: true,
+          expectedHash: todoA.rawHash,
+          expectedText: todoA.text,
+          expectedDone: todoA.done,
+        }),
+      });
+      assert.equal(res.status, 409, 'Swapped todo line must be rejected with 409');
+      const disk = await fs.readFile(abs, 'utf8');
+      assert.match(disk, /- \[ \] 任务B/, 'Task B must NOT be accidentally toggled');
+      assert.match(disk, /- \[ \] 任务A/, 'Task A must stay unchecked');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-5 P0-C: real restore write-gate blocks concurrent writes with 423 while paused after snapshot', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const srcApp = await createApp({ vaultDir: srcDir, dataDir: srcData, clientDistDir: null, enableWatcher: false });
+    await srcApp.vaultService.createNote({ folder: 'SRC', title: 'S1', content: '---\ntitle: S1\n---\n# S1\n\nBACKUP\n' });
+    const srcServer = await new Promise((r) => { const s = srcApp.app.listen(0, '127.0.0.1', () => r(s)); });
+    let zipBuf;
+    try {
+      zipBuf = Buffer.from(await (await fetch(`http://127.0.0.1:${srcServer.address().port}/api/export/full-backup`)).arrayBuffer());
+    } finally {
+      await new Promise((r) => srcServer.close(r));
+    }
+
+    let enteredPause;
+    let releasePause;
+    const pausedPromise = new Promise((r) => { enteredPause = r; });
+    const gatePromise = new Promise((r) => { releasePause = r; });
+
+    const dstApp = await createApp({
+      vaultDir: dstDir,
+      dataDir: dstData,
+      clientDistDir: null,
+      enableWatcher: false,
+      __testHooks: {
+        afterRestoreSnapshot: async () => {
+          enteredPause();
+          await gatePromise;
+        },
+      },
+    });
+    const noteC = await dstApp.vaultService.createNote({
+      folder: 'DST',
+      title: 'C',
+      content: '---\ntitle: C\n---\n- [ ] 待办C\n',
+    });
+    const todoC = dstApp.vaultService.getOverview().todos[0];
+    const dstServer = await new Promise((r) => { const s = dstApp.app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${dstServer.address().port}`;
+      const f = new FormData();
+      f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      f.append('replaceAll', 'true');
+      const restorePromise = fetch(`${base}/api/backup/restore`, { method: 'POST', body: f });
+
+      // Timeout guard: never hang forever if hook is missing or restore fails early
+      await Promise.race([
+        pausedPromise,
+        restorePromise.then((res) => {
+          throw new Error(`Restore finished (HTTP ${res.status}) before triggering afterRestoreSnapshot hook`);
+        }),
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new Error('Timed out waiting for afterRestoreSnapshot hook')), 5000);
+          t.unref?.();
+        }),
+      ]);
+      // While restore holds exclusive write gate, EVERY business write must return 423!
+      const [rTodo, rCreate, rSave, rRename, rSettings] = await Promise.all([
+        fetch(`${base}/api/todos/toggle`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ noteId: todoC.noteId, line: todoC.line, done: true, expectedHash: todoC.rawHash, expectedText: todoC.text, expectedDone: todoC.done }),
+        }),
+        fetch(`${base}/api/notes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder: 'DST', title: 'Blocked' }),
+        }),
+        fetch(`${base}/api/notes`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: noteC.id, rawContent: 'blocked', expectedHash: noteC.rawHash }),
+        }),
+        fetch(`${base}/api/notes/rename`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: noteC.id, newTitle: 'BlockedC' }),
+        }),
+        fetch(`${base}/api/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kbName: 'SHOULD_NOT_SAVE' }),
+        }),
+      ]);
+      assert.deepEqual(
+        [rTodo.status, rCreate.status, rSave.status, rRename.status, rSettings.status],
+        [423, 423, 423, 423, 423],
+        'All concurrent writes during restore must return 423 Locked'
+      );
+      releasePause();
+      const finalRestore = await restorePromise;
+      assert.equal(finalRestore.status, 200);
+      assert.equal(dstApp.vaultService.getNote('DST/Blocked.md'), null);
+    } finally {
+      releasePause?.();
+      await new Promise((r) => dstServer.close(r));
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-5 P1: external edit between history snapshot and rename aborts save and cleans fake snapshot', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const abs = path.join(dir, 'WIN', 'N.md');
+    let injected = false;
+    const vault = new VaultService(dir, {
+      dataDir,
+      __testHooks: {
+        afterSnapshot: async () => {
+          if (!injected) {
+            injected = true;
+            await fs.writeFile(abs, '---\ntitle: N\n---\n# N\n\nEXTERNAL_RACE_WIN\n', 'utf8');
+          }
+        },
+      },
+    });
+    const note = await vault.createNote({ folder: 'WIN', title: 'N', content: '---\ntitle: N\n---\n# N\n\nV1\n' });
+    await assert.rejects(
+      () => vault.updateNote(note.id, { rawContent: '---\ntitle: N\n---\n# N\n\nWEB_LOSE\n', expectedHash: note.rawHash }),
+      (err) => err.conflict === true
+    );
+    assert.match(await fs.readFile(abs, 'utf8'), /EXTERNAL_RACE_WIN/);
+    assert.equal((await vault.listNoteHistory(note.id)).length, 0, 'Aborted save must NOT leave a fake history snapshot');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

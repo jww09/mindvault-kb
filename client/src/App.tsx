@@ -17,7 +17,7 @@ import type {
 } from './types';
 import { api } from './api';
 import { resolveAllSpaces } from './spaces';
-import { findBestSpaceIdForNote, formatTypeLabel } from './utils/noteLabels';
+import { buildMarkdownWithFrontmatter, findBestSpaceIdForNote, formatTypeLabel } from './utils/noteLabels';
 import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
@@ -299,11 +299,10 @@ export default function App() {
 
   const handleConfirmRetypeConflict = useCallback(
     async (conflict: ClassificationConflict, newType: string) => {
-      const full = await api.getNote(conflict.id);
-      const updated = await api.updateNote({
+      const updated = await api.patchNoteMetadata({
         id: conflict.id,
-        frontmatter: { ...full.frontmatter, type: newType },
-        body: full.body,
+        patch: { type: newType },
+        expectedFields: { type: conflict.currentType },
       });
       if (activeNote?.id === conflict.id) setActiveNote(updated);
       await refreshOverview();
@@ -493,24 +492,20 @@ export default function App() {
       };
 
       const cfg = kindMap[kind] || kindMap.fleeting;
+      const fm = {
+        title,
+        type: cfg.type,
+        status: 'seed',
+        tags: cfg.tags,
+        created: dateStr,
+        updated: dateStr,
+        ...cfg.extraFm,
+      };
       const created = await api.createNote({
         folder: cfg.folder,
         title,
-        frontmatter: {
-          title,
-          type: cfg.type,
-          status: 'seed',
-          tags: cfg.tags,
-          created: dateStr,
-          updated: dateStr,
-          ...cfg.extraFm,
-        },
-        content: undefined,
-      });
-      await api.updateNote({
-        id: created.id,
-        frontmatter: created.frontmatter,
-        body: cfg.templateBody,
+        frontmatter: fm,
+        content: buildMarkdownWithFrontmatter(fm, cfg.templateBody),
       });
       await refreshOverview();
       showToast(`已写入${kind === 'issue' ? '悬赏问题' : kind === 'project' ? '航路项目' : kind === 'skill' ? '技能库' : '电话虫速记'}：${created.title}`);
@@ -521,16 +516,16 @@ export default function App() {
   const handleUpdateProjectStatus = useCallback(
     async (note: NoteSummary, nextStatus: string) => {
       try {
-        const full = await api.getNote(note.id);
-        const updated = await api.updateNote({
+        const updated = await api.patchNoteMetadata({
           id: note.id,
-          frontmatter: { ...full.frontmatter, status: nextStatus },
-          body: full.body,
+          patch: { status: nextStatus },
+          expectedFields: { status: note.status },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
         showToast(nextStatus === 'evergreen' ? `🎉 项目「${note.title}」已达成！悬赏金已提升` : '项目阶段已更新');
       } catch (err) {
+        await refreshOverview();
         showToast(err instanceof Error ? err.message : '更新项目状态失败');
       }
     },
@@ -540,20 +535,19 @@ export default function App() {
   const handleUpdateIssueStatus = useCallback(
     async (note: NoteSummary, nextStatus: IssueStatus) => {
       try {
-        const full = await api.getNote(note.id);
-        const updated = await api.updateNote({
+        const updated = await api.patchNoteMetadata({
           id: note.id,
-          frontmatter: {
-            ...full.frontmatter,
+          patch: {
             issueStatus: nextStatus,
             status: nextStatus === 'resolved' || nextStatus === 'archived' ? 'evergreen' : 'growing',
           },
-          body: full.body,
+          expectedFields: { issueStatus: note.issueStatus ?? undefined },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
         showToast(nextStatus === 'resolved' ? `⚔️ 悬赏捕获「${note.title}」！赏金已到账` : '问题状态已更新');
       } catch (err) {
+        await refreshOverview();
         showToast(err instanceof Error ? err.message : '更新问题状态失败');
       }
     },
@@ -613,15 +607,15 @@ export default function App() {
   const handleTogglePinNote = useCallback(
     async (note: NoteSummary) => {
       try {
-        const full = await api.getNote(note.id);
-        const updated = await api.updateNote({
+        const updated = await api.patchNoteMetadata({
           id: note.id,
-          frontmatter: { ...full.frontmatter, pinned: !note.pinned },
-          body: full.body,
+          patch: { pinned: !note.pinned },
+          expectedFields: { pinned: note.pinned },
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
       } catch (err) {
+        await refreshOverview();
         showToast(err instanceof Error ? err.message : '操作失败');
       }
     },
@@ -957,7 +951,19 @@ export default function App() {
             }}
             onToggleTodo={async (todo) => {
               try {
-                await api.toggleTodo({ noteId: todo.noteId, line: todo.line, done: !todo.done });
+                if (!todo.rawHash) {
+                  await refreshOverview();
+                  showToast('待办列表已刷新，请重新确认勾选');
+                  return;
+                }
+                await api.toggleTodo({
+                  noteId: todo.noteId,
+                  line: todo.line,
+                  done: !todo.done,
+                  expectedHash: todo.rawHash,
+                  expectedText: todo.text,
+                  expectedDone: todo.done,
+                });
                 await refreshOverview();
                 if (activeNote?.id === todo.noteId) {
                   const fresh = await api.getNote(todo.noteId);
@@ -965,7 +971,8 @@ export default function App() {
                 }
                 showToast(!todo.done ? '已完成待办，悬赏金已上涨！' : '已重新打开待办');
               } catch (err) {
-                showToast(err instanceof Error ? err.message : '更新待办失败');
+                await refreshOverview();
+                showToast(err instanceof Error ? err.message : '任务已变化，请重新确认');
               }
             }}
             onAddTodo={async (text, folder) => {

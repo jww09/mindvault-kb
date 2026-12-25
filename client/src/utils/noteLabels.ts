@@ -123,6 +123,25 @@ export function findBestSpaceIdForNote(
   return 'all';
 }
 
+export function buildMarkdownWithFrontmatter(fm: Record<string, unknown>, body: string): string {
+  const lines: string[] = ['---'];
+  for (const [k, v] of Object.entries(fm)) {
+    if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      lines.push(`${k}:`);
+      for (const item of v) {
+        lines.push(`  - ${JSON.stringify(String(item))}`);
+      }
+    } else if (typeof v === 'boolean' || typeof v === 'number') {
+      lines.push(`${k}: ${v}`);
+    } else {
+      lines.push(`${k}: ${JSON.stringify(String(v))}`);
+    }
+  }
+  lines.push('---');
+  return `${lines.join('\n')}\n${body.startsWith('\n') ? body : `\n${body}`}`;
+}
+
 export function formatSpaceCountLabel(
   spaceId: string,
   counts: {
