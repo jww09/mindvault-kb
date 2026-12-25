@@ -334,6 +334,30 @@ export async function createApp(options = {}) {
     }
   });
 
+  // Todos (aggregated across all markdown notes)
+  app.post('/api/todos/toggle', async (req, res, next) => {
+    try {
+      const { noteId, line, done } = req.body || {};
+      if (!noteId || line === undefined) {
+        return res.status(400).json({ error: '缺少 noteId 或行号' });
+      }
+      const result = await vaultService.toggleTodo(noteId, line, done);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/todos/add', async (req, res, next) => {
+    try {
+      const { text, folder, noteId } = req.body || {};
+      const result = await vaultService.addTodo({ text, folder, noteId });
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Create / rename / delete / reveal folder
   app.post('/api/folders', async (req, res, next) => {
     try {

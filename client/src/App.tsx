@@ -306,15 +306,21 @@ export default function App() {
   }, [refreshOverview, registerNoteInTabsAndHistory, showToast]);
 
   const handleQuickCapture = useCallback(
-    async (text: string, kind: QuickCaptureKind, targetFolder?: string) => {
+    async (text: string, kind: QuickCaptureKind, targetFolder?: string, explicitTitle?: string) => {
+      if (kind === 'todo') {
+        await api.addTodo({ text, folder: targetFolder || '' });
+        await refreshOverview();
+        showToast('已添加到待办事项清单');
+        return;
+      }
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
       const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
       const firstLine = text.split(/\r?\n/)[0].replace(/^#+\s*/, '').slice(0, 28);
-      const title = firstLine || `记录-${dateStr}`;
+      const title = explicitTitle?.trim() || firstLine || `记录-${dateStr}`;
 
       const kindMap: Record<
-        QuickCaptureKind,
+        Exclude<QuickCaptureKind, 'todo'>,
         { folder: string; type: string; tags: string[]; extraFm: Record<string, unknown>; templateBody: string }
       > = {
         issue: {
@@ -322,10 +328,10 @@ export default function App() {
           type: 'issue',
           tags: ['工作问题', '排障记录'],
           extraFm: { priority: 'P1', issueStatus: 'open' },
-          templateBody: `\n# ${title}\n\n## 问题现象\n\n${text}\n\n## 根因定位\n\n- \n\n## 解决方案\n\n- \n`,
+          templateBody: `\n# ${title}\n\n## 问题现象\n\n${text}\n\n## 根因定位\n\n- \n\n## 解决方案与复盘\n\n- \n`,
         },
         project: {
-          folder: targetFolder || '01-Projects-当前项目',
+          folder: targetFolder || title,
           type: 'project',
           tags: ['工作项目'],
           extraFm: { priority: 'P1' },
@@ -339,7 +345,7 @@ export default function App() {
           templateBody: `\n# ${title}\n\n## 核心要点 / SOP\n\n${text}\n`,
         },
         fleeting: {
-          folder: targetFolder || settings?.defaultFolder || '00-Inbox-灵感收件箱',
+          folder: targetFolder || settings?.defaultFolder || '01-Projects-当前项目',
           type: 'fleeting',
           tags: ['速记'],
           extraFm: {},
@@ -767,6 +773,28 @@ export default function App() {
             captainName={captainName}
             captainAvatar={captainAvatar}
             onQuickCapture={handleQuickCapture}
+            onToggleTodo={async (todo) => {
+              try {
+                await api.toggleTodo({ noteId: todo.noteId, line: todo.line, done: !todo.done });
+                await refreshOverview();
+                if (activeNote?.id === todo.noteId) {
+                  const fresh = await api.getNote(todo.noteId);
+                  setActiveNote(fresh);
+                }
+                showToast(!todo.done ? '已完成待办，悬赏金已上涨！' : '已重新打开待办');
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : '更新待办失败');
+              }
+            }}
+            onAddTodo={async (text, folder) => {
+              try {
+                await api.addTodo({ text, folder });
+                await refreshOverview();
+                showToast('已添加待办事项');
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : '添加待办失败');
+              }
+            }}
             onSelectNote={(id) => void openNoteById(id)}
             onSelectFile={(file) => {
               setActiveFile(file);

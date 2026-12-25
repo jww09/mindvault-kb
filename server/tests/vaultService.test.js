@@ -383,3 +383,25 @@ test('VaultService indexes, creates, edits, renames, trashes, and restores work 
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('VaultService extracts todos, adds new todo, and toggles completion in markdown', async () => {
+  const dir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir);
+    await vault.createFolder('华数数据采集');
+    const added = await vault.addTodo({ text: '确认采集字段清单', folder: '华数数据采集' });
+    assert.equal(added.noteId, '华数数据采集/待办清单.md');
+
+    let ov = vault.getOverview();
+    assert.equal(ov.todos.length, 1);
+    assert.equal(ov.todos[0].done, false);
+    assert.equal(ov.stats.pendingTodos, 1);
+
+    await vault.toggleTodo(ov.todos[0].noteId, ov.todos[0].line, true);
+    ov = vault.getOverview();
+    assert.equal(ov.todos[0].done, true);
+    assert.equal(ov.stats.pendingTodos, 0);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

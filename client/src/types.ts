@@ -179,15 +179,29 @@ export interface WorkFileItem {
   mtimeIso: string;
 }
 
+export interface TodoItem {
+  id: string;
+  noteId: string;
+  noteTitle: string;
+  folder: string;
+  project: string;
+  line: number;
+  done: boolean;
+  text: string;
+  updated: string;
+}
+
 export interface VaultOverview {
   folders: string[];
   notes: NoteSummary[];
   files?: WorkFileItem[];
+  todos?: TodoItem[];
   tags: TagInfo[];
   templates: TemplateItem[];
   stats: {
     totalNotes: number;
     totalFiles?: number;
+    pendingTodos?: number;
     totalTags: number;
     totalLinks: number;
     totalTasks: number;

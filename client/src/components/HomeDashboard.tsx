@@ -10,8 +10,8 @@ import {
   Sparkles,
   Swords,
 } from 'lucide-react';
-import type { IssueStatus, NoteSummary, VaultOverview, ViewMode, WorkFileItem } from '../types';
-import { noteMatchesSpace, type ResolvedSpace } from '../spaces';
+import type { IssueStatus, NoteSummary, TodoItem, VaultOverview, ViewMode, WorkFileItem } from '../types';
+import { formatFolderDisplayName, noteMatchesSpace, type ResolvedSpace } from '../spaces';
 import {
   CompassWatermark,
   DevilFruitIcon,
@@ -20,7 +20,7 @@ import {
   PRIORITY_META,
   formatBelly,
 } from './OnePieceEmblems';
-import { BountyIssuesView, ProjectSpaceView, SkillMatrixView } from './WorkSpaceViews';
+import { BountyIssuesView, ProjectSpaceView, SkillMatrixView, TodoSpaceView } from './WorkSpaceViews';
 import { CharacterAvatar } from './CharacterAvatar';
 import {
   ISSUE_PRIORITY_BOSS,
@@ -30,7 +30,7 @@ import {
   getCharacterById,
 } from '../data/onePieceCharacters';
 
-export type QuickCaptureKind = 'fleeting' | 'issue' | 'project' | 'skill';
+export type QuickCaptureKind = 'fleeting' | 'issue' | 'project' | 'skill' | 'todo';
 
 interface HomeDashboardProps {
   overview: VaultOverview | null;
@@ -39,7 +39,9 @@ interface HomeDashboardProps {
   kbSubtitle: string;
   captainName: string;
   captainAvatar: string;
-  onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string) => Promise<void>;
+  onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string, explicitTitle?: string) => Promise<void>;
+  onToggleTodo?: (todo: TodoItem) => Promise<void>;
+  onAddTodo?: (text: string, folder: string) => Promise<void>;
   onSelectNote: (id: string) => void;
   onSelectFile?: (file: WorkFileItem) => void;
   onUploadFiles?: (files: FileList | File[], folder: string) => Promise<void>;
@@ -65,6 +67,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   captainName,
   captainAvatar,
   onQuickCapture,
+  onToggleTodo,
+  onAddTodo,
   onSelectNote,
   onSelectFile,
   onUploadFiles,
@@ -81,7 +85,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onChangeView,
   onRefreshOverview,
 }) => {
+  const [quickTitle, setQuickTitle] = useState('');
   const [quickText, setQuickText] = useState('');
+  const [quickFolder, setQuickFolder] = useState<string>('');
   const [captureKind, setCaptureKind] = useState<QuickCaptureKind>('issue');
   const [submitting, setSubmitting] = useState(false);
   const [quoteIdx, setQuoteIdx] = useState(() => Math.floor(Math.random() * ONE_PIECE_QUOTES.length));
@@ -96,10 +102,13 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const handleCapture = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = quickText.trim();
-    if (!trimmed || submitting) return;
+    const cleanTitle = quickTitle.trim();
+    if ((!trimmed && !cleanTitle) || submitting) return;
     setSubmitting(true);
     try {
-      await onQuickCapture(trimmed, captureKind, isSingleSpace ? activeSpace.defaultFolder : undefined);
+      const targetFolder = quickFolder || (isSingleSpace ? activeSpace.defaultFolder : undefined);
+      await onQuickCapture(trimmed || cleanTitle, captureKind, targetFolder, cleanTitle || undefined);
+      setQuickTitle('');
       setQuickText('');
     } finally {
       setSubmitting(false);
@@ -239,11 +248,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <ProjectSpaceView
             notes={scopedNotes}
             allNotes={allNotes}
+            folders={overview?.folders || []}
             files={projectFiles}
+            todos={overview?.todos || []}
             onSelectNote={onSelectNote}
             onSelectFile={onSelectFile}
+            onOpenCreateNoteInFolder={(folder) => onOpenCreateNote(folder)}
             onUploadProjectFiles={
-              onUploadFiles ? (fl) => onUploadFiles(fl, '01-Projects-当前项目') : undefined
+              onUploadFiles ? (fl, f) => onUploadFiles(fl, f || '01-Projects-当前项目') : undefined
             }
             onCreateProject={() =>
               onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md')
@@ -255,12 +267,31 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     );
   }
 
+  if (activeSpace.id === 'todos') {
+    return (
+      <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
+        <div className="max-w-5xl mx-auto pb-10">
+          <TodoSpaceView
+            todos={overview?.todos || []}
+            folders={overview?.folders || []}
+            onToggleTodo={(todo) => (onToggleTodo ? onToggleTodo(todo) : Promise.resolve())}
+            onAddTodo={(text, folder) => (onAddTodo ? onAddTodo(text, folder) : Promise.resolve())}
+            onSelectNote={onSelectNote}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (activeSpace.id === 'issues') {
+    const issueNotes = allNotes.filter(
+      (n) => n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题'
+    );
     return (
       <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <BountyIssuesView
-            notes={scopedNotes}
+            notes={issueNotes}
             projectsList={workStats?.projectsList || []}
             onSelectNote={onSelectNote}
             onCreateIssue={() =>
@@ -275,11 +306,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   }
 
   if (activeSpace.id === 'skills') {
+    const skillNotes = allNotes.filter(
+      (n) =>
+        n.type === 'skill' ||
+        n.topCategory === '08-Skills-技能沉淀' ||
+        n.topCategory === '03-Resources-知识资源'
+    );
     return (
       <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <SkillMatrixView
-            notes={scopedNotes}
+            notes={skillNotes}
             onSelectNote={onSelectNote}
             onCreateSkill={() =>
               onOpenCreateNote('08-Skills-技能沉淀', '_templates/09-技能沉淀与SOP手册.md')
@@ -537,7 +574,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         )}
 
-        {/* Den Den Mushi Quick Capture Box */}
+        {/* Quick Capture Box with explicit Title + Target Project Folder (NO silent auto-naming!) */}
         <form
           onSubmit={handleCapture}
           className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 shadow-sm focus-within:border-[var(--accent)] transition-colors space-y-2.5"
@@ -545,13 +582,13 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="text-[11px] font-semibold text-[var(--text-muted)] mr-1">
-                🐚 电话虫速记：
+                快速记录：
               </span>
               {[
-                { id: 'issue', label: '⚔️ 遇问题' },
-                { id: 'project', label: '🗺️ 新项目' },
-                { id: 'skill', label: '🍇 新技能' },
-                { id: 'fleeting', label: '💡 随手记' },
+                { id: 'issue', label: '⚔️ 问题复盘' },
+                { id: 'project', label: '🗺️ 立项项目' },
+                { id: 'todo', label: '☑️ 待办事项' },
+                { id: 'skill', label: '🍇 技能积累' },
               ].map((k) => (
                 <button
                   key={k.id}
@@ -567,12 +604,39 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 </button>
               ))}
             </div>
-            <span className="text-[11px] text-[var(--text-muted)]">Ctrl + Enter 快速写入本地 .md</span>
+            <select
+              value={quickFolder}
+              onChange={(e) => setQuickFolder(e.target.value)}
+              aria-label="归属项目或目录"
+              className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px] text-[var(--text-secondary)] focus:outline-none"
+            >
+              <option value="">默认归属目录</option>
+              {(overview?.folders || []).map((f) => (
+                <option key={f} value={f}>
+                  存到：{formatFolderDisplayName(f)}
+                </option>
+              ))}
+            </select>
           </div>
+
+          {captureKind !== 'todo' && (
+            <input
+              value={quickTitle}
+              onChange={(e) => setQuickTitle(e.target.value)}
+              placeholder={
+                captureKind === 'project'
+                  ? '输入项目标题（例如：华数数据采集）'
+                  : captureKind === 'issue'
+                    ? '输入问题标题（例如：采集接口超时排查）'
+                    : '输入技能标题（例如：Python 异步抓取规范）'
+              }
+              className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+            />
+          )}
 
           <div className="flex items-end gap-2">
             <textarea
-              rows={2}
+              rows={captureKind === 'todo' ? 1 : 2}
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
               onKeyDown={(e) => {
@@ -582,23 +646,23 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 }
               }}
               placeholder={
-                captureKind === 'issue'
-                  ? '描述遇到的报错或工作问题（第一行自动作为标题，自动建悬赏问题单）...'
-                  : captureKind === 'project'
-                    ? '输入新项目名称与核心目标...'
-                    : captureKind === 'skill'
-                      ? '记下一个刚掌握的命令、排障技巧或经验要点...'
-                      : '随手记下此刻的想法、需求或会议要点...'
+                captureKind === 'todo'
+                  ? '输入待办事项内容（按 Ctrl+Enter 或点右边按钮直接添加到清单）...'
+                  : captureKind === 'issue'
+                    ? '记录报错现象、排查思路或总结结论...'
+                    : captureKind === 'project'
+                      ? '填写项目目标与核心背景...'
+                      : '记下关键命令、操作步骤或经验要点...'
               }
               className="flex-1 resize-none bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none leading-relaxed"
             />
             <button
               type="submit"
-              disabled={!quickText.trim() || submitting}
+              disabled={(!quickText.trim() && !quickTitle.trim()) || submitting}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 hover:opacity-90 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{submitting ? '写入中...' : '记录'}</span>
+              <span>{submitting ? '写入中...' : captureKind === 'todo' ? '加待办' : '记录'}</span>
             </button>
           </div>
         </form>

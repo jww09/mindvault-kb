@@ -2,16 +2,20 @@ import React, { useMemo, useState } from 'react';
 import {
   CalendarClock,
   CheckCircle2,
+  CheckSquare,
   Columns3,
   ExternalLink,
+  FolderOpen,
   Hash,
   List,
   Plus,
   Sparkles,
+  Square,
   Swords,
   Upload,
 } from 'lucide-react';
-import type { IssueStatus, NoteSummary, WorkFileItem } from '../types';
+import type { IssueStatus, NoteSummary, TodoItem, WorkFileItem } from '../types';
+import { formatFolderDisplayName, isProjectFolder } from '../spaces';
 import { getFileVisual, formatFileSize } from './WorkFileViewer';
 import {
   DevilFruitIcon,
@@ -30,24 +34,39 @@ import {
 export const ProjectSpaceView: React.FC<{
   notes: NoteSummary[];
   allNotes: NoteSummary[];
+  folders?: string[];
   files?: WorkFileItem[];
+  todos?: TodoItem[];
   onSelectNote: (id: string) => void;
   onSelectFile?: (file: WorkFileItem) => void;
-  onUploadProjectFiles?: (files: FileList | File[]) => Promise<void>;
+  onOpenCreateNoteInFolder?: (folder: string) => void;
+  onUploadProjectFiles?: (files: FileList | File[], folder?: string) => Promise<void>;
   onCreateProject: () => void;
   onUpdateProjectStatus: (note: NoteSummary, nextStatus: string) => void;
 }> = ({
   notes,
   allNotes,
+  folders = [],
   files = [],
+  todos = [],
   onSelectNote,
   onSelectFile,
+  onOpenCreateNoteInFolder,
   onUploadProjectFiles,
   onCreateProject,
   onUpdateProjectStatus,
 }) => {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const uploadFolderRef = React.useRef<string>('01-Projects-当前项目');
+
+  const projectFolders = useMemo(() => {
+    const tops = new Set<string>();
+    for (const f of folders) {
+      if (isProjectFolder(f)) tops.add(f.split('/')[0]);
+    }
+    return Array.from(tops).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [folders]);
 
   const issueCountByProject = useMemo(() => {
     const map = new Map<string, { open: number; total: number }>();
@@ -196,13 +215,16 @@ export const ProjectSpaceView: React.FC<{
                 multiple
                 className="hidden"
                 onChange={(e) => {
-                  if (e.target.files?.length) void onUploadProjectFiles(e.target.files);
+                  if (e.target.files?.length) void onUploadProjectFiles(e.target.files, uploadFolderRef.current);
                   e.target.value = '';
                 }}
               />
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  uploadFolderRef.current = projectFolders[0] || '01-Projects-当前项目';
+                  fileInputRef.current?.click();
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-xs font-medium cursor-pointer"
                 title="上传 PDF / Word / 文本 / 脚本等项目文档"
               >
@@ -222,6 +244,67 @@ export const ProjectSpaceView: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Real Project Folders Hub (e.g. 华数数据采集, 实用新型, 航路项目) */}
+      {projectFolders.length > 0 && (
+        <div className="space-y-2.5">
+          <div className="text-xs font-bold text-[var(--text-secondary)]">
+            我的项目文件夹（一眼找到对应项目，直接记文档 / 上传 PDF / Word / 脚本）
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {projectFolders.map((pf) => {
+              const pNotes = allNotes.filter((n) => n.folder === pf || n.folder.startsWith(`${pf}/`));
+              const pFiles = files.filter((f) => f.folder === pf || f.folder.startsWith(`${pf}/`));
+              const pPending = todos.filter(
+                (t) => !t.done && (t.folder === pf || t.folder.startsWith(`${pf}/`))
+              ).length;
+              return (
+                <div
+                  key={pf}
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 hover:border-[var(--accent)] transition-all space-y-2.5 shadow-2xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FolderOpen className="w-4 h-4 shrink-0 text-[var(--ocean)]" />
+                      <span className="text-sm font-bold text-[var(--text-primary)] truncate">
+                        {formatFolderDisplayName(pf)}
+                      </span>
+                    </div>
+                    <span className="text-[10.5px] text-[var(--text-muted)] shrink-0">
+                      {pNotes.length} 篇 · {pFiles.length} 文件{pPending > 0 ? ` · ${pPending} 待办` : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5 text-[11px]">
+                    {onOpenCreateNoteInFolder && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCreateNoteInFolder(pf)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-medium hover:opacity-85 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>新建文档/复盘</span>
+                      </button>
+                    )}
+                    {onUploadProjectFiles && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          uploadFolderRef.current = pf;
+                          fileInputRef.current?.click();
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-[var(--text-secondary)] cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>传 PDF/Word/脚本</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {viewMode === 'board' ? (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -274,7 +357,7 @@ export const ProjectSpaceView: React.FC<{
         </div>
         {files.length === 0 ? (
           <div className="py-5 text-center text-xs text-[var(--text-muted)] border border-dashed border-[var(--border-strong)] rounded-xl">
-            暂无项目附件，点击右上角「上传文档/脚本」或直接把电脑文件拖到左侧「航路项目」目录即可归档。
+            暂无项目附件，点击右上角「上传文档/脚本」或直接把电脑文件拖到左侧任意项目文件夹即可归档。
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -299,6 +382,184 @@ export const ProjectSpaceView: React.FC<{
                 </button>
               );
             })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/* -------------------- Dedicated Todo Hub View (待办事项中心) -------------------- */
+export const TodoSpaceView: React.FC<{
+  todos: TodoItem[];
+  folders: string[];
+  onToggleTodo: (todo: TodoItem) => Promise<void>;
+  onAddTodo: (text: string, folder: string) => Promise<void>;
+  onSelectNote: (noteId: string) => void;
+}> = ({ todos, folders, onToggleTodo, onAddTodo, onSelectNote }) => {
+  const [newText, setNewText] = useState('');
+  const [targetFolder, setTargetFolder] = useState<string>(folders[0] || '01-Projects-当前项目');
+  const [statusFilter, setStatusFilter] = useState<'pending' | 'done' | 'all'>('pending');
+  const [folderFilter, setFolderFilter] = useState<string>('ALL');
+  const [submitting, setSubmitting] = useState(false);
+
+  const pendingCount = todos.filter((t) => !t.done).length;
+  const doneCount = todos.filter((t) => t.done).length;
+
+  const filtered = useMemo(() => {
+    return todos.filter((t) => {
+      if (statusFilter === 'pending' && t.done) return false;
+      if (statusFilter === 'done' && !t.done) return false;
+      if (folderFilter !== 'ALL' && t.folder !== folderFilter && !t.folder.startsWith(`${folderFilter}/`)) {
+        return false;
+      }
+      return true;
+    });
+  }, [todos, statusFilter, folderFilter]);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newText.trim();
+    if (!clean || submitting) return;
+    setSubmitting(true);
+    try {
+      await onAddTodo(clean, targetFolder);
+      setNewText('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <CharacterAvatar characterId="nami" size="lg" rounded="xl" className="op-portrait-tint" />
+          <div>
+            <h1 className="text-xl font-bold flex items-center gap-2">
+              <CheckSquare className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+              <span>工作待办事项</span>
+              <span className="text-xs font-normal text-[var(--text-muted)]">
+                ({pendingCount} 待完成 · {doneCount} 已完成)
+              </span>
+            </h1>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              自动汇总全库所有项目与复盘笔记里的 `- [ ]` 待办，点击勾选直接写回本地 `.md` 文件
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Quick Add Todo Form */}
+      <form
+        onSubmit={handleAdd}
+        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+      >
+        <input
+          value={newText}
+          onChange={(e) => setNewText(e.target.value)}
+          placeholder="写下要推进的工作待办，回车立即添加..."
+          className="flex-1 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs focus:outline-none focus:border-[var(--accent)]"
+        />
+        <select
+          value={targetFolder}
+          onChange={(e) => setTargetFolder(e.target.value)}
+          aria-label="所属项目"
+          className="px-2.5 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs focus:outline-none"
+        >
+          <option value="">根目录待办清单</option>
+          {folders.map((f) => (
+            <option key={f} value={f}>
+              归入：{formatFolderDisplayName(f)}
+            </option>
+          ))}
+        </select>
+        <button
+          type="submit"
+          disabled={!newText.trim() || submitting}
+          className="inline-flex items-center justify-center gap-1 px-4 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer shrink-0"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>添加待办</span>
+        </button>
+      </form>
+
+      {/* Filters */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex p-0.5 rounded-lg bg-[var(--bg-muted)] border border-[var(--border-subtle)]">
+          {[
+            { id: 'pending', label: `待完成 (${pendingCount})` },
+            { id: 'done', label: `已完成 (${doneCount})` },
+            { id: 'all', label: `全部 (${todos.length})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStatusFilter(tab.id as 'pending' | 'done' | 'all')}
+              className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                statusFilter === tab.id ? 'bg-[var(--bg-elevated)] font-medium shadow-2xs' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <select
+          value={folderFilter}
+          onChange={(e) => setFolderFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] focus:outline-none"
+        >
+          <option value="ALL">全部项目 / 目录</option>
+          {folders.map((f) => (
+            <option key={f} value={f}>
+              {formatFolderDisplayName(f)}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Todo List */}
+      <div className="space-y-2">
+        {filtered.map((todo) => (
+          <div
+            key={todo.id}
+            className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] transition-colors"
+          >
+            <button
+              type="button"
+              onClick={() => void onToggleTodo(todo)}
+              className="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+            >
+              {todo.done ? (
+                <CheckSquare className="w-4 h-4 mt-0.5 shrink-0 text-emerald-500" />
+              ) : (
+                <Square className="w-4 h-4 mt-0.5 shrink-0 text-[var(--text-muted)]" />
+              )}
+              <span
+                className={`text-sm leading-snug ${
+                  todo.done ? 'line-through text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
+                }`}
+              >
+                {todo.text}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectNote(todo.noteId)}
+              title="打开来源笔记"
+              className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-muted)] text-[var(--text-secondary)] hover:text-[var(--accent)] shrink-0 max-w-[180px] truncate cursor-pointer"
+            >
+              {todo.folder ? `${formatFolderDisplayName(todo.folder)} · ` : ''}
+              {todo.noteTitle}
+            </button>
+          </div>
+        ))}
+
+        {filtered.length === 0 && (
+          <div className="rounded-2xl border border-dashed border-[var(--border-strong)] py-12 text-center text-xs text-[var(--text-muted)]">
+            {statusFilter === 'pending' ? '当前没有待办事项，航路畅通！' : '暂无匹配记录'}
           </div>
         )}
       </div>

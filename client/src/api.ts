@@ -125,6 +125,18 @@ export const api = {
       body: JSON.stringify({ date }),
     }),
 
+  toggleTodo: (payload: { noteId: string; line: number; done?: boolean }) =>
+    requestJson<{ noteId: string; line: number; done: boolean }>('/api/todos/toggle', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  addTodo: (payload: { text: string; folder?: string; noteId?: string }) =>
+    requestJson<{ noteId: string; text: string }>('/api/todos/add', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   createFolder: (folderPath: string) =>
     requestJson<{ folder: string; folders: string[] }>('/api/folders', {
       method: 'POST',

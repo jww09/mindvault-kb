@@ -19,6 +19,7 @@ import type {
   WorkFileItem,
 } from '../types';
 import { api } from '../api';
+import { formatFolderDisplayName } from '../spaces';
 import { ONE_PIECE_CHARACTERS } from '../data/onePieceCharacters';
 import { CharacterAvatar } from './CharacterAvatar';
 
@@ -35,32 +36,61 @@ export const CreateNoteModal: React.FC<{
   const [title, setTitle] = useState('');
   const [folder, setFolder] = useState(defaultFolder);
   const [templateId, setTemplateId] = useState(defaultTemplateId || '');
+  const [createDedicatedFolder, setCreateDedicatedFolder] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  const isProjectTemplate =
+    templateId.includes('07-工作项目') || templateId.includes('03-项目规划');
 
   useEffect(() => {
     if (open) {
       setTitle('');
       setFolder(defaultFolder || folders[0] || '');
       setTemplateId(defaultTemplateId || '');
+      setCreateDedicatedFolder(
+        Boolean(defaultTemplateId?.includes('07-工作项目') || defaultTemplateId?.includes('03-项目规划'))
+      );
       setError('');
     }
   }, [open, defaultFolder, defaultTemplateId, folders]);
 
   if (!open) return null;
 
+  const headingLabel = isProjectTemplate
+    ? '立项新项目'
+    : templateId.includes('08-问题排障')
+      ? '记录问题复盘'
+      : templateId.includes('09-技能沉淀')
+        ? '沉淀新技能'
+        : '新建笔记 / 文档';
+
+  const titlePlaceholder = isProjectTemplate
+    ? '手动输入清晰的项目名称，如：华数数据采集'
+    : templateId.includes('08-问题排障')
+      ? '例如：数据库超时503排查复盘'
+      : templateId.includes('09-技能沉淀')
+        ? '例如：Nginx 反向代理排障 SOP'
+        : '请输入清晰的标题（不会自动乱命名）';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) {
-      setError('请输入笔记标题');
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      setError('请先输入一个清晰的名称，方便之后一眼找到');
       return;
     }
     setBusy(true);
     setError('');
     try {
+      let targetFolder = folder;
+      if (isProjectTemplate && createDedicatedFolder) {
+        const sub = await api.createFolder(cleanTitle);
+        targetFolder = sub.folder;
+      }
       const created = await api.createNote({
-        title: title.trim(),
-        folder,
+        title: cleanTitle,
+        folder: targetFolder,
         templateId: templateId || undefined,
       });
       onCreated(created);
@@ -80,7 +110,7 @@ export const CreateNoteModal: React.FC<{
         className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 shadow-2xl space-y-4"
       >
         <div className="flex items-center justify-between">
-          <h3 className="text-base font-semibold">新建笔记</h3>
+          <h3 className="text-base font-semibold">{headingLabel}</h3>
           <button type="button" onClick={onClose} className="p-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
@@ -88,40 +118,63 @@ export const CreateNoteModal: React.FC<{
 
         <div className="space-y-3 text-xs">
           <div>
-            <label className="block font-medium text-[var(--text-secondary)] mb-1">笔记标题</label>
+            <label className="block font-medium text-[var(--text-secondary)] mb-1">
+              {isProjectTemplate ? '项目名称（必填）' : '标题名称（必填）'}
+            </label>
             <input
               autoFocus
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="例如：系统思考学习笔记"
+              placeholder={titlePlaceholder}
               className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
 
-          <div>
-            <label className="block font-medium text-[var(--text-secondary)] mb-1">存放目录</label>
-            <select
-              value={folder}
-              onChange={(e) => setFolder(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
-            >
-              <option value="">根目录</option>
-              {folders.map((f) => (
-                <option key={f} value={f}>
-                  {f}
-                </option>
-              ))}
-            </select>
-          </div>
+          {isProjectTemplate && (
+            <label className="flex items-start gap-2 p-2.5 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/20 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={createDedicatedFolder}
+                onChange={(e) => setCreateDedicatedFolder(e.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span className="leading-relaxed text-[var(--text-primary)]">
+                同时创建同名独立项目文件夹（推荐！方便在该项目下直接保存 PDF、Word、脚本与子文档）
+              </span>
+            </label>
+          )}
+
+          {!(isProjectTemplate && createDedicatedFolder) && (
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">存放项目 / 目录</label>
+              <select
+                value={folder}
+                onChange={(e) => setFolder(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+              >
+                <option value="">根目录</option>
+                {folders.map((f) => (
+                  <option key={f} value={f}>
+                    {formatFolderDisplayName(f)}{f.includes('/') ? ` (${f})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div>
-            <label className="block font-medium text-[var(--text-secondary)] mb-1">选用模板（可选）</label>
+            <label className="block font-medium text-[var(--text-secondary)] mb-1">选用模板（不会覆盖你输入的标题）</label>
             <select
               value={templateId}
-              onChange={(e) => setTemplateId(e.target.value)}
+              onChange={(e) => {
+                setTemplateId(e.target.value);
+                if (e.target.value.includes('07-工作项目') || e.target.value.includes('03-项目规划')) {
+                  setCreateDedicatedFolder(true);
+                }
+              }}
               className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
             >
-              <option value="">空白标准笔记</option>
+              <option value="">空白标准文档</option>
               {templates.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}

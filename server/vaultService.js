@@ -383,6 +383,34 @@ export class VaultService {
       skillLevelCounts: { kenbun: 0, buso: 0, haoshoku: 0 },
       projectsList: [],
     };
+    const todos = [];
+    for (const fullNote of this.notes.values()) {
+      const lines = String(fullNote.body || '').split(/\r?\n/);
+      let inCode = false;
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (/^\s*```/.test(line)) {
+          inCode = !inCode;
+          continue;
+        }
+        if (inCode) continue;
+        const m = line.match(/^(\s*-\s*)\[([ xX])\]\s+(.+)$/);
+        if (m) {
+          todos.push({
+            id: `${fullNote.id}:${i}`,
+            noteId: fullNote.id,
+            noteTitle: fullNote.title,
+            folder: fullNote.folder,
+            project: fullNote.project || fullNote.folder.split('/')[0] || '',
+            line: i,
+            done: m[2].toLowerCase() === 'x',
+            text: m[3].trim(),
+            updated: fullNote.updated || fullNote.mtimeIso.slice(0, 10),
+          });
+        }
+      }
+    }
+    todos.sort((a, b) => Number(a.done) - Number(b.done) || b.updated.localeCompare(a.updated));
     const projectNameSet = new Set();
     let totalTasks = 0;
     let doneTasks = 0;
@@ -460,11 +488,13 @@ export class VaultService {
       folders: this.folders,
       notes,
       files,
+      todos,
       tags,
       templates: this.templates.map(({ id, name, title, type }) => ({ id, name, title, type })),
       stats: {
         totalNotes: notes.length,
         totalFiles: files.length,
+        pendingTodos: todos.filter((t) => !t.done).length,
         totalTags: tags.length,
         totalLinks,
         totalTasks,
@@ -1116,6 +1146,73 @@ export class VaultService {
     await fs.rename(absOld, absNew);
     await this.rebuildIndex();
     return { oldFolder: cleanOld, newFolder: newRel, folders: this.folders };
+  }
+
+  async toggleTodo(noteId, lineIndex, nextDone) {
+    const cleanId = toPosix(noteId);
+    const note = this.notes.get(cleanId);
+    if (!note) throw new Error('笔记不存在');
+    const lines = String(note.body || '').split(/\r?\n/);
+    const idx = Number(lineIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= lines.length) {
+      throw new Error('待办行号无效');
+    }
+    const line = lines[idx];
+    const m = line.match(/^(\s*-\s*)\[([ xX])\](\s+.*)$/);
+    if (!m) throw new Error('该行不是有效的待办事项');
+    const shouldCheck = typeof nextDone === 'boolean' ? nextDone : m[2].toLowerCase() !== 'x';
+    lines[idx] = `${m[1]}[${shouldCheck ? 'x' : ' '}]${m[3]}`;
+    await this.updateNote(cleanId, { body: lines.join('\n') });
+    return { noteId: cleanId, line: idx, done: shouldCheck };
+  }
+
+  async addTodo({ text, folder = '', noteId }) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) throw new Error('待办内容不能为空');
+
+    if (noteId && this.notes.has(toPosix(noteId))) {
+      const note = this.notes.get(toPosix(noteId));
+      const trimmed = String(note.body || '').trimEnd();
+      const nextBody = `${trimmed}\n- [ ] ${cleanText}\n`;
+      await this.updateNote(note.id, { body: nextBody });
+      return { noteId: note.id, text: cleanText };
+    }
+
+    const cleanFolder = toPosix(folder);
+    const targetId = cleanFolder ? `${cleanFolder}/待办清单.md` : '待办清单.md';
+    if (this.notes.has(targetId)) {
+      const note = this.notes.get(targetId);
+      const trimmed = String(note.body || '').trimEnd();
+      const nextBody = `${trimmed}\n- [ ] ${cleanText}\n`;
+      await this.updateNote(targetId, { body: nextBody });
+      return { noteId: targetId, text: cleanText };
+    }
+
+    const today = formatLocalDate();
+    const created = await this.createNote({
+      folder: cleanFolder,
+      title: '待办清单',
+      frontmatter: {
+        title: cleanFolder ? `${cleanFolder.split('/').pop()} 待办清单` : '工作待办清单',
+        type: 'todo',
+        status: 'growing',
+        tags: ['待办'],
+        created: today,
+        updated: today,
+      },
+      content: serializeNoteDocument(
+        {
+          title: cleanFolder ? `${cleanFolder.split('/').pop()} 待办清单` : '工作待办清单',
+          type: 'todo',
+          status: 'growing',
+          tags: ['待办'],
+          created: today,
+          updated: today,
+        },
+        `\n# ${cleanFolder ? `${cleanFolder.split('/').pop()} ` : '工作'}待办清单\n\n- [ ] ${cleanText}\n`
+      ),
+    });
+    return { noteId: created.id, text: cleanText };
   }
 
   async deleteFolder(folderPath, { force = false } = {}) {
