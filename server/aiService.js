@@ -42,7 +42,7 @@ function formatUpstreamError(status, errText, providerLabel = 'AI 接口') {
     return `${providerLabel}触发限流或配额不足 (429)：请稍后重试或检查账户额度。(${shortDetail})`;
   }
   if (status === 503) {
-    return `${providerLabel}当前高负载繁忙 (503)：该模型临时拥堵，建议切换其它模型（如 gemini-4-argon / gemini-3.8-flash）或稍后重试。(${shortDetail})`;
+    return `${providerLabel}当前高负载繁忙 (503)：该模型临时拥堵，建议切换其它模型（如 gemini-3.5-flash-lite / gemini-3.8-flash）或稍后重试。(${shortDetail})`;
   }
   return `${providerLabel}返回错误 (${status}): ${shortDetail}`;
 }

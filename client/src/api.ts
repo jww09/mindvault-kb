@@ -10,13 +10,23 @@ import type {
 } from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers || {}),
-    },
-    ...options,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers || {}),
+      },
+      ...options,
+    });
+  } catch (err) {
+    if (err instanceof TypeError && /failed to fetch/i.test(err.message)) {
+      throw new Error(
+        '无法连接到本地知识库服务（服务可能已停止）。请双击项目根目录的「一键启动知识库.bat」重新启动后再试。'
+      );
+    }
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `请求失败 (${res.status})`);
@@ -196,11 +206,21 @@ export const api = {
       onError?: (error: string) => void;
     }
   ) => {
-    const res = await fetch('/api/ai/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    let res: Response;
+    try {
+      res = await fetch('/api/ai/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if (err instanceof TypeError && /failed to fetch/i.test(err.message)) {
+        throw new Error(
+          '无法连接到本地知识库服务（服务可能已停止）。请双击项目根目录的「一键启动知识库.bat」重新启动后再试。'
+        );
+      }
+      throw err;
+    }
     if (!res.ok || !res.body) {
       throw new Error(`流式请求失败 (${res.status})`);
     }
