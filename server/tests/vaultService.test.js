@@ -591,3 +591,133 @@ test('Round-3 P1 & 5.2: toggleTodo preserves ~~~ fences/EOL/YAML and updateNote 
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-4 P0-1: restore into non-empty library without replaceAll is rejected and preserves C history', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  const { createApp } = await import('../app.js');
+  try {
+    const srcApp = await createApp({ vaultDir: srcDir, dataDir: srcData, clientDistDir: null, enableWatcher: false });
+    const noteA = await srcApp.vaultService.createNote({ folder: 'SRC', title: 'A', content: '---\ntitle: A\n---\n# A\n\nA_CONTENT\n' });
+    const noteB = await srcApp.vaultService.createNote({ folder: 'SRC', title: 'B', content: '---\ntitle: B\n---\n# B\n\nB_V1\n' });
+    await srcApp.vaultService.updateNote(noteB.id, { body: '# B\n\nB_V2\n' });
+    assert.ok(noteA.id && noteB.id);
+
+    const srcServer = await new Promise((r) => { const s = srcApp.app.listen(0, '127.0.0.1', () => r(s)); });
+    let zipBuf;
+    try {
+      const res = await fetch(`http://127.0.0.1:${srcServer.address().port}/api/export/full-backup`);
+      assert.equal(res.status, 200);
+      zipBuf = Buffer.from(await res.arrayBuffer());
+    } finally {
+      await new Promise((r) => srcServer.close(r));
+    }
+
+    const dstApp = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+    const noteC = await dstApp.vaultService.createNote({ folder: 'DST', title: 'C', content: '---\ntitle: C\n---\n# C\n\nC_V1\n' });
+    await dstApp.vaultService.updateNote(noteC.id, { body: '# C\n\nC_V2\n' });
+    assert.equal((await dstApp.vaultService.listNoteHistory(noteC.id)).length, 1);
+
+    const dstServer = await new Promise((r) => { const s = dstApp.app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const form = new FormData();
+      form.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      const restoreRes = await fetch(`http://127.0.0.1:${dstServer.address().port}/api/backup/restore`, { method: 'POST', body: form });
+      assert.equal(restoreRes.status, 409, 'Restoring into non-empty target without replaceAll must be rejected with 409');
+      // C note AND C history MUST remain intact!
+      assert.equal((await dstApp.vaultService.listNoteHistory(noteC.id)).length, 1, 'C history must stay linked');
+      const snapC = await dstApp.vaultService.getNoteHistoryContent(noteC.id, (await dstApp.vaultService.listNoteHistory(noteC.id))[0].versionId);
+      assert.match(snapC.content, /C_V1/);
+      assert.equal(dstApp.vaultService.getNote('SRC/A.md'), null, 'A must not be written on rejected restore');
+    } finally {
+      await new Promise((r) => dstServer.close(r));
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-4 P0-2: updateNote validates against live disk even when memory index is stale and refuses deleted file', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir, { dataDir });
+    const noteA = await vault.createNote({ folder: 'P02', title: 'A', content: '---\ntitle: A\n---\n# A\n\ninitial\n' });
+    const h0 = noteA.rawHash;
+    const absA = path.join(dir, 'P02', 'A.md');
+
+    // External edit WITHOUT calling rebuildIndex()!
+    await fs.writeFile(absA, '---\ntitle: A\n---\n# A\n\nexternal\n', 'utf8');
+    await assert.rejects(
+      () => vault.updateNote(noteA.id, { rawContent: '---\ntitle: A\n---\n# A\n\nweb\n', expectedHash: h0 }),
+      (err) => err.conflict === true && /external/.test(err.diskNote?.rawContent || '')
+    );
+    assert.match(await fs.readFile(absA, 'utf8'), /external/, 'Disk external content must NOT be overwritten');
+
+    // External delete WITHOUT rebuildIndex() must NOT silently recreate A.md
+    await fs.unlink(absA);
+    await assert.rejects(
+      () => vault.updateNote(noteA.id, { rawContent: '---\ntitle: A\n---\n# A\n\nrecreate\n', expectedHash: h0 }),
+      /不存在|外部删除/
+    );
+    await assert.rejects(() => fs.access(absA), /ENOENT/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-4 P0-3: concurrent saves with same expectedHash succeed exactly once and preserve both notes history index', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir, { dataDir });
+    const noteT = await vault.createNote({ folder: 'P03', title: 'T', content: '---\ntitle: T\n---\n# T\n\nfirst\n' });
+    const h0 = noteT.rawHash;
+
+    const results = await Promise.allSettled(
+      ['one', 'two'].map((val) =>
+        vault.updateNote(noteT.id, {
+          rawContent: `---\ntitle: T\n---\n# T\n\n${val}\n`,
+          expectedHash: h0,
+        })
+      )
+    );
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'Exactly one concurrent save with same expectedHash must succeed');
+    assert.equal(rejected.length, 1, 'The other concurrent save must be rejected as conflict');
+    assert.equal(rejected[0].reason?.conflict, true);
+
+    const diskFinal = await fs.readFile(path.join(dir, 'P03', 'T.md'), 'utf8');
+    assert.equal(diskFinal, fulfilled[0].value.rawContent, 'Disk content must match winning response');
+    const histT = await vault.listNoteHistory(noteT.id);
+    assert.equal(histT.length, 1, 'History must record the replaced first version');
+    assert.match((await vault.getNoteHistoryContent(noteT.id, histT[0].versionId)).content, /first/);
+
+    // Concurrent saves on TWO different notes must not lose entries in shared _index.json
+    const n1 = await vault.createNote({ folder: 'P03', title: 'N1', content: '---\ntitle: N1\n---\n# N1\n\nv1\n' });
+    const n2 = await vault.createNote({ folder: 'P03', title: 'N2', content: '---\ntitle: N2\n---\n# N2\n\nv1\n' });
+    await Promise.all([
+      vault.updateNote(n1.id, { body: '# N1\n\nv2\n', expectedHash: n1.rawHash }),
+      vault.updateNote(n2.id, { body: '# N2\n\nv2\n', expectedHash: n2.rawHash }),
+    ]);
+    assert.equal((await vault.listNoteHistory(n1.id)).length, 1);
+    assert.equal((await vault.listNoteHistory(n2.id)).length, 1);
+
+    // Restart check: history ownership persists cleanly
+    const restarted = new VaultService(dir, { dataDir });
+    await restarted.rebuildIndex();
+    assert.equal((await restarted.listNoteHistory(noteT.id)).length, 1);
+    assert.equal((await restarted.listNoteHistory(n1.id)).length, 1);
+    assert.equal((await restarted.listNoteHistory(n2.id)).length, 1);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

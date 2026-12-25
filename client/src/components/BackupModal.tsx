@@ -14,6 +14,13 @@ interface BackupInspectResult {
   hasSettings: boolean;
   conflictsCount: number;
   conflictsSample: string[];
+  targetNonEmpty?: boolean;
+  targetSummary?: {
+    existingNotes: number;
+    existingFiles: number;
+    existingHistoryFiles: number;
+    hasUserSettings: boolean;
+  };
   checksumErrors: string[];
 }
 
@@ -192,8 +199,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
                   校验失败文件：{inspectResult.checksumErrors.join('、')}
                 </div>
               )}
-              {inspectResult.conflictsCount > 0 && (
-                <label className="flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-500/8 border border-amber-500/30 rounded-lg p-2 cursor-pointer">
+              {inspectResult.targetNonEmpty && (
+                <label className="flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-500/8 border border-amber-500/30 rounded-lg p-2.5 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={overwrite}
@@ -201,7 +208,10 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
                     className="mt-0.5 accent-amber-600"
                   />
                   <span>
-                    目标库已有 {inspectResult.conflictsCount} 个同名文件（示例：{inspectResult.conflictsSample.slice(0, 4).join('、')}）。我确认覆盖恢复（系统会先自动留存原库安全副本）。
+                    <strong>当前目标库非空</strong>（已有 {inspectResult.targetSummary?.existingNotes ?? 0} 篇笔记、{inspectResult.targetSummary?.existingFiles ?? 0} 个附件、{inspectResult.targetSummary?.existingHistoryFiles ?? 0} 项历史记录
+                    {inspectResult.conflictsCount > 0 ? `，其中 ${inspectResult.conflictsCount} 个路径同名` : '；即便没有同名文件，普通恢复也会拒绝写入以防覆盖现有历史索引'}）。
+                    <br />
+                    推荐恢复到新的空库。若确需<strong>清空并完整替换当前库</strong>（系统会先自动备份原库 vault / history / settings），请勾选此项。
                   </span>
                 </label>
               )}
@@ -218,11 +228,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
                 </button>
                 <button
                   type="button"
-                  disabled={!inspectResult.valid || busy || (inspectResult.conflictsCount > 0 && !overwrite)}
+                  disabled={!inspectResult.valid || busy || (Boolean(inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0) && !overwrite)}
                   onClick={() => void handleRestore()}
                   className="px-3.5 py-1 rounded-lg bg-[var(--accent)] text-white font-semibold disabled:opacity-40 cursor-pointer"
                 >
-                  {busy ? '恢复中...' : '确认恢复备份'}
+                  {busy ? '恢复中...' : inspectResult.targetNonEmpty ? '清空并完整替换' : '确认恢复备份'}
                 </button>
               </div>
             </div>

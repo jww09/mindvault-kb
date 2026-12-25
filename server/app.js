@@ -4,7 +4,9 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import multer from 'multer';
 import archiver from 'archiver';
 import mammoth from 'mammoth';
@@ -181,18 +183,25 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Update note (supports optional expectedHash for external-edit conflict detection)
+  // Update note (supports live disk expectedHash conflict detection & explicit forceOverwrite)
   app.put('/api/notes', async (req, res, next) => {
     try {
-      const { id, rawContent, frontmatter, body, expectedHash } = req.body || {};
+      const { id, rawContent, frontmatter, body, expectedHash, forceOverwrite } = req.body || {};
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const note = await vaultService.updateNote(id, { rawContent, frontmatter, body, expectedHash });
+      const note = await vaultService.updateNote(id, {
+        rawContent,
+        frontmatter,
+        body,
+        expectedHash,
+        forceOverwrite: Boolean(forceOverwrite),
+      });
       res.json(note);
     } catch (err) {
       if (err?.conflict) {
-        return res.status(409).json({
+        return res.status(err.status || 409).json({
           error: err.message,
           conflict: true,
+          deletedExternally: Boolean(err.deletedExternally),
           diskHash: err.diskHash,
           diskNote: err.diskNote,
         });
@@ -770,27 +779,65 @@ export async function createApp(options = {}) {
     return out;
   }
 
-  function extractZipBufferToDir(zipBuffer, outDir) {
+  async function inspectTargetLibraryState() {
+    const vaultFiles = await walkFilesForBackup(vaultDir, new Set(['.trash', 'node_modules', '_templates']));
+    const existingNotes = vaultFiles.filter((f) => f.rel.toLowerCase().endsWith('.md')).length;
+    const existingFiles = vaultFiles.filter((f) => !f.rel.toLowerCase().endsWith('.md')).length;
+    const historyDir = path.join(dataDir, 'history');
+    const historyFiles = await walkFilesForBackup(historyDir);
+    const hasUserSettings = existsSync(path.join(dataDir, 'settings.json'));
+    return {
+      existingNotes,
+      existingFiles,
+      existingHistoryFiles: historyFiles.length,
+      hasUserSettings,
+      targetNonEmpty: existingNotes > 0 || existingFiles > 0 || historyFiles.length > 0,
+    };
+  }
+
+  async function extractZipBufferToDir(zipBuffer, outDir) {
     const tmpZip = path.join(os.tmpdir(), `kb-bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.zip`);
-    return fs.writeFile(tmpZip, zipBuffer).then(async () => {
-      try {
-        if (process.platform === 'win32') {
-          const safeZip = tmpZip.replace(/'/g, "''");
-          const safeOut = outDir.replace(/'/g, "''");
-          execFileSync(
-            'powershell.exe',
-            ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${safeZip}' -DestinationPath '${safeOut}' -Force`],
-            { stdio: 'pipe' }
-          );
-        } else {
-          execFileSync('unzip', ['-o', '-q', tmpZip, '-d', outDir], { stdio: 'pipe' });
-        }
-      } catch (err) {
-        throw new Error(`备份 ZIP 文件已损坏或无法解压: ${err.message}`);
-      } finally {
-        await fs.unlink(tmpZip).catch(() => {});
+    try {
+      await fs.writeFile(tmpZip, zipBuffer);
+    } catch (err) {
+      const code = err?.code === 'ENOSPC' ? 'disk_full' : err?.code === 'EACCES' ? 'permission' : 'io_error';
+      const e = new Error(`临时文件写入失败（${code}）: ${err.message}`);
+      e.errorCode = code;
+      throw e;
+    }
+    try {
+      if (process.platform === 'win32') {
+        const safeZip = tmpZip.replace(/'/g, "''");
+        const safeOut = outDir.replace(/'/g, "''");
+        // Child-only PSModulePath fallback without mutating global environment
+        const psCmd = `Import-Module Microsoft.PowerShell.Archive -ErrorAction Stop; Expand-Archive -LiteralPath '${safeZip}' -DestinationPath '${safeOut}' -Force`;
+        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psCmd], {
+          windowsHide: true,
+          timeout: 60_000,
+        });
+      } else {
+        await execFileAsync('unzip', ['-o', '-q', tmpZip, '-d', outDir], { timeout: 60_000 });
       }
-    });
+    } catch (err) {
+      const rawMsg = `${err?.stderr || ''} ${err?.message || ''}`;
+      let errorCode = 'zip_corrupt';
+      let friendly = '备份 ZIP 文件已损坏或无法解压';
+      if (/Microsoft\.PowerShell\.Archive|was not loaded|not recognized as the name/i.test(rawMsg)) {
+        errorCode = 'unzip_unavailable';
+        friendly = '当前系统解压组件（Microsoft.PowerShell.Archive / unzip）不可用，请在完整 PowerShell 环境下重试或手动解压到空目录';
+      } else if (/ENOSPC|no space|磁盘空间/i.test(rawMsg)) {
+        errorCode = 'disk_full';
+        friendly = '磁盘空间不足，无法解压备份包';
+      } else if (/EACCES|Access is denied|拒绝访问/i.test(rawMsg)) {
+        errorCode = 'permission';
+        friendly = '目录无写入权限，无法解压备份包';
+      }
+      const wrapped = new Error(`${friendly}（${errorCode}）`);
+      wrapped.errorCode = errorCode;
+      throw wrapped;
+    } finally {
+      await fs.unlink(tmpZip).catch(() => {});
+    }
   }
 
   async function validateExtractedBackup(extractDir) {
@@ -934,7 +981,10 @@ export async function createApp(options = {}) {
     const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-inspect-'));
     try {
       await extractZipBufferToDir(req.file.buffer, extractDir);
-      const report = await validateExtractedBackup(extractDir);
+      const [report, targetState] = await Promise.all([
+        validateExtractedBackup(extractDir),
+        inspectTargetLibraryState(),
+      ]);
       res.json({
         valid: report.valid,
         formatVersion: report.manifest.formatVersion,
@@ -947,10 +997,12 @@ export async function createApp(options = {}) {
         hasSettings: report.hasSettings,
         conflictsCount: report.conflicts.length,
         conflictsSample: report.conflicts.slice(0, 12),
+        targetNonEmpty: targetState.targetNonEmpty,
+        targetSummary: targetState,
         checksumErrors: report.checksumErrors,
       });
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: err.message, errorCode: err.errorCode || 'invalid_backup' });
     } finally {
       await fs.rm(extractDir, { recursive: true, force: true });
     }
@@ -960,62 +1012,140 @@ export async function createApp(options = {}) {
     if (!req.file?.buffer) {
       return res.status(400).json({ error: '请选择备份 ZIP 文件' });
     }
-    const allowOverwrite = req.body?.overwrite === 'true' || req.body?.overwrite === true;
+    // P0-1: Ordinary restore NEVER mutates or clobbers a non-empty library's history index!
+    // Full replacement requires explicit `replaceAll: true`.
+    const replaceAll = req.body?.replaceAll === 'true' || req.body?.replaceAll === true;
     const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-restore-'));
+    let safetyBackupDir = null;
     try {
       await extractZipBufferToDir(req.file.buffer, extractDir);
-      const report = await validateExtractedBackup(extractDir);
+      const [report, targetState] = await Promise.all([
+        validateExtractedBackup(extractDir),
+        inspectTargetLibraryState(),
+      ]);
       if (!report.valid) {
         return res.status(400).json({
           error: `备份校验失败（${report.checksumErrors.length} 个文件校验不通过），未修改当前知识库`,
+          errorCode: 'checksum_mismatch',
           checksumErrors: report.checksumErrors,
         });
       }
-      if (report.conflicts.length > 0 && !allowOverwrite) {
+      if ((targetState.targetNonEmpty || report.conflicts.length > 0) && !replaceAll) {
         return res.status(409).json({
-          error: `目标库已存在 ${report.conflicts.length} 个同名文件，默认拒绝覆盖（请恢复到空目录或显式勾选覆盖）`,
+          error:
+            `目标库非空（现有 ${targetState.existingNotes} 篇笔记、${targetState.existingFiles} 个附件、${targetState.existingHistoryFiles} 项历史记录）。` +
+            `为避免覆盖现有历史索引，普通恢复已拒绝写入；请恢复到新空库，或显式选择「清空并完整替换」。`,
+          errorCode: 'target_non_empty',
+          targetNonEmpty: true,
+          targetSummary: targetState,
           conflictsCount: report.conflicts.length,
           conflictsSample: report.conflicts.slice(0, 12),
         });
       }
 
-      // Safety snapshot before overwriting an existing vault
-      let safetyBackupDir = null;
-      if (allowOverwrite && report.conflicts.length > 0) {
-        safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
-        await fs.mkdir(safetyBackupDir, { recursive: true });
-        await fs.cp(vaultDir, path.join(safetyBackupDir, 'vault'), { recursive: true });
-        if (existsSync(path.join(dataDir, 'history'))) {
-          await fs.cp(path.join(dataDir, 'history'), path.join(safetyBackupDir, 'history'), { recursive: true });
+      if (vaultService.restoreInProgress) {
+        return res.status(409).json({ error: '另一个恢复任务正在执行中，请稍候' });
+      }
+      vaultService.restoreInProgress = true;
+      try {
+        // Verifiable safety snapshot before ANY write to a non-empty target (vault + history + settings)
+        if (targetState.targetNonEmpty || targetState.hasUserSettings) {
+          safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
+          await fs.mkdir(safetyBackupDir, { recursive: true });
+          const srcVaultList = await walkFilesForBackup(vaultDir, new Set(['node_modules']));
+          await fs.cp(vaultDir, path.join(safetyBackupDir, 'vault'), { recursive: true });
+          const snapVaultList = await walkFilesForBackup(path.join(safetyBackupDir, 'vault'), new Set(['node_modules']));
+          if (snapVaultList.length < srcVaultList.length) {
+            throw new Error('安全快照校验失败（vault 文件数不一致），已中止恢复');
+          }
+          const liveHistDir = path.join(dataDir, 'history');
+          if (existsSync(liveHistDir)) {
+            const srcHistList = await walkFilesForBackup(liveHistDir);
+            await fs.cp(liveHistDir, path.join(safetyBackupDir, 'history'), { recursive: true });
+            const snapHistList = await walkFilesForBackup(path.join(safetyBackupDir, 'history'));
+            if (snapHistList.length < srcHistList.length) {
+              throw new Error('安全快照校验失败（history 文件数不一致），已中止恢复');
+            }
+          }
+          const liveSettingsFile = path.join(dataDir, 'settings.json');
+          if (existsSync(liveSettingsFile)) {
+            await fs.copyFile(liveSettingsFile, path.join(safetyBackupDir, 'settings.json'));
+          }
         }
-      }
 
-      // Copy verified vault files
-      vaultService.markInternalWrite();
-      const extractedVault = path.join(extractDir, 'vault');
-      if (existsSync(extractedVault)) {
-        await fs.cp(extractedVault, vaultDir, { recursive: true, force: allowOverwrite });
+        // Apply restore with automatic rollback on any mid-operation failure
+        vaultService.markInternalWrite();
+        try {
+          const extractedVault = path.join(extractDir, 'vault');
+          if (replaceAll) {
+            // Clear user files (keep .trash untouched only inside safety snapshot) before placing backup vault
+            const curEntries = await fs.readdir(vaultDir);
+            for (const name of curEntries) {
+              if (name === 'node_modules') continue;
+              await fs.rm(path.join(vaultDir, name), { recursive: true, force: true });
+            }
+          }
+          if (existsSync(extractedVault)) {
+            await fs.cp(extractedVault, vaultDir, { recursive: true, force: true });
+          }
+
+          const targetHistDir = path.join(dataDir, 'history');
+          if (replaceAll && existsSync(targetHistDir)) {
+            await fs.rm(targetHistDir, { recursive: true, force: true });
+          }
+          const extractedHistory = path.join(extractDir, 'history');
+          if (existsSync(extractedHistory)) {
+            await fs.cp(extractedHistory, targetHistDir, { recursive: true, force: true });
+          }
+
+          if (report.portableSettings) {
+            await settingsStore.saveSettings(report.portableSettings);
+          }
+          await vaultService.rebuildIndex();
+        } catch (applyErr) {
+          // Automatic rollback from safety snapshot!
+          if (safetyBackupDir && existsSync(safetyBackupDir)) {
+            const snapVault = path.join(safetyBackupDir, 'vault');
+            if (existsSync(snapVault)) {
+              const curEntries = await fs.readdir(vaultDir);
+              for (const name of curEntries) {
+                if (name === 'node_modules') continue;
+                await fs.rm(path.join(vaultDir, name), { recursive: true, force: true });
+              }
+              await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
+            }
+            const snapHist = path.join(safetyBackupDir, 'history');
+            const targetHistDir = path.join(dataDir, 'history');
+            await fs.rm(targetHistDir, { recursive: true, force: true });
+            if (existsSync(snapHist)) {
+              await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
+            }
+            const snapSettings = path.join(safetyBackupDir, 'settings.json');
+            if (existsSync(snapSettings)) {
+              await fs.copyFile(snapSettings, path.join(dataDir, 'settings.json'));
+            }
+            await vaultService.rebuildIndex().catch(() => {});
+          }
+          throw new Error(`恢复中断，已尝试从安全快照回滚（快照路径：${safetyBackupDir || '无'}）: ${applyErr.message}`);
+        }
+
+        res.json({
+          ok: true,
+          noteCount: report.noteCount,
+          fileCount: report.fileCount,
+          historyCount: report.historyCount,
+          restoredSettings: report.hasSettings,
+          safetyBackupDir,
+        });
+      } finally {
+        vaultService.restoreInProgress = false;
       }
-      // Copy verified history files
-      const extractedHistory = path.join(extractDir, 'history');
-      if (existsSync(extractedHistory)) {
-        await fs.cp(extractedHistory, path.join(dataDir, 'history'), { recursive: true, force: true });
-      }
-      // Merge portable non-secret settings (NEVER overwrites current ai.apiKey)
-      if (report.portableSettings) {
-        await settingsStore.saveSettings(report.portableSettings);
-      }
-      await vaultService.rebuildIndex();
-      res.json({
-        ok: true,
-        noteCount: report.noteCount,
-        fileCount: report.fileCount,
-        historyCount: report.historyCount,
-        restoredSettings: report.hasSettings,
+    } catch (err) {
+      res.status(400).json({
+        error: err.message,
+        errorCode: err.errorCode || 'restore_failed',
         safetyBackupDir,
       });
-    } catch (err) {
-      res.status(400).json({ error: err.message });
     } finally {
       await fs.rm(extractDir, { recursive: true, force: true });
     }

@@ -164,8 +164,14 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const [historyItems, setHistoryItems] = useState<NoteHistoryItem[]>([]);
   const [historyPreview, setHistoryPreview] = useState<{ versionId: string; content: string } | null>(null);
   const [conflictState, setConflictState] = useState<{ diskNote: NoteDetail; diskHash: string } | null>(null);
+  const [deletedExternally, setDeletedExternally] = useState(false);
+  const [draftStorageWarn, setDraftStorageWarn] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
-  const [pendingRecoveredDraft, setPendingRecoveredDraft] = useState<{ body: string; savedAt: string } | null>(null);
+  const [pendingRecoveredDraft, setPendingRecoveredDraft] = useState<{
+    body: string;
+    savedAt: string;
+    baseMismatch: boolean;
+  } | null>(null);
 
   const editorScrollRef = useRef<HTMLElement | null>(null);
   const previewScrollRef = useRef<HTMLDivElement | null>(null);
@@ -204,7 +210,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         const unsavedBody = bodyDraftRef.current;
         const rev = revByNoteRef.current.get(prevId) || 1;
         const baseHash = loadedHashRef.current.get(prevId);
-        savePersistedDraft(vaultKeyRef.current, prevId, { body: unsavedBody, baseHash, rev });
+        const saveDraftRes = savePersistedDraft(vaultKeyRef.current, prevId, { body: unsavedBody, baseHash, rev });
+        if (!saveDraftRes.ok) {
+          onToast('浏览器本地草稿存储失败（空间不足或已禁用），请尽快复制正文备份');
+        }
         void api
           .updateNote({ id: prevId, body: unsavedBody, expectedHash: baseHash })
           .then((updated) => {
@@ -229,10 +238,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   useEffect(() => {
     if (note.rawHash) loadedHashRef.current.set(note.id, note.rawHash);
     setConflictState(null);
+    setDeletedExternally(false);
+    setDraftStorageWarn(null);
     setShowConflictDiff(false);
     const persisted = loadPersistedDraft(vaultKey, note.id);
     if (persisted && persisted.body !== note.body) {
-      setPendingRecoveredDraft({ body: persisted.body, savedAt: persisted.savedAt });
+      const baseMismatch = Boolean(persisted.baseHash && note.rawHash && persisted.baseHash !== note.rawHash);
+      setPendingRecoveredDraft({ body: persisted.body, savedAt: persisted.savedAt, baseMismatch });
     } else {
       if (persisted) forceClearPersistedDraft(vaultKey, note.id);
       setPendingRecoveredDraft(null);
@@ -261,7 +273,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const persistBody = async (
     nextBody: string,
     fmPatch?: Record<string, unknown>,
-    opts?: { forceOverwrite?: boolean }
+    opts?: { forceOverwrite?: boolean; overrideExpectedHash?: string; rawContentOverride?: string }
   ) => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
@@ -270,19 +282,30 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     const target = latestNoteRef.current;
     const targetId = target.id;
     const myRev = revByNoteRef.current.get(targetId) || bumpNoteRev(targetId);
-    const expectedHash = opts?.forceOverwrite ? undefined : loadedHashRef.current.get(targetId);
+    // Always send expectedHash (even on user-confirmed overwrite, verify disk hasn't changed AGAIN since review!)
+    const expectedHash = opts?.overrideExpectedHash ?? loadedHashRef.current.get(targetId);
 
     setSaveState('saving');
     try {
-      const updated = await api.updateNote({
-        id: targetId,
-        frontmatter: {
-          ...target.frontmatter,
-          ...(fmPatch || {}),
-        },
-        body: nextBody,
-        expectedHash,
-      });
+      const payload =
+        typeof opts?.rawContentOverride === 'string'
+          ? {
+              id: targetId,
+              rawContent: opts.rawContentOverride,
+              expectedHash,
+              forceOverwrite: Boolean(opts?.forceOverwrite),
+            }
+          : {
+              id: targetId,
+              frontmatter: {
+                ...target.frontmatter,
+                ...(fmPatch || {}),
+              },
+              body: nextBody,
+              expectedHash,
+              forceOverwrite: Boolean(opts?.forceOverwrite),
+            };
+      const updated = await api.updateNote(payload);
       if (updated.rawHash) loadedHashRef.current.set(targetId, updated.rawHash);
       clearPersistedDraftIfRev(vaultKeyRef.current, targetId, myRev);
       if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
@@ -291,18 +314,31 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       const currentRev = revByNoteRef.current.get(targetId) || 0;
       if (latestNoteRef.current.id === targetId && myRev >= currentRev) {
         setConflictState(null);
+        setDeletedExternally(false);
         setShowConflictDiff(false);
         setPendingRecoveredDraft(null);
         setSaveState('saved');
       }
     } catch (err) {
-      savePersistedDraft(vaultKeyRef.current, targetId, {
+      const ds = savePersistedDraft(vaultKeyRef.current, targetId, {
         body: nextBody,
         baseHash: loadedHashRef.current.get(targetId),
         rev: myRev,
       });
+      if (!ds.ok && latestNoteRef.current.id === targetId) {
+        setDraftStorageWarn(
+          ds.reason === 'quota'
+            ? '浏览器本地存储空间已满，未保存草稿未能持久化！'
+            : '浏览器已禁用本地存储，刷新页面将丢失当前草稿！'
+        );
+      }
       if (latestNoteRef.current.id === targetId) {
         setSaveState('dirty');
+      }
+      if (err instanceof ApiError && err.deletedExternally) {
+        if (latestNoteRef.current.id === targetId) setDeletedExternally(true);
+        onToast('原文件已被外部删除或移动，未重建原路径（可点击「另存为新笔记」）');
+        return;
       }
       if (err instanceof ApiError && err.conflict && err.diskNote) {
         if (latestNoteRef.current.id === targetId) {
@@ -311,7 +347,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         onToast('检测到外部修改冲突，已保留双方内容（请处理顶部冲突提示）');
         return;
       }
-      onToast(err instanceof Error ? err.message : '保存失败，本地草稿已保留');
+      onToast(err instanceof Error ? err.message : '保存失败，请确认草稿状态');
     }
   };
 
@@ -320,11 +356,20 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     const rev = bumpNoteRev(id);
     setBodyDraft(next);
     setSaveState('dirty');
-    savePersistedDraft(vaultKeyRef.current, id, {
+    const ds = savePersistedDraft(vaultKeyRef.current, id, {
       body: next,
       baseHash: loadedHashRef.current.get(id),
       rev,
     });
+    if (!ds.ok) {
+      setDraftStorageWarn(
+        ds.reason === 'quota'
+          ? '浏览器本地存储空间已满，未保存草稿未能持久化！'
+          : '浏览器已禁用本地存储，刷新页面可能丢失草稿！'
+      );
+    } else if (draftStorageWarn) {
+      setDraftStorageWarn(null);
+    }
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       void persistBody(next);
@@ -332,12 +377,21 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   };
 
   const handleSurgicalTaskToggle = (idx: number) => {
-    const patched = toggleTaskLineInMarkdown(bodyDraftRef.current, idx);
-    if (patched === null) return;
-    const id = latestNoteRef.current.id;
-    bumpNoteRev(id);
-    setBodyDraft(patched);
-    void persistBody(patched);
+    const target = latestNoteRef.current;
+    // Patch rawContent directly when possible so original YAML (no unwanted `updated:`), EOL, and `~~~` stay untouched!
+    const raw = target.rawContent || '';
+    const fmMatch = raw.match(/^(---\r?\n[\s\S]*?\r?\n---\r?\n)/);
+    const fmPrefix = fmMatch ? fmMatch[1] : '';
+    const bodyForPatch = saveStateRef.current === 'saved' && fmMatch ? raw.slice(fmPrefix.length) : bodyDraftRef.current;
+    const patchedBody = toggleTaskLineInMarkdown(bodyForPatch, idx);
+    if (patchedBody === null) return;
+    bumpNoteRev(target.id);
+    setBodyDraft(patchedBody);
+    if (saveStateRef.current === 'saved') {
+      void persistBody(patchedBody, undefined, { rawContentOverride: `${fmPrefix}${patchedBody}` });
+    } else {
+      void persistBody(patchedBody);
+    }
   };
 
   useEffect(() => {
@@ -1189,11 +1243,68 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         </div>
       </header>
 
+      {/* Draft Persistence Failure Warning (P1) */}
+      {draftStorageWarn && (
+        <div className="px-4 py-2 border-b border-orange-500/40 bg-orange-500/10 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <span className="font-medium text-orange-800 dark:text-orange-300">{draftStorageWarn}</span>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard
+                ?.writeText(bodyDraft)
+                .then(() => onToast('已复制当前正文到剪贴板'))
+                .catch(() => onToast('请手动全选复制当前正文'));
+            }}
+            className="px-2.5 py-0.5 rounded-lg bg-orange-600 text-white font-semibold cursor-pointer"
+          >
+            复制当前草稿
+          </button>
+        </div>
+      )}
+
+      {/* External Delete / Move Banner (P0-2) */}
+      {deletedExternally && (
+        <div className="px-4 py-2 border-b border-rose-500/40 bg-rose-500/10 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <span className="font-semibold text-rose-700 dark:text-rose-300">
+            原文件已被外部删除或移动，系统未静默重建原路径。
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const created = await api.createNote({
+                      folder: note.folder,
+                      title: `${note.title}-恢复草稿`,
+                      frontmatter: { ...note.frontmatter, title: `${note.title}-恢复草稿` },
+                    });
+                    await api.updateNote({ id: created.id, body: bodyDraft });
+                    forceClearPersistedDraft(vaultKey, note.id);
+                    setDeletedExternally(false);
+                    onNoteUpdated(created);
+                    onToast(`已另存为新笔记：${created.title}`);
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : '另存新笔记失败');
+                  }
+                })();
+              }}
+              className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+            >
+              另存为新笔记
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Persistent Draft Recovery Banner (5.1) */}
       {pendingRecoveredDraft && !conflictState && (
         <div className="px-4 py-2 border-b border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <span className="text-amber-800 dark:text-amber-300">
-            检测到此笔记存在未保存成功的本地草稿（{pendingRecoveredDraft.savedAt.slice(0, 19).replace('T', ' ')}），与当前磁盘内容不同。
+            检测到本地草稿（{pendingRecoveredDraft.savedAt.slice(0, 19).replace('T', ' ')}）
+            {pendingRecoveredDraft.baseMismatch
+              ? '，注意：该草稿基于旧版本或其他同名文件，请先核对再恢复。'
+              : '，与当前磁盘内容不同。'}
           </span>
           <div className="flex items-center gap-1.5">
             <button
@@ -1279,7 +1390,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => void persistBody(bodyDraft, undefined, { forceOverwrite: true })}
+                onClick={() =>
+                  void persistBody(bodyDraft, undefined, {
+                    overrideExpectedHash: conflictState.diskHash,
+                    forceOverwrite: false,
+                  })
+                }
                 className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
               >
                 覆盖磁盘（留存快照）

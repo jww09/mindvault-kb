@@ -12,12 +12,20 @@ function buildKey(vaultKey: string, noteId: string): string {
   return `${PREFIX}${vaultKey || 'default'}::${noteId}`;
 }
 
+export interface DraftSaveResult {
+  ok: boolean;
+  reason?: 'quota' | 'disabled' | 'error';
+}
+
 export function savePersistedDraft(
   vaultKey: string,
   noteId: string,
   draft: Omit<PersistedDraft, 'noteId' | 'savedAt'>
-): void {
+): DraftSaveResult {
   try {
+    if (typeof localStorage === 'undefined') {
+      return { ok: false, reason: 'disabled' };
+    }
     const payload: PersistedDraft = {
       noteId,
       body: draft.body,
@@ -26,8 +34,12 @@ export function savePersistedDraft(
       savedAt: new Date().toISOString(),
     };
     localStorage.setItem(buildKey(vaultKey, noteId), JSON.stringify(payload));
-  } catch {
-    // ignore storage quota / privacy mode errors
+    return { ok: true };
+  } catch (err) {
+    const name = (err as { name?: string })?.name || '';
+    if (/QuotaExceeded/i.test(name)) return { ok: false, reason: 'quota' };
+    if (/SecurityError/i.test(name)) return { ok: false, reason: 'disabled' };
+    return { ok: false, reason: 'error' };
   }
 }
 

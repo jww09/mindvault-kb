@@ -15,12 +15,18 @@ import type {
 export class ApiError extends Error {
   status: number;
   conflict?: boolean;
+  deletedExternally?: boolean;
   diskHash?: string;
   diskNote?: NoteDetail;
-  constructor(message: string, status: number, extra?: { conflict?: boolean; diskHash?: string; diskNote?: NoteDetail }) {
+  constructor(
+    message: string,
+    status: number,
+    extra?: { conflict?: boolean; deletedExternally?: boolean; diskHash?: string; diskNote?: NoteDetail }
+  ) {
     super(message);
     this.status = status;
     this.conflict = extra?.conflict;
+    this.deletedExternally = extra?.deletedExternally;
     this.diskHash = extra?.diskHash;
     this.diskNote = extra?.diskNote;
   }
@@ -48,6 +54,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   if (!res.ok) {
     throw new ApiError(data.error || `请求失败 (${res.status})`, res.status, {
       conflict: data.conflict,
+      deletedExternally: data.deletedExternally,
       diskHash: data.diskHash,
       diskNote: data.diskNote,
     });
@@ -86,6 +93,7 @@ export const api = {
     frontmatter?: Record<string, unknown>;
     body?: string;
     expectedHash?: string;
+    forceOverwrite?: boolean;
   }) =>
     requestJson<NoteDetail>('/api/notes', {
       method: 'PUT',
@@ -296,14 +304,21 @@ export const api = {
       hasSettings: boolean;
       conflictsCount: number;
       conflictsSample: string[];
+      targetNonEmpty?: boolean;
+      targetSummary?: {
+        existingNotes: number;
+        existingFiles: number;
+        existingHistoryFiles: number;
+        hasUserSettings: boolean;
+      };
       checksumErrors: string[];
     };
   },
 
-  restoreBackup: async (file: File, overwrite = false) => {
+  restoreBackup: async (file: File, replaceAll = false) => {
     const form = new FormData();
     form.append('backup', file);
-    form.append('overwrite', String(overwrite));
+    form.append('replaceAll', String(replaceAll));
     const res = await fetch('/api/backup/restore', { method: 'POST', body: form });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || '恢复失败');
