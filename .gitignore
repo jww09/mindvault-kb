@@ -2,7 +2,7 @@ node_modules/
 client/node_modules/
 client/dist/
 *.tsbuildinfo
-data/
+/data/
 vault/.trash/
 .DS_Store
 Thumbs.db
