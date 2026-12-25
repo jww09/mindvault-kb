@@ -1,21 +1,27 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Anchor,
   ArrowRight,
+  CheckSquare,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   ExternalLink,
   FilePlus2,
   FileSpreadsheet,
+  FolderOpen,
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   Swords,
+  X,
 } from 'lucide-react';
 import type { IssueStatus, NoteSummary, TodoItem, VaultOverview, ViewMode, WorkFileItem } from '../types';
-import { formatFolderDisplayName, noteMatchesSpace, type ResolvedSpace } from '../spaces';
+import { formatFolderDisplayName, isProjectFolder, noteMatchesSpace, type ResolvedSpace } from '../spaces';
 import {
   CompassWatermark,
-  DevilFruitIcon,
-  LogPoseCompass,
   ONE_PIECE_QUOTES,
   PRIORITY_META,
   formatBelly,
@@ -39,6 +45,7 @@ interface HomeDashboardProps {
   kbSubtitle: string;
   captainName: string;
   captainAvatar: string;
+  recentNoteIds?: string[];
   onQuickCapture: (text: string, kind: QuickCaptureKind, folder?: string, explicitTitle?: string) => Promise<void>;
   onToggleTodo?: (todo: TodoItem) => Promise<void>;
   onAddTodo?: (text: string, folder: string) => Promise<void>;
@@ -66,6 +73,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   kbSubtitle,
   captainName,
   captainAvatar,
+  recentNoteIds = [],
   onQuickCapture,
   onToggleTodo,
   onAddTodo,
@@ -87,17 +95,76 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 }) => {
   const [quickTitle, setQuickTitle] = useState('');
   const [quickText, setQuickText] = useState('');
-  const [quickFolder, setQuickFolder] = useState<string>('');
+  const [quickFolder, setQuickFolder] = useState('');
   const [captureKind, setCaptureKind] = useState<QuickCaptureKind>('issue');
   const [submitting, setSubmitting] = useState(false);
   const [quoteIdx, setQuoteIdx] = useState(() => Math.floor(Math.random() * ONE_PIECE_QUOTES.length));
+  const [crewExpanded, setCrewExpanded] = useState(false);
+  const [posterOpen, setPosterOpen] = useState(false);
 
   const isSingleSpace = activeSpace.id !== 'all';
+  const allNotes = overview?.notes || [];
+  const allTodos = overview?.todos || [];
+  const conflicts = overview?.stats.conflicts || [];
 
-  const scopedNotes = useMemo(() => {
-    if (!overview) return [];
-    return overview.notes.filter((n) => noteMatchesSpace(n.folder, activeSpace));
-  }, [overview, activeSpace]);
+  const scopedNotes = useMemo(
+    () => allNotes.filter((n) => noteMatchesSpace(n.folder, activeSpace)),
+    [allNotes, activeSpace]
+  );
+
+  // Use single-source-of-truth `effectiveType` (explicit frontmatter `type` always wins)
+  const activeProjects = useMemo(
+    () =>
+      allNotes
+        .filter((n) => (n.effectiveType || n.type) === 'project' && !n.archived && n.status !== 'evergreen')
+        .slice(0, 5),
+    [allNotes]
+  );
+
+  const projectFolders = useMemo(() => {
+    const tops = new Set<string>();
+    for (const f of overview?.folders || []) {
+      if (isProjectFolder(f)) tops.add(f.split('/')[0]);
+    }
+    return Array.from(tops).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [overview?.folders]);
+
+  const urgentIssues = useMemo(() => {
+    const pw: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
+    return allNotes
+      .filter((n) => {
+        if ((n.effectiveType || n.type) !== 'issue' || n.archived) return false;
+        const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
+        return st !== 'resolved' && st !== 'archived';
+      })
+      .sort((a, b) => (pw[a.priority || 'P2'] ?? 2) - (pw[b.priority || 'P2'] ?? 2))
+      .slice(0, 5);
+  }, [allNotes]);
+
+  const recentNotes = useMemo(() => {
+    const byId = new Map(allNotes.map((n) => [n.id, n]));
+    const picked: NoteSummary[] = [];
+    for (const id of recentNoteIds) {
+      const hit = byId.get(id);
+      if (hit) picked.push(hit);
+    }
+    for (const n of [...allNotes].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
+      if (picked.length >= 5) break;
+      if (!picked.some((p) => p.id === n.id)) picked.push(n);
+    }
+    return picked.slice(0, 5);
+  }, [allNotes, recentNoteIds]);
+
+  const pendingTodos = useMemo(() => allTodos.filter((t) => !t.done).slice(0, 5), [allTodos]);
+
+  const weatherAlerts = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const in3Days = new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10);
+    const overdue = activeProjects.filter((n) => n.due && n.due < today);
+    const dueSoon = activeProjects.filter((n) => n.due && n.due >= today && n.due <= in3Days);
+    const p0Open = urgentIssues.filter((n) => n.priority === 'P0');
+    return { overdue, dueSoon, p0Open };
+  }, [activeProjects, urgentIssues]);
 
   const handleCapture = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,32 +182,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     }
   };
 
-  const allNotes = overview?.notes || [];
-  const activeProjects = useMemo(
-    () =>
-      allNotes
-        .filter((n) => (n.type === 'project' || n.topCategory === '01-Projects-当前项目') && n.status !== 'archived')
-        .slice(0, 5),
-    [allNotes]
-  );
-
-  const urgentIssues = useMemo(() => {
-    const pw: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
-    return allNotes
-      .filter((n) => {
-        const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-        if (!isIssue) return false;
-        const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
-        return st !== 'resolved' && st !== 'archived';
-      })
-      .sort((a, b) => (pw[a.priority || 'P2'] ?? 2) - (pw[b.priority || 'P2'] ?? 2))
-      .slice(0, 5);
-  }, [allNotes]);
-
   const bounty = overview?.stats.bounty || {
-    amount: 10_000_000,
+    amount: 0,
     rankTitle: '东海见习船员',
-    rankColor: '#0284c7',
+    rankColor: '#64748b',
     currentMin: 0,
     nextAt: 50_000_000,
   };
@@ -148,7 +193,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const bountyPct = Math.min(
     100,
     Math.max(
-      4,
+      0,
       Math.round(((bounty.amount - bounty.currentMin) / Math.max(1, bounty.nextAt - bounty.currentMin)) * 100)
     )
   );
@@ -157,100 +202,71 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const captainChar = getCharacterById(captainAvatar);
   const spaceMascotId = SPACE_MASCOT_MAP[activeSpace.id] || 'luffy';
 
-  // Nami's real weather forecast alerts (computed strictly from actual vault notes)
-  const weatherAlerts = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    const in3Days = new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10);
-    const overdue = allNotes.filter(
-      (n) =>
-        (n.type === 'project' || n.topCategory === '01-Projects-当前项目') &&
-        n.status !== 'evergreen' &&
-        n.status !== 'archived' &&
-        n.due &&
-        n.due < today
-    );
-    const dueSoon = allNotes.filter(
-      (n) =>
-        (n.type === 'project' || n.topCategory === '01-Projects-当前项目') &&
-        n.status !== 'evergreen' &&
-        n.status !== 'archived' &&
-        n.due &&
-        n.due >= today &&
-        n.due <= in3Days
-    );
-    const p0Open = allNotes.filter((n) => {
-      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-      if (!isIssue) return false;
-      const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
-      return st !== 'resolved' && st !== 'archived' && n.priority === 'P0';
-    });
-    return { overdue, dueSoon, p0Open };
-  }, [allNotes]);
-
   const CREW_ABILITIES: Record<string, { label: string; tip: string; run: () => void }> = {
     luffy: {
-      label: '领航立项',
-      tip: '路飞 · 船长决策：一键立项新工作项目',
+      label: '新建项目',
+      tip: '路飞 · 立项新工作项目',
       run: () => onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md'),
     },
     zoro: {
-      label: '三刀排障',
-      tip: '索隆 · 斩断难题：进入悬赏问题台账',
+      label: '问题排查',
+      tip: '索隆 · 打开问题复盘列表',
       run: () => onSelectSpace('issues'),
     },
     nami: {
-      label: '航线日志',
-      tip: '娜美 · 航海士：写今日航海日志与天候复盘',
+      label: '今日日志',
+      tip: '娜美 · 写今日工作日志',
       run: () => onOpenDailyNote(),
     },
     usopp: {
-      label: '狙击检索',
-      tip: '乌索普 · 见闻色狙击：打开 Ctrl+K 全局快搜',
+      label: '全局搜索',
+      tip: '乌索普 · 打开全局搜索',
       run: () => onOpenCommandPalette(),
     },
     sanji: {
-      label: '排版料理',
-      tip: '山治 · 精炼整理：打开技能沉淀库（笔记内可一键「山治排版」）',
+      label: '技能整理',
+      tip: '山治 · 打开技能库（笔记内支持一键排版预览）',
       run: () => onSelectSpace('skills'),
     },
     chopper: {
-      label: '健康体检',
-      tip: '乔巴 · 船医诊断：扫描孤岛笔记、逾期项目与未闭环问题',
+      label: '健康检查',
+      tip: '乔巴 · 扫描孤岛笔记、逾期项目、未闭环问题',
       run: () => onOpenChopperCheckup(),
     },
     robin: {
-      label: 'AI 副船长',
-      tip: '罗宾 · 历史正文解读：打开 AI 副船长流式问答',
+      label: 'AI 问答',
+      tip: '罗宾 · 带来源追溯的 AI 副船长',
       run: () => onChangeView('ai'),
     },
     franky: {
-      label: '船坞项目',
-      tip: '弗兰奇 · 船匠建造：进入航路项目看板与独立客户端',
+      label: '项目看板',
+      tip: '弗兰奇 · 查看项目阶段看板',
       run: () => onSelectSpace('projects'),
     },
     brook: {
-      label: '灵魂温故',
-      tip: '布鲁克 · 灵魂回音：随机重温一篇老技能或归档笔记',
+      label: '随机温故',
+      tip: '布鲁克 · 随机重温老笔记或技能',
       run: () => onOpenBrookReview(),
     },
     jinbe: {
-      label: '稳舵周报',
-      tip: '甚平 · 舵手复盘：一键汇总 7/14/30 天工作周报',
+      label: '生成周报',
+      tip: '甚平 · 一键汇总工作周报',
       run: () => onOpenWeeklyReport(),
     },
   };
 
   if (activeSpace.id === 'projects') {
     const projectFiles = (overview?.files || []).filter((f) => noteMatchesSpace(f.folder, activeSpace));
+    const projectNotes = allNotes.filter((n) => (n.effectiveType || n.type) === 'project');
     return (
-      <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
+      <div className="h-full overflow-y-auto px-5 py-6 md:px-8 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <ProjectSpaceView
-            notes={scopedNotes}
+            notes={projectNotes}
             allNotes={allNotes}
             folders={overview?.folders || []}
             files={projectFiles}
-            todos={overview?.todos || []}
+            todos={allTodos}
             onSelectNote={onSelectNote}
             onSelectFile={onSelectFile}
             onOpenCreateNoteInFolder={(folder) => onOpenCreateNote(folder)}
@@ -269,10 +285,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   if (activeSpace.id === 'todos') {
     return (
-      <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
+      <div className="h-full overflow-y-auto px-5 py-6 md:px-8 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <TodoSpaceView
-            todos={overview?.todos || []}
+            todos={allTodos}
             folders={overview?.folders || []}
             onToggleTodo={(todo) => (onToggleTodo ? onToggleTodo(todo) : Promise.resolve())}
             onAddTodo={(text, folder) => (onAddTodo ? onAddTodo(text, folder) : Promise.resolve())}
@@ -284,11 +300,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   }
 
   if (activeSpace.id === 'issues') {
-    const issueNotes = allNotes.filter(
-      (n) => n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题'
-    );
+    const issueNotes = allNotes.filter((n) => (n.effectiveType || n.type) === 'issue');
     return (
-      <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
+      <div className="h-full overflow-y-auto px-5 py-6 md:px-8 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <BountyIssuesView
             notes={issueNotes}
@@ -306,14 +320,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   }
 
   if (activeSpace.id === 'skills') {
-    const skillNotes = allNotes.filter(
-      (n) =>
-        n.type === 'skill' ||
-        n.topCategory === '08-Skills-技能沉淀' ||
-        n.topCategory === '03-Resources-知识资源'
-    );
+    const skillNotes = allNotes.filter((n) => {
+      const eff = n.effectiveType || n.type;
+      return eff === 'skill' || eff === 'resource';
+    });
     return (
-      <div className="h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
+      <div className="h-full overflow-y-auto px-5 py-6 md:px-8 op-chart-bg">
         <div className="max-w-5xl mx-auto pb-10">
           <SkillMatrixView
             notes={skillNotes}
@@ -328,273 +340,185 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   }
 
   return (
-    <div className="relative h-full overflow-y-auto px-6 py-7 md:px-10 op-chart-bg">
-      <CompassWatermark className="fixed right-8 bottom-8 w-64 h-64 text-[var(--gold)] opacity-[0.06]" />
+    <div className="relative h-full overflow-y-auto px-5 py-5 md:px-8 op-chart-bg">
+      <CompassWatermark className="fixed right-6 bottom-6 w-56 h-56 text-[var(--gold)] opacity-[0.05]" />
 
-      <div className="relative max-w-5xl mx-auto space-y-6 pb-10">
-        {/* Top Hero + One Piece WANTED Bounty Poster */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
-          <div className="lg:col-span-2 flex flex-col justify-between gap-4 py-1">
-            <div>
-              <div className="flex items-center gap-3.5">
-                <CharacterAvatar
-                  characterId={spaceMascotId}
-                  size="xl"
-                  rounded="xl"
-                  className="op-portrait-tint hidden sm:inline-flex"
-                  onClick={() => onChangeView('codex')}
-                  title="点击打开海贼图鉴切换头像"
-                />
-                <div className="min-w-0">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--gold-soft)] text-[var(--gold)] text-xs font-semibold mb-2 border border-amber-500/25">
-                    <LogPoseCompass className="w-4 h-4" />
-                    <span>{isSingleSpace ? `航路空间 · ${activeSpace.name}` : '伟大航路 · 工作项目与技能沉淀台'}</span>
-                  </div>
-                  <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-[var(--text-primary)]">
-                    {isSingleSpace ? activeSpace.name : kbName}
-                  </h1>
-                  <p className="text-sm text-[var(--text-muted)] mt-1">
-                    {isSingleSpace ? `当前空间共有 ${scopedNotes.length} 篇记录，已专注屏蔽其它目录` : kbSubtitle}
-                  </p>
-                </div>
+      <div className="relative max-w-5xl mx-auto space-y-4 pb-8">
+        {/* Compact Above-the-Fold Header (NO giant wasted whitespace!) */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <CharacterAvatar
+              characterId={spaceMascotId}
+              size="md"
+              rounded="xl"
+              onClick={() => onChangeView('codex')}
+              title="点击打开海贼图鉴"
+              className="op-portrait-tint"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg md:text-xl font-bold tracking-tight text-[var(--text-primary)] truncate">
+                  {isSingleSpace ? activeSpace.name : kbName}
+                </h1>
+                {!isSingleSpace && (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    · 项目 {workStats?.activeProjects ?? 0} · 问题 {(workStats?.openIssues ?? 0) + (workStats?.investigatingIssues ?? 0)} · 待办 {overview?.stats.pendingTodos ?? 0} · 技能 {workStats?.skillsCount ?? 0}
+                  </span>
+                )}
               </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md')
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--ocean)] text-white text-xs font-semibold hover:opacity-90 cursor-pointer shadow-sm"
-              >
-                <FilePlus2 className="w-3.5 h-3.5" />
-                <span>立项新项目</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenCreateNote('07-Issues-悬赏问题', '_templates/08-问题排障与踩坑悬赏单.md')
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 cursor-pointer shadow-sm"
-              >
-                <Swords className="w-3.5 h-3.5" />
-                <span>记录新问题</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenCreateNote('08-Skills-技能沉淀', '_templates/09-技能沉淀与SOP手册.md')
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-600 text-white text-xs font-semibold hover:bg-violet-700 cursor-pointer shadow-sm"
-              >
-                <DevilFruitIcon className="w-3.5 h-3.5" />
-                <span>沉淀新技能</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenDailyNote}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                <Anchor className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-                <span>航海日志</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenWeeklyReport}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-[var(--gold-soft)] text-[var(--gold)] text-xs font-semibold hover:opacity-90 cursor-pointer"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>一键周报</span>
-              </button>
-              {isSingleSpace && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    window.open(
-                      `/?space=${encodeURIComponent(activeSpace.id)}&standalone=1`,
-                      `grandline_${activeSpace.id}`,
-                      'popup=yes,width=1260,height=820'
-                    )
-                  }
-                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>独立窗口</span>
-                </button>
-              )}
+              <p className="text-[11.5px] text-[var(--text-muted)] truncate">
+                {isSingleSpace ? `当前空间 ${scopedNotes.length} 篇记录` : kbSubtitle}
+              </p>
             </div>
           </div>
 
-          {/* One Piece WANTED Captain Bounty Poster */}
-          <div className="op-wanted-card rounded-2xl p-3.5 flex flex-col justify-between gap-2 text-center">
-            <div className="flex flex-col items-center gap-1.5">
-              <div className="text-[11px] font-black tracking-[0.28em] text-[#78350f] dark:text-amber-400">
-                WANTED
-              </div>
-              <CharacterAvatar
-                character={captainChar}
-                size="poster"
-                rounded="poster"
-                onClick={() => onChangeView('codex')}
-                title="点击打开海贼图鉴更换悬赏令人物头像"
-                className="op-portrait-tint border-2 border-amber-800/35 dark:border-amber-400/40"
-              />
-              <div className="leading-tight">
-                <div className="text-sm font-extrabold tracking-wide text-[var(--text-primary)]">
-                  {captainName}
+          {/* Right compact Captain Pill + Core Actions */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setPosterOpen(true)}
+              title="查看完整悬赏令与赏金计算明细"
+              className="inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full op-wanted-card hover:scale-[1.02] transition-transform cursor-pointer"
+            >
+              <CharacterAvatar character={captainChar} size="xs" rounded="full" ring={false} />
+              <div className="text-left leading-tight">
+                <div className="text-[10.5px] font-bold text-[#78350f] dark:text-amber-300">
+                  {captainName} · {bounty.rankTitle}
                 </div>
-                <div className="text-[10.5px] font-semibold mt-0.5" style={{ color: bounty.rankColor }}>
-                  {bounty.rankTitle} · {captainChar.name.replace(/^.*·/, '')}
+                <div className="text-[10px] font-semibold text-[#854d0e] dark:text-amber-400">
+                  {formatBelly(bounty.amount)} ({bountyPct}%)
                 </div>
               </div>
-            </div>
+            </button>
 
-            <div className="py-1.5 border-y border-amber-800/20 dark:border-amber-400/25">
-              <div className="text-[10px] tracking-widest uppercase text-[var(--text-muted)]">
-                DEAD OR ALIVE · 知识悬赏金
-              </div>
-              <div className="text-xl font-black tracking-tight text-[#854d0e] dark:text-amber-300 mt-0.5">
-                {formatBelly(bounty.amount)}
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={() => onOpenCreateNote(activeSpace.defaultFolder)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold hover:opacity-90 cursor-pointer"
+            >
+              <FilePlus2 className="w-3.5 h-3.5" />
+              <span>新建</span>
+            </button>
 
-            <div className="space-y-1">
-              <div className="flex justify-between text-[10px] text-[var(--text-muted)]">
-                <span>
-                  项目 {workStats?.completedProjects ?? 0}/{(workStats?.activeProjects ?? 0) + (workStats?.completedProjects ?? 0)} · 问题 {workStats?.resolvedIssues ?? 0} 已清 · 技能 {workStats?.skillsCount ?? 0}
-                </span>
-                <span>{bountyPct}%</span>
-              </div>
-              <div className="h-1.5 rounded-full bg-amber-900/15 dark:bg-black/30 overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-red-600 to-amber-500 transition-all"
-                  style={{ width: `${bountyPct}%` }}
-                />
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={onOpenDailyNote}
+              title="打开或创建今日工作日志"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              <Anchor className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+              <span className="hidden sm:inline">日志</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenWeeklyReport}
+              title="汇总生成工作周报"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-amber-500/35 bg-[var(--gold-soft)] text-[var(--gold)] text-xs font-medium hover:opacity-90 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">周报</span>
+            </button>
+
+            {isSingleSpace && (
+              <button
+                type="button"
+                onClick={() =>
+                  window.open(
+                    `/?space=${encodeURIComponent(activeSpace.id)}&standalone=1`,
+                    `grandline_${activeSpace.id}`,
+                    'popup=yes,width=1260,height=820'
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>独立窗口</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {!isSingleSpace && (
-          /* Straw Hat Full Crew Interactive Toolbelt (All 10 members with REAL abilities!) */
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-4 py-3 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-2">
-                <span>草帽一伙 · 专属能力工具带（10 人全员）</span>
-                <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
-                  点击每位伙伴触发对应功能
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <a
-                  href="/api/export/zip"
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
-                  title="贝加庞克 · 庞克记录：一键打包下载全库 Markdown 与附件 ZIP"
-                >
-                  <CharacterAvatar characterId="vegapunk" size="xs" ring={false} className="!w-4 !h-4" />
-                  <span>庞克全库备份</span>
-                </a>
+        {/* Classification Conflict Notice (ONLY shown if folder vs explicit frontmatter type disagree) */}
+        {!isSingleSpace && conflicts.length > 0 && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                检测到 {conflicts.length} 篇笔记的目录与显式类型不一致（已按显式类型统计，不会自动改写你的文件）：
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {conflicts.slice(0, 3).map((c) => (
                 <button
+                  key={c.id}
                   type="button"
-                  onClick={() => onChangeView('codex')}
-                  className="text-xs font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                  onClick={() => onSelectNote(c.id)}
+                  className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-amber-500/30 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer"
+                  title={c.reason}
                 >
-                  <span>海贼图鉴</span>
-                  <ArrowRight className="w-3 h-3" />
+                  {c.title}（{c.currentType}）
                 </button>
-              </div>
+              ))}
             </div>
-            <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
-              {STRAW_HAT_CREW.map((member) => {
-                const ab = CREW_ABILITIES[member.id];
-                return (
-                  <button
-                    key={member.id}
-                    type="button"
-                    onClick={() => ab?.run()}
-                    className="group flex flex-col items-center gap-1 shrink-0 w-[68px] py-1.5 rounded-xl hover:bg-[var(--bg-hover)]/70 transition-colors cursor-pointer"
-                    title={ab?.tip || `${member.name} · ${member.role}`}
-                  >
-                    <CharacterAvatar
-                      character={member}
-                      size="lg"
-                      rounded="full"
-                      className="op-portrait-tint group-hover:scale-105 group-hover:border-[var(--accent)] transition-all"
-                    />
-                    <span className="text-[11px] font-bold text-[var(--text-primary)] truncate w-full text-center">
-                      {member.name.replace(/^.*·/, '')}
-                    </span>
-                    <span className="text-[9.5px] leading-none font-medium text-[var(--accent)] truncate w-full text-center">
-                      {ab?.label || member.role}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+          </div>
+        )}
 
-            {/* Nami's Real Weather Warning Strip */}
-            {(weatherAlerts.overdue.length > 0 ||
-              weatherAlerts.dueSoon.length > 0 ||
-              weatherAlerts.p0Open.length > 0) && (
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)]/70 text-[11px]">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
-                  <CharacterAvatar characterId="nami" size="xs" ring={false} className="!w-5 !h-5" />
-                  <span>娜美天候预警：</span>
-                </span>
-                {weatherAlerts.p0Open.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpace('issues')}
-                    className="px-2 py-0.5 rounded-full bg-red-600/12 text-red-700 dark:text-red-400 border border-red-500/25 font-medium cursor-pointer"
-                  >
-                    🌪️ {weatherAlerts.p0Open.length} 个 P0 极危风暴
-                  </button>
-                )}
-                {weatherAlerts.overdue.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpace('projects')}
-                    className="px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-700 dark:text-rose-400 border border-rose-500/25 font-medium cursor-pointer"
-                  >
-                    ⛈️ {weatherAlerts.overdue.length} 个逾期项目
-                  </button>
-                )}
-                {weatherAlerts.dueSoon.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpace('projects')}
-                    className="px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 font-medium cursor-pointer"
-                  >
-                    🌬️ {weatherAlerts.dueSoon.length} 个 3 天内临期
-                  </button>
-                )}
-              </div>
+        {/* Nami's Weather Alerts (ONLY shown when real overdue / due soon / P0 issues exist) */}
+        {(weatherAlerts.overdue.length > 0 || weatherAlerts.dueSoon.length > 0 || weatherAlerts.p0Open.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
+              <CharacterAvatar characterId="nami" size="xs" ring={false} className="!w-4 !h-4" />
+              <span>提醒：</span>
+            </span>
+            {weatherAlerts.p0Open.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectSpace('issues')}
+                className="px-2 py-0.5 rounded-full bg-red-600/12 text-red-700 dark:text-red-400 border border-red-500/25 font-medium cursor-pointer"
+              >
+                {weatherAlerts.p0Open.length} 个 P0 紧急问题
+              </button>
+            )}
+            {weatherAlerts.overdue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectSpace('projects')}
+                className="px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-700 dark:text-rose-400 border border-rose-500/25 font-medium cursor-pointer"
+              >
+                {weatherAlerts.overdue.length} 个逾期项目
+              </button>
+            )}
+            {weatherAlerts.dueSoon.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectSpace('projects')}
+                className="px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 font-medium cursor-pointer"
+              >
+                {weatherAlerts.dueSoon.length} 个 3 天内临期
+              </button>
             )}
           </div>
         )}
 
-        {/* Quick Capture Box with explicit Title + Target Project Folder (NO silent auto-naming!) */}
+        {/* Compact Quick Capture Bar (explicit title + target folder, zero unexpected auto-naming) */}
         <form
           onSubmit={handleCapture}
-          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 shadow-sm focus-within:border-[var(--accent)] transition-colors space-y-2.5"
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 shadow-2xs focus-within:border-[var(--accent)] transition-colors space-y-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-[11px] font-semibold text-[var(--text-muted)] mr-1">
-                快速记录：
-              </span>
+            <div className="flex flex-wrap items-center gap-1 text-[11px]">
               {[
-                { id: 'issue', label: '⚔️ 问题复盘' },
-                { id: 'project', label: '🗺️ 立项项目' },
-                { id: 'todo', label: '☑️ 待办事项' },
-                { id: 'skill', label: '🍇 技能积累' },
+                { id: 'issue', label: '问题复盘' },
+                { id: 'project', label: '新项目' },
+                { id: 'todo', label: '待办' },
+                { id: 'skill', label: '技能积累' },
               ].map((k) => (
                 <button
                   key={k.id}
                   type="button"
                   onClick={() => setCaptureKind(k.id as QuickCaptureKind)}
-                  className={`px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer transition-colors ${
+                  className={`px-2.5 py-0.5 rounded-full border font-medium cursor-pointer transition-colors ${
                     captureKind === k.id
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                       : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
@@ -608,7 +532,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               value={quickFolder}
               onChange={(e) => setQuickFolder(e.target.value)}
               aria-label="归属项目或目录"
-              className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px] text-[var(--text-secondary)] focus:outline-none"
+              className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px] text-[var(--text-secondary)] focus:outline-none"
             >
               <option value="">默认归属目录</option>
               {(overview?.folders || []).map((f) => (
@@ -619,54 +543,49 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </select>
           </div>
 
-          {captureKind !== 'todo' && (
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            {captureKind !== 'todo' && (
+              <input
+                value={quickTitle}
+                onChange={(e) => setQuickTitle(e.target.value)}
+                placeholder={
+                  captureKind === 'project'
+                    ? '项目名（如：华数数据采集）'
+                    : captureKind === 'issue'
+                      ? '问题标题（如：接口503超时）'
+                      : '技能标题'
+                }
+                className="sm:w-52 shrink-0 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            )}
             <input
-              value={quickTitle}
-              onChange={(e) => setQuickTitle(e.target.value)}
-              placeholder={
-                captureKind === 'project'
-                  ? '输入项目标题（例如：华数数据采集）'
-                  : captureKind === 'issue'
-                    ? '输入问题标题（例如：采集接口超时排查）'
-                    : '输入技能标题（例如：Python 异步抓取规范）'
-              }
-              className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
-            />
-          )}
-
-          <div className="flex items-end gap-2">
-            <textarea
-              rows={captureKind === 'todo' ? 1 : 2}
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
+              placeholder={
+                captureKind === 'todo'
+                  ? '输入要做的待办事项，回车直接写入清单...'
+                  : '补充现象、报错命令或要点（Ctrl+Enter 保存）...'
+              }
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                   e.preventDefault();
                   void handleCapture(e);
                 }
               }}
-              placeholder={
-                captureKind === 'todo'
-                  ? '输入待办事项内容（按 Ctrl+Enter 或点右边按钮直接添加到清单）...'
-                  : captureKind === 'issue'
-                    ? '记录报错现象、排查思路或总结结论...'
-                    : captureKind === 'project'
-                      ? '填写项目目标与核心背景...'
-                      : '记下关键命令、操作步骤或经验要点...'
-              }
-              className="flex-1 resize-none bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none leading-relaxed"
+              className="flex-1 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
             />
             <button
               type="submit"
               disabled={(!quickText.trim() && !quickTitle.trim()) || submitting}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 hover:opacity-90 cursor-pointer shrink-0"
+              className="inline-flex items-center justify-center gap-1 px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{submitting ? '写入中...' : captureKind === 'todo' ? '加待办' : '记录'}</span>
+              <span>{captureKind === 'todo' ? '加待办' : '记录'}</span>
             </button>
           </div>
         </form>
 
+        {/* Above-the-Fold 2x2 Work Dashboard */}
         {isSingleSpace ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {scopedNotes.map((n) => (
@@ -674,11 +593,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 key={n.id}
                 type="button"
                 onClick={() => onSelectNote(n.id)}
-                className="text-left p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] transition-all cursor-pointer space-y-2"
+                className="text-left p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] transition-all cursor-pointer space-y-1.5"
               >
                 <div className="text-sm font-semibold text-[var(--text-primary)] truncate">{n.title}</div>
                 <p className="text-xs text-[var(--text-muted)] line-clamp-2 leading-relaxed">
-                  {n.excerpt || '空白笔记，点击开始写作'}
+                  {n.excerpt || (n.hasPlaceholder ? '（模板草稿，待补充正文）' : '点击打开继续编辑')}
                 </p>
                 <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                   <span>{n.charCount} 字</span>
@@ -688,196 +607,344 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             ))}
           </div>
         ) : (
-          <>
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold flex items-center gap-2">
-                    <span>🗺️ 正在航行的项目</span>
-                    <span className="text-xs font-normal text-[var(--text-muted)]">({activeProjects.length})</span>
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpace('projects')}
-                    className="text-xs text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                  >
-                    <span>项目看板</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {activeProjects.map((p) => {
-                    const pct =
-                      p.taskStats.total > 0 ? Math.round((p.taskStats.done / p.taskStats.total) * 100) : null;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => onSelectNote(p.id)}
-                        className="w-full text-left p-3 rounded-xl border border-[var(--border-subtle)] hover:border-[var(--accent)] transition-colors cursor-pointer space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold truncate">{p.title}</span>
-                          {p.due && <span className="text-[11px] text-[var(--text-muted)] shrink-0">{p.due}</span>}
-                        </div>
-                        {pct !== null ? (
-                          <div className="flex items-center gap-2">
-                            <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-muted)] overflow-hidden">
-                              <div className="h-full rounded-full bg-[var(--ocean)]" style={{ width: `${pct}%` }} />
-                            </div>
-                            <span className="text-[10px] text-[var(--text-muted)] shrink-0">
-                              {p.taskStats.done}/{p.taskStats.total}
-                            </span>
-                          </div>
-                        ) : (
-                          <p className="text-xs text-[var(--text-muted)] truncate">{p.excerpt}</p>
-                        )}
-                      </button>
-                    );
-                  })}
-                  {activeProjects.length === 0 && (
-                    <p className="text-xs text-[var(--text-muted)] py-4">暂无进行中的项目，点击上方「立项新项目」开启航行。</p>
-                  )}
-                </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+            {/* Panel 1: Active Projects & Folders */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
+                  <FolderOpen className="w-4 h-4 text-[var(--ocean)]" />
+                  <span>进行中的项目</span>
+                  <span className="font-normal text-[var(--text-muted)]">({activeProjects.length})</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onSelectSpace('projects')}
+                  className="text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>项目看板</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
               </div>
-
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold flex items-center gap-2">
-                    <Swords className="w-4 h-4 text-red-600 dark:text-red-400" />
-                    <span>待攻坚悬赏问题</span>
-                    <span className="text-xs font-normal text-[var(--text-muted)]">({urgentIssues.length})</span>
-                  </h2>
+              <div className="space-y-1.5">
+                {activeProjects.map((p) => (
                   <button
+                    key={p.id}
                     type="button"
-                    onClick={() => onSelectSpace('issues')}
-                    className="text-xs text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                    onClick={() => onSelectNote(p.id)}
+                    className="w-full text-left px-3 py-2 rounded-xl border border-[var(--border-subtle)] hover:border-[var(--accent)] transition-colors cursor-pointer flex items-center justify-between gap-2"
                   >
-                    <span>全部悬赏</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {urgentIssues.map((iss) => {
-                    const prio = PRIORITY_META[iss.priority || 'P2'] || PRIORITY_META.P2;
-                    const bossId = ISSUE_PRIORITY_BOSS[iss.priority || 'P2'] || 'crocodile';
-                    return (
-                      <button
-                        key={iss.id}
-                        type="button"
-                        onClick={() => onSelectNote(iss.id)}
-                        className="group w-full text-left p-2.5 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/60 transition-colors cursor-pointer flex items-center gap-2.5"
-                      >
-                        <CharacterAvatar
-                          characterId={bossId}
-                          size="sm"
-                          rounded="poster"
-                          className="op-portrait-tint"
-                        />
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="flex items-center gap-2 min-w-0">
-                              <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${prio.badge}`}>
-                                {prio.short}
-                              </span>
-                              <span className="text-sm font-semibold truncate">{iss.title}</span>
-                            </span>
-                            <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400 shrink-0">
-                              {prio.belly}
-                            </span>
-                          </div>
-                          <p className="text-xs text-[var(--text-muted)] truncate">
-                            {iss.project ? `项目：${iss.project} · ` : ''}
-                            {iss.excerpt}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                  {urgentIssues.length === 0 && (
-                    <div className="py-5 text-center space-y-1.5">
-                      <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                        🎉 当前海域风平浪静，暂无待攻坚悬赏问题！
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => onSelectSpace('issues')}
-                        className="text-xs text-[var(--accent)] hover:underline cursor-pointer"
-                      >
-                        查看已捕获问题与沉淀记录 →
-                      </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold truncate">{p.title}</div>
+                      <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                        {p.blocked ? `⛔ 阻塞：${p.blockedReason || '等待解除'}` : p.nextAction || p.excerpt || '点击补充下一步'}
+                      </div>
                     </div>
-                  )}
-                </div>
+                    <span className="text-[10.5px] text-[var(--text-muted)] shrink-0">
+                      {p.due || (p.taskStats.total > 0 ? `${p.taskStats.done}/${p.taskStats.total}` : '')}
+                    </span>
+                  </button>
+                ))}
+                {activeProjects.length === 0 && projectFolders.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {projectFolders.map((pf) => (
+                      <button
+                        key={pf}
+                        type="button"
+                        onClick={() => onSelectSpace('projects')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] text-xs font-medium cursor-pointer"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-[var(--ocean)]" />
+                        <span>{formatFolderDisplayName(pf)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {activeProjects.length === 0 && projectFolders.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)] py-3">暂无进行中的项目，在上方快速记录或点「新建」立项。</p>
+                )}
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-              <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold">常用工作实战模板</h2>
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpace('skills')}
-                    className="text-xs text-violet-600 dark:text-violet-400 hover:underline cursor-pointer"
-                  >
-                    打开霸气技能库 →
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {(overview?.templates || []).map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => onOpenCreateNote(undefined, tpl.id)}
-                      className="px-3 py-1.5 rounded-xl text-xs border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer"
-                    >
-                      + {tpl.name}
-                    </button>
-                  ))}
-                </div>
+            {/* Panel 2: Open Issues */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
+                  <Swords className="w-4 h-4 text-red-600 dark:text-red-400" />
+                  <span>待解决问题</span>
+                  <span className="font-normal text-[var(--text-muted)]">({urgentIssues.length})</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onSelectSpace('issues')}
+                  className="text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>全部问题</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
               </div>
+              <div className="space-y-1.5">
+                {urgentIssues.map((iss) => {
+                  const prio = PRIORITY_META[iss.priority || 'P2'] || PRIORITY_META.P2;
+                  const bossId = ISSUE_PRIORITY_BOSS[iss.priority || 'P2'] || 'crocodile';
+                  return (
+                    <button
+                      key={iss.id}
+                      type="button"
+                      onClick={() => onSelectNote(iss.id)}
+                      className="w-full text-left px-2.5 py-2 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/50 transition-colors cursor-pointer flex items-center gap-2.5"
+                    >
+                      <CharacterAvatar characterId={bossId} size="xs" rounded="poster" className="op-portrait-tint" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold shrink-0 ${prio.badge}`}>
+                            {prio.short}
+                          </span>
+                          <span className="text-xs font-semibold truncate">{iss.title}</span>
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                          {iss.project ? `${iss.project} · ` : ''}
+                          {iss.excerpt || '待补充现象与根因'}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+                {urgentIssues.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)] py-3">当前无待解决问题。</p>
+                )}
+              </div>
+            </div>
 
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-5 flex flex-col justify-between gap-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--gold)]">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>航海语录</span>
-                  </span>
+            {/* Panel 3: Recent Edited & Visited */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
+                  <Clock className="w-4 h-4 text-[var(--text-muted)]" />
+                  <span>最近访问与编辑</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={onOpenCommandPalette}
+                  className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                >
+                  全文搜索
+                </button>
+              </div>
+              <div className="space-y-1">
+                {recentNotes.map((n) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => onSelectNote(n.id)}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-xs font-medium text-[var(--text-primary)] truncate">{n.title}</span>
+                    <span className="text-[10.5px] text-[var(--text-muted)] shrink-0">
+                      {n.folder ? formatFolderDisplayName(n.folder) : '根目录'} · {n.updated || n.mtimeIso.slice(0, 10)}
+                    </span>
+                  </button>
+                ))}
+                {recentNotes.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)] py-3">暂无记录，新建第一篇工作文档开始积累。</p>
+                )}
+              </div>
+            </div>
+
+            {/* Panel 4: Pending Todos */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold flex items-center gap-1.5 text-[var(--text-primary)]">
+                  <CheckSquare className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  <span>待办事项</span>
+                  <span className="font-normal text-[var(--text-muted)]">({overview?.stats.pendingTodos ?? 0})</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onSelectSpace('todos')}
+                  className="text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>管理待办</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+              <div className="space-y-1">
+                {pendingTodos.map((todo) => (
+                  <div
+                    key={todo.id}
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void onToggleTodo?.(todo)}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                      <span className="text-xs text-[var(--text-primary)] truncate">{todo.text}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectNote(todo.noteId)}
+                      className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--accent)] shrink-0 max-w-[110px] truncate cursor-pointer"
+                    >
+                      {todo.noteTitle}
+                    </button>
+                  </div>
+                ))}
+                {pendingTodos.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)] py-3">当前无待办事项，在上方切到「待办」即可随时添加。</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Straw Hat Quick Tools & Templates Drawer (collapsed by default for clean focus!) */}
+        {!isSingleSpace && (
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-4 py-2.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setCrewExpanded((v) => !v)}
+                className="inline-flex items-center gap-2 text-xs font-bold text-[var(--text-primary)] cursor-pointer hover:text-[var(--accent)]"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" />
+                <span>草帽团快捷工具与模板</span>
+                <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
+                  （乔巴体检 / 布鲁克温故 / 庞克备份 / 模板）
+                </span>
+                {crewExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              <div className="flex items-center gap-3 text-[11px]">
+                <a
+                  href="/api/export/zip"
+                  className="text-sky-600 dark:text-sky-400 hover:underline hidden sm:inline"
+                >
+                  导出备份
+                </a>
+                <button
+                  type="button"
+                  onClick={() => onChangeView('codex')}
+                  className="text-[var(--accent)] hover:underline cursor-pointer"
+                >
+                  海贼图鉴
+                </button>
+              </div>
+            </div>
+
+            {crewExpanded && (
+              <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]/70">
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {STRAW_HAT_CREW.map((member) => {
+                    const ab = CREW_ABILITIES[member.id];
+                    return (
+                      <button
+                        key={member.id}
+                        type="button"
+                        onClick={() => ab?.run()}
+                        className="group flex flex-col items-center gap-1 shrink-0 w-[64px] py-1 rounded-xl hover:bg-[var(--bg-hover)] cursor-pointer"
+                        title={ab?.tip || member.name}
+                      >
+                        <CharacterAvatar character={member} size="md" rounded="full" className="op-portrait-tint" />
+                        <span className="text-[10.5px] font-semibold truncate w-full text-center">
+                          {member.name.replace(/^.*·/, '')}
+                        </span>
+                        <span className="text-[9.5px] text-[var(--accent)] truncate w-full text-center">
+                          {ab?.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]/60">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(overview?.templates || []).slice(0, 6).map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => onOpenCreateNote(undefined, tpl.id)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-[var(--accent)] cursor-pointer"
+                      >
+                        + {tpl.name}
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
                       setQuoteIdx((i) => (i + 1) % ONE_PIECE_QUOTES.length);
                       onRefreshOverview();
                     }}
-                    title="换一句"
-                    className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer max-w-md"
+                    title="点击换一句航海语录"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <CharacterAvatar character={quoteChar} size="xs" ring={false} className="!w-5 !h-5" />
+                    <span className="truncate italic">“{currentQuote.text}”</span>
+                    <RefreshCw className="w-3 h-3 shrink-0" />
                   </button>
                 </div>
-                <div className="flex items-center gap-3">
-                  <CharacterAvatar
-                    character={quoteChar}
-                    size="lg"
-                    rounded="full"
-                    onClick={() => onChangeView('codex')}
-                    className="op-portrait-tint"
-                  />
-                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed italic flex-1">
-                    “{currentQuote.text}”
-                  </p>
-                </div>
-                <div className="text-[11px] text-right text-[var(--text-muted)]">
-                  —— {currentQuote.author}
-                </div>
               </div>
-            </div>
-          </>
+            )}
+          </div>
         )}
       </div>
+
+      {/* Expandable Full WANTED Poster Modal (with transparent bounty formula!) */}
+      {posterOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPosterOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm op-wanted-card rounded-2xl p-5 shadow-2xl space-y-3 text-center relative"
+          >
+            <button
+              type="button"
+              onClick={() => setPosterOpen(false)}
+              className="absolute right-3 top-3 p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <div className="text-xs font-black tracking-[0.28em] text-[#78350f] dark:text-amber-400">
+              WANTED · DEAD OR ALIVE
+            </div>
+            <div className="flex justify-center">
+              <CharacterAvatar
+                character={captainChar}
+                size="poster"
+                rounded="poster"
+                onClick={() => {
+                  setPosterOpen(false);
+                  onChangeView('codex');
+                }}
+                className="op-portrait-tint border-2 border-amber-800/40"
+              />
+            </div>
+            <div>
+              <div className="text-lg font-extrabold">{captainName}</div>
+              <div className="text-xs font-semibold" style={{ color: bounty.rankColor }}>
+                {bounty.rankTitle}
+              </div>
+            </div>
+            <div className="py-2 border-y border-amber-800/20 dark:border-amber-400/25">
+              <div className="text-2xl font-black text-[#854d0e] dark:text-amber-300">
+                {formatBelly(bounty.amount)}
+              </div>
+              <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
+                距下一级目标 {formatBelly(bounty.nextAt)}（{bountyPct}%）
+              </div>
+            </div>
+            <div className="text-left text-[11px] space-y-1 bg-black/5 dark:bg-white/5 rounded-xl p-3">
+              <div className="flex justify-between"><span>项目达成与推进（非空模板）</span><span className="font-semibold">{formatBelly(bounty.breakdown?.projects ?? 0)}</span></div>
+              <div className="flex justify-between"><span>问题排查与解决</span><span className="font-semibold">{formatBelly(bounty.breakdown?.issues ?? 0)}</span></div>
+              <div className="flex justify-between"><span>技能沉淀与 SOP</span><span className="font-semibold">{formatBelly(bounty.breakdown?.skills ?? 0)}</span></div>
+              <div className="flex justify-between"><span>完成待办任务</span><span className="font-semibold">{formatBelly(bounty.breakdown?.tasks ?? 0)}</span></div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

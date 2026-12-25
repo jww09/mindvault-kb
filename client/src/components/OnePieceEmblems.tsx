@@ -125,11 +125,15 @@ export const ISSUE_STATUS_META: Record<string, { label: string; badge: string }>
     badge: 'bg-rose-500/12 text-rose-600 dark:text-rose-400',
   },
   investigating: {
-    label: '攻坚中',
+    label: '排查中',
     badge: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
   },
+  verifying: {
+    label: '待验证',
+    badge: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  },
   resolved: {
-    label: '已捕获',
+    label: '已解决',
     badge: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
   },
   archived: {

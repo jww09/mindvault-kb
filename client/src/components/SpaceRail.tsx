@@ -84,7 +84,7 @@ export const SpaceRail: React.FC<SpaceRailProps> = ({
             onSelectSpace('all');
             onChangeView('dashboard');
           }}
-          title="伟大航路总览 · 工作与技能库"
+          title="工作台首页（回到总览）"
           className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#0f2544] to-[#1e3a5f] border border-amber-500/40 flex items-center justify-center shadow-sm hover:scale-105 transition-transform cursor-pointer shrink-0 mb-1"
         >
           <StrawHatLogo className="w-8 h-8" />

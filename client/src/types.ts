@@ -1,7 +1,7 @@
 export type NoteStatus = 'seed' | 'growing' | 'evergreen' | 'archived';
 export type NoteType = 'note' | 'fleeting' | 'permanent' | 'project' | 'issue' | 'skill' | 'area' | 'resource' | 'daily' | 'moc';
 export type PriorityLevel = 'P0' | 'P1' | 'P2' | 'P3';
-export type IssueStatus = 'open' | 'investigating' | 'resolved' | 'archived';
+export type IssueStatus = 'open' | 'investigating' | 'verifying' | 'resolved' | 'archived';
 export type SkillLevel = 'kenbun' | 'buso' | 'haoshoku';
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = 'dashboard' | 'note' | 'file' | 'graph' | 'ai' | 'codex';
@@ -21,6 +21,9 @@ export interface NoteSummary {
   title: string;
   tags: string[];
   type: string;
+  effectiveType?: string;
+  typeSource?: 'frontmatter' | 'folder' | 'default';
+  archived?: boolean;
   status: NoteStatus | string;
   pinned: boolean;
   created: string | null;
@@ -28,16 +31,44 @@ export interface NoteSummary {
   mtimeMs: number;
   mtimeIso: string;
   excerpt: string;
+  hasPlaceholder?: boolean;
   charCount: number;
   taskStats: TaskStats;
   backlinkCount: number;
   outgoingCount: number;
   priority?: PriorityLevel | null;
+  severity?: 'S0' | 'S1' | 'S2' | 'S3' | null;
   project?: string | null;
   issueStatus?: IssueStatus | null;
   skillLevel?: SkillLevel | null;
   due?: string | null;
   outcome?: string | null;
+  device?: string | null;
+  env?: string | null;
+  nextAction?: string | null;
+  blocked?: boolean;
+  blockedReason?: string | null;
+  verifiedStatus?: 'unverified' | 'offline' | 'hardware' | 'outdated' | 'invalid' | null;
+  verifiedAt?: string | null;
+  sourceIssue?: string | null;
+}
+
+export interface ClassificationConflict {
+  id: string;
+  title: string;
+  folder: string;
+  currentType: string;
+  folderType: string;
+  reason: string;
+}
+
+export interface NoteHistoryItem {
+  versionId: string;
+  fileName: string;
+  noteId: string;
+  hash: string;
+  size: number;
+  savedAt: string;
 }
 
 export interface LinkedIssueItem {
@@ -65,6 +96,12 @@ export interface BountyInfo {
   rankColor: string;
   currentMin: number;
   nextAt: number;
+  breakdown?: {
+    projects: number;
+    issues: number;
+    skills: number;
+    tasks: number;
+  };
 }
 
 export interface WeeklyReportResult {
@@ -209,6 +246,7 @@ export interface VaultOverview {
     statusCounts: Record<string, number>;
     categories: CategoryStat[];
     trashCount?: number;
+    conflicts?: ClassificationConflict[];
     workStats?: WorkStats;
     bounty?: BountyInfo;
   };
@@ -230,6 +268,12 @@ export interface TrashItem {
 export interface SearchResult extends NoteSummary {
   score: number;
   matchSnippet: string;
+  matchLine?: number | null;
+  matchSource?: 'body' | 'code';
+}
+
+export interface SearchFileResult extends WorkFileItem {
+  snippet: string;
 }
 
 export interface GraphNode {

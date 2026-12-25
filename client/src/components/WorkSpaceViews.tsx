@@ -71,8 +71,7 @@ export const ProjectSpaceView: React.FC<{
   const issueCountByProject = useMemo(() => {
     const map = new Map<string, { open: number; total: number }>();
     for (const n of allNotes) {
-      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-      if (!isIssue || !n.project) continue;
+      if ((n.effectiveType || n.type) !== 'issue' || !n.project) continue;
       const curr = map.get(n.project) || { open: 0, total: 0 };
       curr.total += 1;
       const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
@@ -83,9 +82,10 @@ export const ProjectSpaceView: React.FC<{
   }, [allNotes]);
 
   const columns = [
-    { key: 'seed', label: '🧭 筹备规划', color: 'border-amber-500/40' },
-    { key: 'growing', label: '⛵ 航行攻坚中', color: 'border-sky-500/40' },
-    { key: 'evergreen', label: '🏆 已达成上线', color: 'border-emerald-500/40' },
+    { key: 'seed', label: '待启动', color: 'border-amber-500/40' },
+    { key: 'growing', label: '进行中', color: 'border-sky-500/40' },
+    { key: 'verifying', label: '待验证', color: 'border-violet-500/40' },
+    { key: 'evergreen', label: '已完成', color: 'border-emerald-500/40' },
   ];
 
   const renderCard = (n: NoteSummary) => {
@@ -97,7 +97,9 @@ export const ProjectSpaceView: React.FC<{
     return (
       <div
         key={n.id}
-        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 hover:border-[var(--accent)] transition-all space-y-2.5 shadow-2xs"
+        className={`rounded-xl border bg-[var(--bg-elevated)] p-3 hover:border-[var(--accent)] transition-all space-y-2 shadow-2xs ${
+          n.blocked ? 'border-rose-500/50' : 'border-[var(--border-subtle)]'
+        }`}
       >
         <div className="flex items-start justify-between gap-2">
           <button
@@ -107,21 +109,36 @@ export const ProjectSpaceView: React.FC<{
           >
             {n.title}
           </button>
-          {prio && (
-            <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 font-semibold ${prio.badge}`}>
-              {prio.short}
-            </span>
-          )}
+          <div className="flex items-center gap-1 shrink-0">
+            {n.blocked && (
+              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 font-bold">
+                阻塞
+              </span>
+            )}
+            {prio && (
+              <span className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${prio.badge}`}>
+                {prio.short}
+              </span>
+            )}
+          </div>
         </div>
 
-        {n.excerpt && (
+        {n.blocked && n.blockedReason ? (
+          <p className="text-[11px] text-rose-600 dark:text-rose-400 line-clamp-2">
+            阻塞原因：{n.blockedReason}
+          </p>
+        ) : n.nextAction ? (
+          <p className="text-[11px] text-[var(--text-secondary)] line-clamp-2">
+            下一步：{n.nextAction}
+          </p>
+        ) : n.excerpt ? (
           <p className="text-xs text-[var(--text-muted)] line-clamp-2 leading-relaxed">{n.excerpt}</p>
-        )}
+        ) : null}
 
         {pct !== null && (
           <div className="space-y-1">
             <div className="flex justify-between text-[11px] text-[var(--text-muted)]">
-              <span>里程碑进度</span>
+              <span>任务进度</span>
               <span>
                 {n.taskStats.done}/{n.taskStats.total} ({pct}%)
               </span>
@@ -146,7 +163,7 @@ export const ProjectSpaceView: React.FC<{
             {iss && (
               <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400">
                 <Swords className="w-3 h-3" />
-                {iss.open > 0 ? `${iss.open} 待解` : `${iss.total} 问题已清`}
+                {iss.open > 0 ? `${iss.open} 待解` : `${iss.total} 已清`}
               </span>
             )}
           </div>
@@ -157,10 +174,11 @@ export const ProjectSpaceView: React.FC<{
             aria-label="项目阶段"
             className="text-[11px] px-1.5 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--text-secondary)] cursor-pointer focus:outline-none"
           >
-            <option value="seed">筹备</option>
-            <option value="growing">攻坚中</option>
+            <option value="seed">待启动</option>
+            <option value="growing">进行中</option>
+            <option value="verifying">待验证</option>
             <option value="evergreen">已完成</option>
-            <option value="archived">归档</option>
+            <option value="archived">已归档</option>
           </select>
         </div>
       </div>
@@ -307,7 +325,7 @@ export const ProjectSpaceView: React.FC<{
       )}
 
       {viewMode === 'board' ? (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
           {columns.map((col) => {
             const colItems = notes.filter((n) => n.status === col.key || (col.key === 'evergreen' && n.status === 'archived'));
             return (
@@ -631,8 +649,9 @@ export const BountyIssuesView: React.FC<{
           {[
             { id: 'ALL', label: '全部' },
             { id: 'open', label: '待排查' },
-            { id: 'investigating', label: '攻坚中' },
-            { id: 'resolved', label: '已捕获' },
+            { id: 'investigating', label: '排查中' },
+            { id: 'verifying', label: '待验证' },
+            { id: 'resolved', label: '已解决' },
           ].map((s) => (
             <button
               key={s.id}
@@ -710,7 +729,22 @@ export const BountyIssuesView: React.FC<{
                   </button>
                   {n.project && (
                     <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--bg-muted)] text-[var(--text-secondary)]">
-                      🗺️ {n.project}
+                      项目：{n.project}
+                    </span>
+                  )}
+                  {n.device && (
+                    <span className="px-2 py-0.5 rounded-full text-[10.5px] bg-sky-500/10 text-sky-700 dark:text-sky-300">
+                      设备：{n.device}
+                    </span>
+                  )}
+                  {n.verifiedStatus === 'hardware' && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
+                      ✓ 实机已验证
+                    </span>
+                  )}
+                  {n.verifiedStatus === 'offline' && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-sky-500/15 text-sky-700 dark:text-sky-300 font-medium">
+                      离线已验证
                     </span>
                   )}
                 </div>
@@ -729,8 +763,9 @@ export const BountyIssuesView: React.FC<{
                   className={`px-2 py-1 rounded-lg text-xs font-medium cursor-pointer focus:outline-none ${stMeta.badge}`}
                 >
                   <option value="open">待排查</option>
-                  <option value="investigating">攻坚中</option>
-                  <option value="resolved">已捕获</option>
+                  <option value="investigating">排查中</option>
+                  <option value="verifying">待验证</option>
+                  <option value="resolved">已解决</option>
                   <option value="archived">已沉淀</option>
                 </select>
 

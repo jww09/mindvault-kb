@@ -405,3 +405,82 @@ test('VaultService extracts todos, adds new todo, and toggles completion in mark
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('P0-1: explicit type overrides folder, conflicts reported without mutating note, bounty transparent', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir, { dataDir });
+    // Reproduce exact real scenario: type=area inside 01-Projects-当前项目
+    await vault.createNote({
+      folder: '01-Projects-当前项目',
+      title: '问题复盘',
+      content: `---\ntitle: 问题复盘\ntype: area\nstatus: growing\ntags:\n  - 技术沉淀\n---\n# 问题复盘\n\n## 解决方案\n\n\`\`\`bash\n# 记录最终验证有效的命令或代码\n\`\`\`\n`,
+    });
+    const ov1 = vault.getOverview();
+    assert.equal(ov1.stats.workStats.activeProjects, 0, 'explicit type: area must NOT count as project');
+    assert.equal(ov1.stats.bounty.amount, 0, 'area note must NOT inflate bounty');
+    assert.equal(ov1.stats.conflicts.length, 1);
+    assert.equal(ov1.stats.conflicts[0].currentType, 'area');
+
+    // Create 1 project + 2 linked issues
+    await vault.createNote({
+      folder: 'ACT模型部署',
+      title: 'ACT模型部署',
+      content: `---\ntitle: ACT模型部署\ntype: project\nstatus: growing\n---\n# ACT模型部署\n\n真实项目正文。\n`,
+    });
+    await vault.createNote({
+      folder: '07-Issues-悬赏问题',
+      title: 'EtherCAT 通信超时',
+      content: `---\ntitle: EtherCAT 通信超时\ntype: issue\npriority: P1\nissueStatus: open\nproject: ACT模型部署\ndevice: UR5e\n---\n# EtherCAT 通信超时\n\n\`\`\`text\nACK timeout on /dev/ttyUSB0 192.168.2.16\n\`\`\`\n`,
+    });
+    await vault.createNote({
+      folder: '07-Issues-悬赏问题',
+      title: '模型加载报错',
+      content: `---\ntitle: 模型加载报错\ntype: issue\npriority: P2\nissueStatus: open\nproject: ACT模型部署\n---\n# 模型加载报错\n\nmissing model.safetensors\n`,
+    });
+
+    const ov2 = vault.getOverview();
+    assert.equal(ov2.stats.workStats.activeProjects, 1);
+    assert.equal(ov2.stats.workStats.openIssues, 2);
+
+    // P0-3: literal full-text search hits code blocks, comments, paths, IPs, filenames!
+    for (const q of ['验证有效', 'ACK timeout', '/dev/ttyUSB0', '192.168.2.16', 'model.safetensors']) {
+      const hits = vault.search(q);
+      assert.ok(hits.length >= 1, `Expected search hit for literal: ${q}`);
+    }
+    const codeHit = vault.search('验证有效')[0];
+    assert.equal(codeHit.matchSource, 'code');
+    assert.ok(codeHit.matchLine >= 1);
+
+    // Search editable script content too
+    await vault.createTextFile({
+      folder: 'ACT模型部署',
+      fileName: 'start_ethercat.sh',
+      content: '#!/bin/bash\n# bind /dev/ttyUSB0 baud 115200\n',
+    });
+    const fileHits = await vault.searchFiles('/dev/ttyUSB0');
+    assert.equal(fileHits.length, 1);
+    assert.equal(fileHits[0].fileName, 'start_ethercat.sh');
+
+    // Search updates after edit/delete
+    const issueId = '07-Issues-悬赏问题/模型加载报错.md';
+    await vault.updateNote(issueId, { body: '# 模型加载报错\n\n已改为加载 model.bin\n' });
+    assert.equal(vault.search('model.safetensors').length, 0);
+    assert.equal(vault.search('model.bin').length, 1);
+
+    // P0-4: Version history snapshot saved & restored cleanly
+    const hist = await vault.listNoteHistory(issueId);
+    assert.equal(hist.length, 1);
+    await vault.restoreNoteHistory(issueId, hist[0].versionId);
+    assert.equal(vault.search('model.safetensors').length, 1);
+
+    // Workflow: promoteIssueToSkill reuses existing SOP instead of duplicating!
+    const sop1 = await vault.promoteIssueToSkill('07-Issues-悬赏问题/EtherCAT 通信超时.md');
+    const sop2 = await vault.promoteIssueToSkill('07-Issues-悬赏问题/EtherCAT 通信超时.md');
+    assert.equal(sop1.id, sop2.id, 'Repeated SOP generation must reuse existing SOP');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

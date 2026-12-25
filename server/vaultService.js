@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import chokidar from 'chokidar';
 import {
   parseNoteDocument,
@@ -94,8 +95,10 @@ export function sanitizeFilename(name) {
 }
 
 export class VaultService {
-  constructor(vaultDir) {
+  constructor(vaultDir, options = {}) {
     this.vaultDir = path.resolve(vaultDir);
+    this.dataDir = options.dataDir ? path.resolve(options.dataDir) : path.join(path.dirname(this.vaultDir), 'data');
+    this.historyDir = path.join(this.dataDir, 'history');
     this.notes = new Map(); // id (posix relpath) -> full note record
     this.files = new Map(); // id (posix relpath) -> non-md work files (pdf, word, txt, scripts, etc.)
     this.templates = []; // templates inside _templates/
@@ -105,6 +108,90 @@ export class VaultService {
     this.trashCount = 0;
     this.watcher = null;
     this.internalWriteLockUntil = 0;
+  }
+
+  /** Single source of truth for classifying a note: explicit frontmatter `type` always wins. */
+  classifyNote(note) {
+    if (note.hasExplicitType && note.type && note.type !== 'note') {
+      return { effectiveType: note.type, typeSource: 'frontmatter' };
+    }
+    const top = note.topCategory || '';
+    if (top === '01-Projects-当前项目') return { effectiveType: 'project', typeSource: 'folder' };
+    if (top === '07-Issues-悬赏问题') return { effectiveType: 'issue', typeSource: 'folder' };
+    if (top === '08-Skills-技能沉淀') return { effectiveType: 'skill', typeSource: 'folder' };
+    if (top === '03-Resources-知识资源') return { effectiveType: 'resource', typeSource: 'folder' };
+    if (top === '05-Daily-日记复盘') return { effectiveType: 'daily', typeSource: 'folder' };
+    if (top === '00-Inbox-灵感收件箱') return { effectiveType: 'fleeting', typeSource: 'folder' };
+    if (top === '04-Zettelkasten-永久卡片') return { effectiveType: 'permanent', typeSource: 'folder' };
+    if (top === '02-Areas-长期领域') return { effectiveType: 'area', typeSource: 'folder' };
+    return { effectiveType: 'note', typeSource: 'default' };
+  }
+
+  getHistoryKey(noteId) {
+    return crypto.createHash('sha1').update(toPosix(noteId)).digest('hex').slice(0, 16);
+  }
+
+  async saveHistorySnapshot(noteId, rawContent) {
+    try {
+      if (!rawContent) return;
+      const dir = path.join(this.historyDir, this.getHistoryKey(noteId));
+      await fs.mkdir(dir, { recursive: true });
+      const manifestFile = path.join(dir, 'manifest.json');
+      let list = [];
+      try {
+        list = JSON.parse(await fs.readFile(manifestFile, 'utf8'));
+        if (!Array.isArray(list)) list = [];
+      } catch {
+        list = [];
+      }
+      const contentHash = crypto.createHash('sha1').update(rawContent).digest('hex').slice(0, 12);
+      if (list[0]?.hash === contentHash) return;
+
+      const versionId = `${Date.now()}-${contentHash}`;
+      const fileName = `${versionId}.md`;
+      await fs.writeFile(path.join(dir, fileName), rawContent, 'utf8');
+      list.unshift({
+        versionId,
+        fileName,
+        noteId: toPosix(noteId),
+        hash: contentHash,
+        size: Buffer.byteLength(rawContent, 'utf8'),
+        savedAt: new Date().toISOString(),
+      });
+      const trimmed = list.slice(0, 20);
+      for (const old of list.slice(20)) {
+        await fs.unlink(path.join(dir, old.fileName)).catch(() => {});
+      }
+      await fs.writeFile(manifestFile, JSON.stringify(trimmed, null, 2), 'utf8');
+    } catch {
+      // Never block note save if snapshot write fails
+    }
+  }
+
+  async listNoteHistory(noteId) {
+    const cleanId = toPosix(noteId);
+    const dir = path.join(this.historyDir, this.getHistoryKey(cleanId));
+    try {
+      const list = JSON.parse(await fs.readFile(path.join(dir, 'manifest.json'), 'utf8'));
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getNoteHistoryContent(noteId, versionId) {
+    const cleanId = toPosix(noteId);
+    const list = await this.listNoteHistory(cleanId);
+    const entry = list.find((item) => item.versionId === versionId);
+    if (!entry) throw new Error('历史版本不存在');
+    const abs = path.join(this.historyDir, this.getHistoryKey(cleanId), entry.fileName);
+    const content = await fs.readFile(abs, 'utf8');
+    return { ...entry, content };
+  }
+
+  async restoreNoteHistory(noteId, versionId) {
+    const snap = await this.getNoteHistoryContent(noteId, versionId);
+    return this.updateNote(noteId, { rawContent: snap.content });
   }
 
   getTrashDir() {
@@ -315,6 +402,7 @@ export class VaultService {
   toSummary(note) {
     const backlinkCount = (this.backlinks.get(note.id) || []).length;
     const outgoingCount = note.outgoingLinks.filter((l) => l.resolved).length;
+    const { effectiveType, typeSource } = this.classifyNote(note);
     return {
       id: note.id,
       fileName: note.fileName,
@@ -324,6 +412,9 @@ export class VaultService {
       title: note.title,
       tags: note.tags,
       type: note.type,
+      effectiveType,
+      typeSource,
+      archived: Boolean(note.archived),
       status: note.status,
       pinned: note.pinned,
       created: note.created,
@@ -331,16 +422,26 @@ export class VaultService {
       mtimeMs: note.mtimeMs,
       mtimeIso: note.mtimeIso,
       excerpt: note.excerpt,
+      hasPlaceholder: Boolean(note.hasPlaceholder),
       charCount: note.charCount,
       taskStats: note.taskStats,
       backlinkCount,
       outgoingCount,
       priority: note.priority,
+      severity: note.severity,
       project: note.project,
       issueStatus: note.issueStatus,
       skillLevel: note.skillLevel,
       due: note.due,
       outcome: note.outcome,
+      device: note.device,
+      env: note.env,
+      nextAction: note.nextAction,
+      blocked: Boolean(note.blocked),
+      blockedReason: note.blockedReason,
+      verifiedStatus: note.verifiedStatus,
+      verifiedAt: note.verifiedAt,
+      sourceIssue: note.sourceIssue,
     };
   }
 
@@ -415,42 +516,67 @@ export class VaultService {
     let totalTasks = 0;
     let doneTasks = 0;
     let totalLinks = 0;
-    let bountyAmount = 10_000_000; // Initial crew bounty
+    let bountyBase = 0;
+    let bountyProjects = 0;
+    let bountyIssues = 0;
+    let bountySkills = 0;
+    let bountyTasks = 0;
+    const conflicts = [];
 
     for (const n of notes) {
       if (n.status in statusCounts) statusCounts[n.status] += 1;
       totalTasks += n.taskStats.total;
       doneTasks += n.taskStats.done;
       totalLinks += n.outgoingCount;
-      bountyAmount += n.taskStats.done * 5_000_000;
+      bountyTasks += n.taskStats.done * 5_000_000;
 
-      const isProject = n.type === 'project' || n.topCategory === '01-Projects-当前项目';
-      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
-      const isSkill =
-        n.type === 'skill' ||
-        n.topCategory === '08-Skills-技能沉淀' ||
-        n.topCategory === '03-Resources-知识资源';
+      // Single source of truth: use effectiveType (explicit frontmatter `type` always wins!)
+      const eff = n.effectiveType;
+      const isProject = eff === 'project';
+      const isIssue = eff === 'issue';
+      const isSkill = eff === 'skill' || eff === 'resource';
+
+      // Detect directory vs explicit type conflicts without silently rewriting user files
+      const folderExpected =
+        n.topCategory === '01-Projects-当前项目'
+          ? 'project'
+          : n.topCategory === '07-Issues-悬赏问题'
+            ? 'issue'
+            : n.topCategory === '08-Skills-技能沉淀'
+              ? 'skill'
+              : null;
+      if (folderExpected && n.typeSource === 'frontmatter' && eff !== folderExpected && !n.archived) {
+        conflicts.push({
+          id: n.id,
+          title: n.title,
+          folder: n.folder,
+          currentType: eff,
+          folderType: folderExpected,
+          reason: `位于「${n.topCategory}」目录下，但显式类型设为「${eff}」；统计已按显式类型处理`,
+        });
+      }
 
       if (isProject) {
         projectNameSet.add(n.title);
-        if (n.status === 'evergreen' || n.status === 'archived') {
+        if (n.status === 'evergreen' || n.archived) {
           workStats.completedProjects += 1;
-          bountyAmount += 150_000_000;
+          bountyProjects += 150_000_000;
         } else {
           workStats.activeProjects += 1;
-          bountyAmount += 50_000_000;
+          // Only award active-project bounty once it isn't an empty template placeholder
+          if (!n.hasPlaceholder) bountyProjects += 30_000_000;
         }
       }
       if (n.project) projectNameSet.add(n.project);
 
       if (isIssue) {
-        const iStatus = n.issueStatus || (n.status === 'evergreen' || n.status === 'archived' ? 'resolved' : 'open');
+        const iStatus = n.issueStatus || (n.status === 'evergreen' || n.archived ? 'resolved' : 'open');
         if (iStatus === 'resolved' || iStatus === 'archived') {
           workStats.resolvedIssues += 1;
-          bountyAmount += ISSUE_BOUNTY_MAP[n.priority || 'P2'] || 100_000_000;
-        } else if (iStatus === 'investigating') {
+          bountyIssues += ISSUE_BOUNTY_MAP[n.priority || 'P2'] || 100_000_000;
+        } else if (iStatus === 'investigating' || iStatus === 'verifying') {
           workStats.investigatingIssues += 1;
-          bountyAmount += 20_000_000;
+          bountyIssues += 20_000_000;
         } else {
           workStats.openIssues += 1;
         }
@@ -460,13 +586,13 @@ export class VaultService {
         workStats.skillsCount += 1;
         const lvl = n.skillLevel || (n.status === 'evergreen' ? 'haoshoku' : n.status === 'growing' ? 'buso' : 'kenbun');
         if (lvl in workStats.skillLevelCounts) workStats.skillLevelCounts[lvl] += 1;
-        if (lvl === 'haoshoku') bountyAmount += 200_000_000;
-        else if (lvl === 'buso') bountyAmount += 80_000_000;
-        else bountyAmount += 30_000_000;
-      } else if (!isProject && !isIssue) {
-        bountyAmount += 15_000_000;
+        if (lvl === 'haoshoku') bountySkills += 200_000_000;
+        else if (lvl === 'buso') bountySkills += 80_000_000;
+        else bountySkills += 30_000_000;
       }
     }
+
+    const bountyAmount = bountyBase + bountyProjects + bountyIssues + bountySkills + bountyTasks;
 
     workStats.projectsList = Array.from(projectNameSet).sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
@@ -502,6 +628,7 @@ export class VaultService {
         statusCounts,
         categories,
         trashCount: this.trashCount,
+        conflicts,
         workStats,
         bounty: {
           amount: bountyAmount,
@@ -509,6 +636,12 @@ export class VaultService {
           rankColor: rank.color,
           currentMin: rank.min,
           nextAt: rank.nextAt,
+          breakdown: {
+            projects: bountyProjects,
+            issues: bountyIssues,
+            skills: bountySkills,
+            tasks: bountyTasks,
+          },
         },
       },
       randomReview,
@@ -661,12 +794,15 @@ export class VaultService {
       throw new Error(`笔记不存在: ${cleanId}`);
     }
     const absFile = this.resolveSafePath(cleanId);
-    let nextRaw;
+    const existing = this.notes.get(cleanId);
+    if (existing?.rawContent) {
+      await this.saveHistorySnapshot(cleanId, existing.rawContent);
+    }
 
+    let nextRaw;
     if (typeof rawContent === 'string') {
       nextRaw = rawContent;
     } else {
-      const existing = this.notes.get(cleanId);
       const nextFm = {
         ...existing.frontmatter,
         ...(frontmatter || {}),
@@ -832,8 +968,23 @@ export class VaultService {
     }
     const today = formatLocalDate();
     const skillTitle = `${issue.title}-经验沉淀`;
-    const skillTags = Array.from(new Set([...(issue.tags || []), '技能沉淀', '实战经验']));
-    const body = `\n# ${skillTitle}\n\n> [!TIP] 来源悬赏问题\n> 由工作问题 [[${issue.title}]] 实战解决后提炼沉淀${issue.project ? `（所属项目：${issue.project}）` : ''}。\n\n## 一、核心原理与适用场景\n\n- **触发场景**：\n- **本质原因**：\n\n## 二、可复用解决方案 / SOP\n\n${issue.outcome ? `> 核心结论：${issue.outcome}\n\n` : ''}1. \n2. \n\n## 三、常用命令与代码片段\n\n\`\`\`bash\n# 粘贴可复用的排查命令或修复模板\n\`\`\`\n\n## 四、避坑检查清单\n\n- [ ] 下次同类场景先排查的关键点\n\n## 关联记录\n\n- 原始问题：[[${issue.title}]]\n${issue.project ? `- 关联项目：[[${issue.project}]]\n` : ''}`;
+    // Reuse existing linked SOP instead of creating duplicate copies
+    const existingSop = Array.from(this.notes.values()).find(
+      (n) =>
+        (n.sourceIssue && n.sourceIssue === issue.id) ||
+        n.title === skillTitle ||
+        n.baseName === skillTitle
+    );
+    if (existingSop) {
+      return this.getNote(existingSop.id);
+    }
+
+    const skillTags = Array.from(new Set([...(issue.tags || []), '技能沉淀', 'SOP']));
+    const envBlock =
+      issue.device || issue.env
+        ? `- **设备 / 型号**：${issue.device || '未填写'}\n- **环境 / 版本**：${issue.env || '未填写'}\n`
+        : '- **适用环境 / 版本**：\n- **关联设备**：\n';
+    const body = `\n# ${skillTitle}\n\n> [!TIP] 来源问题\n> 由工作问题 [[${issue.title}]] 解决后提炼为可复用 SOP${issue.project ? `（所属项目：${issue.project}）` : ''}。\n\n## 一、适用范围与环境\n\n${envBlock}\n## 二、根因与标准排查步骤\n\n${issue.outcome ? `> 核心结论：${issue.outcome}\n\n` : ''}1. \n2. \n\n## 三、验证有效的命令 / 代码\n\n\`\`\`bash\n# 记录已验证可复用的命令或代码\n\`\`\`\n\n## 四、验证结果与回退预案\n\n- [ ] 离线验证通过\n- [ ] 实机 / 生产环境验证通过\n- **回退方式**：\n\n## 关联记录\n\n- 原始问题：[[${issue.title}]]\n${issue.project ? `- 关联项目：[[${issue.project}]]\n` : ''}`;
 
     const skillNote = await this.createNote({
       folder: '08-Skills-技能沉淀',
@@ -844,7 +995,11 @@ export class VaultService {
           type: 'skill',
           status: 'growing',
           skillLevel: 'buso',
+          verifiedStatus: issue.verifiedStatus || 'unverified',
+          device: issue.device || undefined,
+          env: issue.env || undefined,
           project: issue.project || undefined,
+          sourceIssue: issue.id,
           tags: skillTags,
           created: today,
           updated: today,
@@ -1407,40 +1562,66 @@ export class VaultService {
   }
 
   search(query = '', filters = {}) {
-    const { tag, folder, status, type } = filters;
-    const terms = tokenizeQuery(query);
+    const {
+      tag,
+      folder,
+      status,
+      type,
+      project,
+      verifiedStatus,
+      includeArchived = false,
+    } = filters;
+    const rawQuery = String(query || '').trim();
+    const fullQuery = rawQuery.toLowerCase();
+    const terms = tokenizeQuery(rawQuery);
     const results = [];
 
     for (const note of this.notes.values()) {
+      const summary = this.toSummary(note);
+      if (!includeArchived && summary.archived && !status) continue;
       if (tag && !note.tags.includes(tag)) continue;
       if (folder && !(note.folder === folder || note.folder.startsWith(`${folder}/`))) continue;
       if (status && note.status !== status) continue;
-      if (type && note.type !== type) continue;
+      if (type && summary.effectiveType !== type && note.type !== type) continue;
+      if (project && (note.project || '') !== project && note.title !== project) continue;
+      if (verifiedStatus && (note.verifiedStatus || 'unverified') !== verifiedStatus) continue;
 
-      if (terms.length === 0) {
+      if (!fullQuery) {
         results.push({
-          ...this.toSummary(note),
+          ...summary,
           score: note.pinned ? 10 : 1,
           matchSnippet: note.excerpt,
+          matchLine: null,
         });
         continue;
       }
 
+      // Full searchable body INCLUDES all fenced code blocks, terminal commands, IPs, paths, comments & tables!
+      const searchableBody = note.searchText || note.body || '';
       const titleLower = note.title.toLowerCase();
       const tagsLower = note.tags.join(' ').toLowerCase();
       const folderLower = note.folder.toLowerCase();
+      const metaLower = [note.project, note.device, note.env, note.outcome, note.nextAction, note.blockedReason]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
       const headingsLower = note.headings.map((h) => h.text).join(' ').toLowerCase();
-      const bodyLower = note.plainText.toLowerCase();
+      const bodyLower = searchableBody.toLowerCase();
 
       let score = 0;
       let matchedAll = true;
       let firstMatchPos = -1;
+      let matchSource = 'body';
 
-      // Exact phrase bonus
-      const fullQuery = query.trim().toLowerCase();
-      if (fullQuery) {
-        if (titleLower.includes(fullQuery)) score += 20;
-        if (bodyLower.includes(fullQuery)) score += 6;
+      // Exact literal substring match (handles /dev/ttyUSB0, 192.168.2.16, ACK timeout, model.safetensors, 验证有效)
+      if (titleLower.includes(fullQuery)) score += 25;
+      if (metaLower.includes(fullQuery)) score += 12;
+      if (tagsLower.includes(fullQuery)) score += 10;
+      if (headingsLower.includes(fullQuery)) score += 8;
+      const literalBodyIdx = bodyLower.indexOf(fullQuery);
+      if (literalBodyIdx !== -1) {
+        score += 14;
+        firstMatchPos = literalBodyIdx;
       }
 
       for (const term of terms) {
@@ -1451,6 +1632,10 @@ export class VaultService {
         }
         if (tagsLower.includes(term)) {
           score += 6;
+          termHits++;
+        }
+        if (metaLower.includes(term)) {
+          score += 5;
           termHits++;
         }
         if (headingsLower.includes(term)) {
@@ -1472,26 +1657,71 @@ export class VaultService {
         }
       }
 
-      if (score > 0 && (matchedAll || score >= 8)) {
+      if (score > 0 && (matchedAll || literalBodyIdx !== -1 || score >= 8)) {
         let matchSnippet = note.excerpt;
+        let matchLine = null;
         if (firstMatchPos !== -1) {
+          const lineStart = searchableBody.lastIndexOf('\n', firstMatchPos) + 1;
+          const lineEndRaw = searchableBody.indexOf('\n', firstMatchPos);
+          const lineEnd = lineEndRaw === -1 ? searchableBody.length : lineEndRaw;
+          matchLine = searchableBody.slice(0, firstMatchPos).split('\n').length;
+          const lineText = searchableBody.slice(lineStart, lineEnd).trim();
           const start = Math.max(0, firstMatchPos - 40);
-          const end = Math.min(note.plainText.length, firstMatchPos + 120);
+          const end = Math.min(searchableBody.length, firstMatchPos + Math.max(fullQuery.length, 20) + 90);
+          const rawSnippet = (lineText.length >= fullQuery.length && lineText.length <= 180)
+            ? lineText
+            : searchableBody.slice(start, end).replace(/\s+/g, ' ');
           matchSnippet =
-            (start > 0 ? '...' : '') +
-            note.plainText.slice(start, end) +
-            (end < note.plainText.length ? '...' : '');
+            (start > 0 && rawSnippet !== lineText ? '...' : '') +
+            rawSnippet +
+            (end < searchableBody.length && rawSnippet !== lineText ? '...' : '');
+          // Check if match is inside a fenced code block
+          const fenceCountBefore = (searchableBody.slice(0, firstMatchPos).match(/^\s*```/gm) || []).length;
+          if (fenceCountBefore % 2 === 1) matchSource = 'code';
         }
         results.push({
-          ...this.toSummary(note),
+          ...summary,
           score,
           matchSnippet,
+          matchLine,
+          matchSource,
         });
       }
     }
 
     results.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
     return results;
+  }
+
+  async searchFiles(query = '', filters = {}) {
+    const fullQuery = String(query || '').trim().toLowerCase();
+    const { folder } = filters;
+    const matches = [];
+    for (const file of this.files.values()) {
+      if (folder && !(file.folder === folder || file.folder.startsWith(`${folder}/`))) continue;
+      if (!fullQuery) continue;
+      const nameHit = file.fileName.toLowerCase().includes(fullQuery) || file.folder.toLowerCase().includes(fullQuery);
+      let snippet = '';
+      let matchedContent = false;
+      if (file.editable && file.size <= 512 * 1024) {
+        try {
+          const text = await fs.readFile(this.resolveSafePath(file.id), 'utf8');
+          const idx = text.toLowerCase().indexOf(fullQuery);
+          if (idx !== -1) {
+            matchedContent = true;
+            const start = Math.max(0, idx - 30);
+            const end = Math.min(text.length, idx + fullQuery.length + 80);
+            snippet = text.slice(start, end).replace(/\s+/g, ' ').trim();
+          }
+        } catch {
+          // ignore unreadable files
+        }
+      }
+      if (nameHit || matchedContent) {
+        matches.push({ ...file, snippet: snippet || `位于 ${file.folder || '根目录'}` });
+      }
+    }
+    return matches.slice(0, 20);
   }
 
   findRelevantNotesForQuery(query, limit = 6, priorityNoteId = null) {

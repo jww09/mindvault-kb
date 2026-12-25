@@ -26,7 +26,7 @@ export async function createApp(options = {}) {
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
   const clientDistDir = options.clientDistDir ?? CLIENT_DIST_DIR;
 
-  const vaultService = new VaultService(vaultDir);
+  const vaultService = new VaultService(vaultDir, { dataDir });
   await vaultService.rebuildIndex();
   const settingsStore = createSettingsStore(dataDir);
 
@@ -588,15 +588,66 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Full-text & metadata search
-  app.get('/api/search', (req, res) => {
-    const q = String(req.query.q || '');
-    const tag = req.query.tag ? String(req.query.tag) : undefined;
-    const folder = req.query.folder ? String(req.query.folder) : undefined;
-    const status = req.query.status ? String(req.query.status) : undefined;
-    const type = req.query.type ? String(req.query.type) : undefined;
-    const results = vaultService.search(q, { tag, folder, status, type });
-    res.json({ results, total: results.length });
+  // Note version history (automatic local snapshots in data/history/)
+  app.get('/api/notes/history', async (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
+      const items = await vaultService.listNoteHistory(id);
+      res.json({ items });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/notes/history/content', async (req, res, next) => {
+    try {
+      const id = String(req.query.id || '');
+      const versionId = String(req.query.versionId || '');
+      if (!id || !versionId) return res.status(400).json({ error: '缺少参数' });
+      const snap = await vaultService.getNoteHistoryContent(id, versionId);
+      res.json(snap);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/notes/history/restore', async (req, res, next) => {
+    try {
+      const { id, versionId } = req.body || {};
+      if (!id || !versionId) return res.status(400).json({ error: '缺少参数' });
+      const note = await vaultService.restoreNoteHistory(id, versionId);
+      res.json({ note });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Full-text & metadata search (including fenced code blocks, commands, logs, and editable files)
+  app.get('/api/search', async (req, res, next) => {
+    try {
+      const q = String(req.query.q || '');
+      const tag = req.query.tag ? String(req.query.tag) : undefined;
+      const folder = req.query.folder ? String(req.query.folder) : undefined;
+      const status = req.query.status ? String(req.query.status) : undefined;
+      const type = req.query.type ? String(req.query.type) : undefined;
+      const project = req.query.project ? String(req.query.project) : undefined;
+      const verifiedStatus = req.query.verifiedStatus ? String(req.query.verifiedStatus) : undefined;
+      const includeArchived = req.query.includeArchived === 'true';
+      const results = vaultService.search(q, {
+        tag,
+        folder,
+        status,
+        type,
+        project,
+        verifiedStatus,
+        includeArchived,
+      });
+      const fileResults = q.trim() ? await vaultService.searchFiles(q, { folder }) : [];
+      res.json({ results, fileResults, total: results.length + fileResults.length });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Knowledge graph

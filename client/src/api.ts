@@ -3,6 +3,8 @@ import type {
   AppSettings,
   GraphData,
   NoteDetail,
+  NoteHistoryItem,
+  SearchFileResult,
   SearchResult,
   TrashItem,
   VaultOverview,
@@ -212,15 +214,45 @@ export const api = {
       { method: 'DELETE' }
     ),
 
-  search: (params: { q?: string; tag?: string; folder?: string; status?: string; type?: string }) => {
+  search: (params: {
+    q?: string;
+    tag?: string;
+    folder?: string;
+    status?: string;
+    type?: string;
+    project?: string;
+    verifiedStatus?: string;
+    includeArchived?: boolean;
+  }) => {
     const qs = new URLSearchParams();
     if (params.q) qs.set('q', params.q);
     if (params.tag) qs.set('tag', params.tag);
     if (params.folder) qs.set('folder', params.folder);
     if (params.status) qs.set('status', params.status);
     if (params.type) qs.set('type', params.type);
-    return requestJson<{ results: SearchResult[]; total: number }>(`/api/search?${qs.toString()}`);
+    if (params.project) qs.set('project', params.project);
+    if (params.verifiedStatus) qs.set('verifiedStatus', params.verifiedStatus);
+    if (params.includeArchived) qs.set('includeArchived', 'true');
+    return requestJson<{
+      results: SearchResult[];
+      fileResults?: SearchFileResult[];
+      total: number;
+    }>(`/api/search?${qs.toString()}`);
   },
+
+  listNoteHistory: (id: string) =>
+    requestJson<{ items: NoteHistoryItem[] }>(`/api/notes/history?id=${encodeURIComponent(id)}`),
+
+  getNoteHistoryContent: (id: string, versionId: string) =>
+    requestJson<NoteHistoryItem & { content: string }>(
+      `/api/notes/history/content?id=${encodeURIComponent(id)}&versionId=${encodeURIComponent(versionId)}`
+    ),
+
+  restoreNoteHistory: (id: string, versionId: string) =>
+    requestJson<{ note: NoteDetail }>('/api/notes/history/restore', {
+      method: 'POST',
+      body: JSON.stringify({ id, versionId }),
+    }),
 
   getGraph: () => requestJson<GraphData>('/api/graph'),
 

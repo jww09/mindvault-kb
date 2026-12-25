@@ -65,6 +65,14 @@ export default function App() {
   const [activeView, setActiveView] = useState<ViewMode>('dashboard');
   const [activeNote, setActiveNote] = useState<NoteDetail | null>(null);
   const [activeFile, setActiveFile] = useState<WorkFileItem | null>(null);
+  const [recentNoteIds, setRecentNoteIds] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('kb-recent-note-ids') || '[]');
+      return Array.isArray(saved) ? saved.slice(0, 12) : [];
+    } catch {
+      return [];
+    }
+  });
   const [editorLayout, setEditorLayout] = useState<EditorLayout>('live');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -194,6 +202,13 @@ export default function App() {
         setActiveNote(detail);
         setActiveView('note');
         registerNoteInTabsAndHistory(detail, pushHistory);
+        setRecentNoteIds((prev) => {
+          const next = [detail.id, ...prev.filter((x) => x !== detail.id)].slice(0, 12);
+          try {
+            localStorage.setItem('kb-recent-note-ids', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打开笔记失败');
       }
@@ -504,14 +519,41 @@ export default function App() {
 
   const handleSelectSpace = useCallback(
     (spaceId: string) => {
+      const targetSpace = allSpaces.find((s) => s.id === spaceId);
       setActiveSpaceId(spaceId);
       setSidebarCollapsed(false);
       setFocusMode(false);
-      if (activeView === 'graph' || activeView === 'ai') {
+      // P0-2 Fix: never leave a previous space's document editable in an unrelated/empty space
+      if (!targetSpace || targetSpace.id === 'all') {
+        if (activeView === 'graph' || activeView === 'ai' || activeView === 'codex') {
+          setActiveView('dashboard');
+        }
+        return;
+      }
+      if (targetSpace.id === 'todos') {
+        setActiveView('dashboard');
+        return;
+      }
+      if (activeView === 'note' && activeNote) {
+        const eff = activeNote.effectiveType || activeNote.type;
+        const belongs =
+          targetSpace.id === 'issues'
+            ? eff === 'issue' || activeNote.topCategory === '07-Issues-悬赏问题'
+            : targetSpace.id === 'skills'
+              ? eff === 'skill' || eff === 'resource' || activeNote.topCategory === '08-Skills-技能沉淀'
+              : targetSpace.folders.length === 0 ||
+                targetSpace.folders.some(
+                  (f) => activeNote.folder === f || activeNote.folder.startsWith(`${f}/`)
+                ) ||
+                (targetSpace.id === 'projects' && eff === 'project');
+        if (!belongs) {
+          setActiveView('dashboard');
+        }
+      } else {
         setActiveView('dashboard');
       }
     },
-    [activeView]
+    [allSpaces, activeNote, activeView]
   );
 
   const handleCreateCustomSpace = useCallback(
@@ -772,6 +814,7 @@ export default function App() {
             kbSubtitle={kbSubtitle}
             captainName={captainName}
             captainAvatar={captainAvatar}
+            recentNoteIds={recentNoteIds}
             onQuickCapture={handleQuickCapture}
             onToggleTodo={async (todo) => {
               try {
@@ -966,8 +1009,14 @@ export default function App() {
       <CommandPalette
         open={commandOpen}
         isDark={isDark}
+        currentSpaceFolder={activeSpace.id !== 'all' ? activeSpace.defaultFolder : undefined}
+        currentSpaceName={activeSpace.name}
         onClose={() => setCommandOpen(false)}
         onSelectNote={(id) => void openNoteById(id)}
+        onSelectFile={(file) => {
+          setActiveFile(file);
+          setActiveView('file');
+        }}
         onChangeView={setActiveView}
         onOpenCreateNote={() =>
           setCreateNoteState({

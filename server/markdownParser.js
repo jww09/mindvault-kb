@@ -109,7 +109,7 @@ export function extractTaskStats(content) {
 }
 
 /**
- * Produce plain-text excerpt for previews and search snippets.
+ * Produce clean plain-text excerpt for UI previews (without raw fence noise).
  */
 export function toPlainText(markdown) {
   return String(markdown || '')
@@ -124,6 +124,35 @@ export function toPlainText(markdown) {
     .replace(/[*_~>-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Produce full searchable text preserving ALL fenced code blocks, terminal commands,
+ * comments, file paths, IP addresses, tables, and inline code literals.
+ */
+export function toSearchableText(markdown) {
+  return String(markdown || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1 ')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 $2')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$1 $2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1');
+}
+
+const TEMPLATE_PLACEHOLDER_PATTERNS = [
+  /粘贴关键错误日志或复现条件/,
+  /记录最终验证有效的命令或代码/,
+  /粘贴可复用的排查命令或修复模板/,
+  /此处填写/,
+  /待补充/,
+];
+
+export function isTemplatePlaceholderText(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (s.length < 24 && TEMPLATE_PLACEHOLDER_PATTERNS.some((rx) => rx.test(s))) return true;
+  const hitCount = TEMPLATE_PLACEHOLDER_PATTERNS.filter((rx) => rx.test(s)).length;
+  return hitCount >= 2;
 }
 
 /**
@@ -162,17 +191,26 @@ export function parseNoteDocument(rawContent, fallbackTitle = '未命名笔记')
 
   const links = extractWikiLinks(body);
   const plainText = toPlainText(body);
-  const excerpt = plainText.slice(0, 160);
+  const searchText = toSearchableText(body);
+  const cleanExcerpt = isTemplatePlaceholderText(plainText) ? '' : plainText.slice(0, 160);
   const taskStats = extractTaskStats(body);
   const charCount = body.replace(/\s+/g, '').length;
 
   const validPriorities = new Set(['P0', 'P1', 'P2', 'P3']);
-  const validIssueStatuses = new Set(['open', 'investigating', 'resolved', 'archived']);
+  const validSeverities = new Set(['S0', 'S1', 'S2', 'S3']);
+  const validIssueStatuses = new Set(['open', 'investigating', 'verifying', 'resolved', 'archived']);
   const validSkillLevels = new Set(['kenbun', 'buso', 'haoshoku']);
+  const validVerified = new Set(['unverified', 'offline', 'hardware', 'outdated', 'invalid']);
 
   const rawPriority = typeof data.priority === 'string' ? data.priority.trim().toUpperCase() : '';
+  const rawSeverity = typeof data.severity === 'string' ? data.severity.trim().toUpperCase() : '';
   const rawIssueStatus = typeof data.issueStatus === 'string' ? data.issueStatus.trim().toLowerCase() : '';
   const rawSkillLevel = typeof data.skillLevel === 'string' ? data.skillLevel.trim().toLowerCase() : '';
+  const rawVerified = typeof data.verifiedStatus === 'string' ? data.verifiedStatus.trim().toLowerCase() : '';
+
+  const explicitType = typeof data.type === 'string' && data.type.trim() ? data.type.trim() : null;
+  const status = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : 'seed';
+  const archived = Boolean(data.archived === true || status === 'archived');
 
   return {
     title,
@@ -183,21 +221,37 @@ export function parseNoteDocument(rawContent, fallbackTitle = '未命名笔记')
     fmTags,
     links,
     headings,
-    excerpt,
+    excerpt: cleanExcerpt,
     plainText,
+    searchText,
+    hasPlaceholder: isTemplatePlaceholderText(plainText),
     taskStats,
     charCount,
-    type: typeof data.type === 'string' ? data.type : 'note',
-    status: typeof data.status === 'string' ? data.status : 'seed',
+    type: explicitType || 'note',
+    hasExplicitType: Boolean(explicitType && explicitType !== 'note'),
+    status,
+    archived,
     pinned: Boolean(data.pinned),
     created: data.created ? String(data.created) : null,
     updated: data.updated ? String(data.updated) : null,
     priority: validPriorities.has(rawPriority) ? rawPriority : null,
+    severity: validSeverities.has(rawSeverity) ? rawSeverity : null,
     project: typeof data.project === 'string' && data.project.trim() ? data.project.trim() : null,
     issueStatus: validIssueStatuses.has(rawIssueStatus) ? rawIssueStatus : null,
     skillLevel: validSkillLevels.has(rawSkillLevel) ? rawSkillLevel : null,
     due: data.due ? String(data.due).slice(0, 10) : null,
     outcome: typeof data.outcome === 'string' && data.outcome.trim() ? data.outcome.trim() : null,
+    device: typeof data.device === 'string' && data.device.trim() ? data.device.trim() : null,
+    env: typeof data.env === 'string' && data.env.trim() ? data.env.trim() : null,
+    nextAction: typeof data.nextAction === 'string' && data.nextAction.trim() ? data.nextAction.trim() : null,
+    blocked: Boolean(data.blocked),
+    blockedReason:
+      typeof data.blockedReason === 'string' && data.blockedReason.trim()
+        ? data.blockedReason.trim()
+        : null,
+    verifiedStatus: validVerified.has(rawVerified) ? rawVerified : null,
+    verifiedAt: data.verifiedAt ? String(data.verifiedAt).slice(0, 10) : null,
+    sourceIssue: typeof data.sourceIssue === 'string' && data.sourceIssue.trim() ? data.sourceIssue.trim() : null,
   };
 }
 

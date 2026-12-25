@@ -136,7 +136,36 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [renamingFileId, setRenamingFileId] = useState<string | null>(null);
   const [renameFileInput, setRenameFileInput] = useState('');
   const [dragFolder, setDragFolder] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('kb-sidebar-width'));
+      if (saved >= 200 && saved <= 420) return saved;
+    } catch {}
+    return 252;
+  });
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const searchHotkey = isMac ? '⌘K' : 'Ctrl+K';
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const startResizeSidebar = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    let latestW = startW;
+    const onMove = (ev: MouseEvent) => {
+      latestW = Math.max(200, Math.min(420, startW + (ev.clientX - startX)));
+      setSidebarWidth(latestW);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      try {
+        localStorage.setItem('kb-sidebar-width', String(latestW));
+      } catch {}
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const uploadTargetFolderRef = useRef<string>('');
 
   useEffect(() => {
@@ -432,7 +461,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   };
 
   return (
-    <aside className="w-[248px] shrink-0 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
+    <aside
+      style={{ width: `${sidebarWidth}px` }}
+      className="relative shrink-0 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none"
+    >
+      <div
+        onMouseDown={startResizeSidebar}
+        title="拖动调整侧栏宽度"
+        className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-[var(--accent)]/40 z-20 transition-colors"
+      />
       {/* Focused Space Header */}
       <div className="h-12 px-3 flex items-center justify-between border-b border-[var(--border-subtle)] shrink-0">
         <button
@@ -504,10 +541,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             <button
               type="button"
               onClick={onOpenCommandPalette}
-              title="打开全库命令搜索面板 (Ctrl+K)"
+              title={`打开全库搜索 (${searchHotkey})`}
               className="absolute right-1.5 px-1.5 py-0.5 text-[10px] rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              ⌘K
+              {searchHotkey}
             </button>
           )}
         </div>

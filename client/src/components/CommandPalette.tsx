@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CalendarDays,
+  Code2,
   FilePlus2,
   FileText,
   Hash,
@@ -11,32 +12,67 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import type { SearchResult, ViewMode } from '../types';
+import type { SearchFileResult, SearchResult, ViewMode, WorkFileItem } from '../types';
 import { api } from '../api';
+import { formatFolderDisplayName } from '../spaces';
+import { getFileVisual } from './WorkFileViewer';
 
 interface CommandPaletteProps {
   open: boolean;
   isDark: boolean;
+  currentSpaceFolder?: string;
+  currentSpaceName?: string;
   onClose: () => void;
   onSelectNote: (id: string) => void;
+  onSelectFile?: (file: WorkFileItem) => void;
   onChangeView: (view: ViewMode) => void;
   onOpenCreateNote: () => void;
   onOpenDailyNote: () => void;
   onToggleTheme: () => void;
 }
 
+function renderHighlighted(text: string, query: string): React.ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="bg-amber-300/60 dark:bg-amber-400/35 text-inherit rounded px-0.5">
+        {text.slice(idx, idx + q.length)}
+      </mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
+const TYPE_CHIPS = [
+  { id: '', label: '全部' },
+  { id: 'project', label: '项目' },
+  { id: 'issue', label: '问题' },
+  { id: 'skill', label: '技能' },
+];
+
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   isDark,
+  currentSpaceFolder,
+  currentSpaceName,
   onClose,
   onSelectNote,
+  onSelectFile,
   onChangeView,
   onOpenCreateNote,
   onOpenDailyNote,
   onToggleTheme,
 }) => {
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<'all' | 'space'>('all');
+  const [typeFilter, setTypeFilter] = useState('');
+  const [includeArchived, setIncludeArchived] = useState(false);
   const [results, setResults] = useState<SearchResult[]>([]);
+  const [fileResults, setFileResults] = useState<SearchFileResult[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
@@ -48,67 +84,47 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.search({ q: query });
+        const res = await api.search({
+          q: query,
+          folder: scope === 'space' && currentSpaceFolder ? currentSpaceFolder : undefined,
+          type: typeFilter || undefined,
+          includeArchived,
+        });
         if (!cancelled) {
           setResults(res.results.slice(0, 12));
+          setFileResults((res.fileResults || []).slice(0, 6));
           setActiveIndex(0);
         }
       } catch {
-        // ignore search failures
+        // ignore transient errors
       }
     }, 80);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, query]);
+  }, [open, query, scope, currentSpaceFolder, typeFilter, includeArchived]);
 
   const quickCommands = useMemo(() => {
     const q = query.trim().toLowerCase();
     const cmds = [
-      {
-        id: 'cmd-new',
-        label: '新建笔记',
-        hint: 'Create Note',
-        Icon: FilePlus2,
-        action: () => onOpenCreateNote(),
-      },
-      {
-        id: 'cmd-daily',
-        label: '打开今日日记与复盘',
-        hint: 'Daily Note',
-        Icon: CalendarDays,
-        action: () => onOpenDailyNote(),
-      },
-      {
-        id: 'cmd-graph',
-        label: '打开知识关系图谱',
-        hint: 'Graph View',
-        Icon: Network,
-        action: () => onChangeView('graph'),
-      },
-      {
-        id: 'cmd-ai',
-        label: '打开 AI 知识库问答',
-        hint: 'AI RAG',
-        Icon: Sparkles,
-        action: () => onChangeView('ai'),
-      },
+      { id: 'cmd-new', label: '新建笔记 / 项目', hint: 'New', Icon: FilePlus2, action: () => onOpenCreateNote() },
+      { id: 'cmd-daily', label: '打开今日日志与复盘', hint: 'Daily', Icon: CalendarDays, action: () => onOpenDailyNote() },
+      { id: 'cmd-graph', label: '打开知识关系图谱', hint: 'Graph', Icon: Network, action: () => onChangeView('graph') },
+      { id: 'cmd-ai', label: '打开 AI 问答助手', hint: 'AI', Icon: Sparkles, action: () => onChangeView('ai') },
       {
         id: 'cmd-theme',
         label: isDark ? '切换到浅色主题' : '切换到深色主题',
-        hint: 'Toggle Theme',
+        hint: 'Theme',
         Icon: isDark ? Sun : Moon,
         action: () => onToggleTheme(),
       },
     ];
     if (!q) return cmds;
-    return cmds.filter(
-      (c) => c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q)
-    );
+    return cmds.filter((c) => c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
   }, [query, isDark, onOpenCreateNote, onOpenDailyNote, onChangeView, onToggleTheme]);
 
-  const totalItems = results.length + quickCommands.length;
+  const totalItems = results.length + fileResults.length + quickCommands.length;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -128,8 +144,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       if (activeIndex < results.length) {
         onSelectNote(results[activeIndex].id);
         onClose();
+      } else if (activeIndex < results.length + fileResults.length) {
+        const f = fileResults[activeIndex - results.length];
+        if (f && onSelectFile) onSelectFile(f);
+        onClose();
       } else {
-        const cmd = quickCommands[activeIndex - results.length];
+        const cmd = quickCommands[activeIndex - results.length - fileResults.length];
         if (cmd) {
           cmd.action();
           onClose();
@@ -142,7 +162,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-start justify-center pt-[12vh] px-4"
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-start justify-center pt-[10vh] px-4"
       onClick={onClose}
     >
       <div
@@ -156,7 +176,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="全文检索笔记标题、正文、#标签 或输入命令..."
+            placeholder="全文检索标题、正文、代码块、命令、报错、IP、路径或文件..."
             className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <button
@@ -166,6 +186,57 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        {/* Search scope & filters */}
+        <div className="px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setScope('all')}
+              className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                scope === 'all' ? 'bg-[var(--accent)] text-white font-medium' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              全部空间
+            </button>
+            {currentSpaceFolder && (
+              <button
+                type="button"
+                onClick={() => setScope('space')}
+                className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                  scope === 'space' ? 'bg-[var(--accent)] text-white font-medium' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                仅 {currentSpaceName || '当前目录'}
+              </button>
+            )}
+            <span className="h-3 w-px bg-[var(--border-subtle)] mx-0.5" />
+            {TYPE_CHIPS.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setTypeFilter(chip.id)}
+                className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                  typeFilter === chip.id
+                    ? 'bg-[var(--bg-elevated)] border border-[var(--border-strong)] font-medium text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+
+          <label className="inline-flex items-center gap-1.5 text-[var(--text-muted)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(e) => setIncludeArchived(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            <span>含归档</span>
+          </label>
         </div>
 
         <div className="max-h-[60vh] overflow-y-auto p-2 space-y-3">
@@ -191,16 +262,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)] truncate">
-                          <FileText className="w-4 h-4 shrink-0 text-[var(--accent)]" />
-                          <span className="truncate">{item.title}</span>
+                          {item.matchSource === 'code' ? (
+                            <Code2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <FileText className="w-4 h-4 shrink-0 text-[var(--accent)]" />
+                          )}
+                          <span className="truncate">{renderHighlighted(item.title, query)}</span>
+                          {item.matchSource === 'code' && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] shrink-0">
+                              代码块{item.matchLine ? ` L${item.matchLine}` : ''}
+                            </span>
+                          )}
                         </span>
                         <span className="text-[11px] text-[var(--text-muted)] shrink-0">
-                          {item.folder || '根目录'}
+                          {item.folder ? formatFolderDisplayName(item.folder) : '根目录'}
                         </span>
                       </div>
                       {item.matchSnippet && (
-                        <p className="text-xs text-[var(--text-muted)] truncate mt-1 pl-6">
-                          {item.matchSnippet}
+                        <p className="text-xs text-[var(--text-secondary)] font-mono truncate mt-1 pl-6">
+                          {renderHighlighted(item.matchSnippet, query)}
                         </p>
                       )}
                       {item.tags.length > 0 && (
@@ -223,6 +303,50 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             </div>
           )}
 
+          {fileResults.length > 0 && (
+            <div>
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                匹配文档与脚本 ({fileResults.length})
+              </div>
+              <div className="space-y-0.5">
+                {fileResults.map((f, fIdx) => {
+                  const globalIdx = results.length + fIdx;
+                  const active = globalIdx === activeIndex;
+                  const { Icon, color, label } = getFileVisual(f.kind);
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectFile?.(f);
+                        onClose();
+                      }}
+                      className={`w-full text-left px-3 py-2 rounded-xl transition-colors cursor-pointer ${
+                        active ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)] truncate">
+                          <Icon className={`w-3.5 h-3.5 shrink-0 ${color}`} />
+                          <span className="truncate">{renderHighlighted(f.fileName, query)}</span>
+                          <span className="text-[10px] text-[var(--text-muted)]">{label}</span>
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)] shrink-0">
+                          {f.folder ? formatFolderDisplayName(f.folder) : '根目录'}
+                        </span>
+                      </div>
+                      {f.snippet && (
+                        <p className="text-[11px] text-[var(--text-muted)] font-mono truncate mt-0.5 pl-5">
+                          {renderHighlighted(f.snippet, query)}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {quickCommands.length > 0 && (
             <div>
               <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
@@ -230,7 +354,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               </div>
               <div className="space-y-0.5">
                 {quickCommands.map((cmd, idx) => {
-                  const globalIdx = results.length + idx;
+                  const globalIdx = results.length + fileResults.length + idx;
                   const active = globalIdx === activeIndex;
                   const Icon = cmd.Icon;
                   return (
@@ -259,7 +383,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
           {totalItems === 0 && (
             <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-              未找到匹配的笔记或命令
+              未找到匹配的笔记、代码、文档或命令
             </div>
           )}
         </div>

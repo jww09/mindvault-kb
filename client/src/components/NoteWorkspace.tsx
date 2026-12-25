@@ -11,6 +11,7 @@ import {
   Eye,
   FolderInput,
   Hash,
+  History,
   Link2,
   ListTree,
   Loader2,
@@ -28,7 +29,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { EditorLayout, NoteDetail, NoteSummary } from '../types';
+import type { EditorLayout, NoteDetail, NoteHistoryItem, NoteSummary } from '../types';
 import { api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
 import { MarkdownEditor } from './MarkdownEditor';
@@ -131,6 +132,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const [aiActionResult, setAiActionResult] = useState<{ action: string; text: string } | null>(null);
   const [aiInput, setAiInput] = useState('');
   const [aiMessages, setAiMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
+
+  // Undo preview for automated formatting / template insertion & local Version History
+  const [pendingUndoBody, setPendingUndoBody] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyItems, setHistoryItems] = useState<NoteHistoryItem[]>([]);
+  const [historyPreview, setHistoryPreview] = useState<{ versionId: string; content: string } | null>(null);
 
   const editorScrollRef = useRef<HTMLElement | null>(null);
   const previewScrollRef = useRef<HTMLDivElement | null>(null);
@@ -388,10 +395,38 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const currentStatusObj =
     STATUS_OPTIONS.find((s) => s.value === note.status) || STATUS_OPTIONS[0];
 
+  // Single source of truth: explicit frontmatter `type` always wins over folder fallback
+  const effectiveType = note.effectiveType || note.type || 'note';
+  const isProjectType = effectiveType === 'project';
+  const isIssueType = effectiveType === 'issue';
+  const isSkillType = effectiveType === 'skill' || effectiveType === 'resource';
+
+  const openHistoryModal = async () => {
+    setHistoryOpen(true);
+    setHistoryPreview(null);
+    try {
+      const res = await api.listNoteHistory(note.id);
+      setHistoryItems(res.items);
+    } catch {
+      setHistoryItems([]);
+    }
+  };
+
   const notionPageHeader = (
     <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]/70">
-      <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
         <span>{note.folder ? formatFolderDisplayName(note.folder) : '根目录'}</span>
+        <span>·</span>
+        <span
+          title={
+            note.typeSource === 'folder'
+              ? '当前未显式指定 type，系统按目录推导分类'
+              : '当前按笔记属性中的显式 type 归类'
+          }
+          className="px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[10px]"
+        >
+          归类：{note.typeSource === 'folder' ? '按目录推导' : '显式属性'}
+        </span>
         <span>·</span>
         <span>{note.charCount} 字</span>
         {note.taskStats.total > 0 && (
@@ -405,6 +440,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         )}
         <span>·</span>
         <span>更新于 {note.updated || note.mtimeIso.slice(0, 10)}</span>
+        {note.archived && (
+          <span className="px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-600 dark:text-slate-300 text-[10px]">
+            已归档
+          </span>
+        )}
       </div>
 
       <input
@@ -451,23 +491,23 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
           ))}
         </select>
 
-        {/* Project / Issue Priority */}
-        {(note.type === 'issue' || note.type === 'project' || note.topCategory === '07-Issues-悬赏问题' || note.topCategory === '01-Projects-当前项目') && (
+        {/* Project / Issue Priority (ONLY shown on Project or Issue, never on plain/area notes!) */}
+        {(isIssueType || isProjectType) && (
           <select
             value={note.priority || 'P2'}
             onChange={(e) => void handleFrontmatterUpdate({ priority: e.target.value })}
-            aria-label="悬赏优先级"
+            aria-label="优先级"
             className="px-2 py-0.5 rounded-full bg-red-500/10 text-red-700 dark:text-red-300 border border-red-500/25 font-semibold cursor-pointer focus:outline-none"
           >
-            <option value="P0">P0 极危 (10亿฿)</option>
-            <option value="P1">P1 高危 (3亿฿)</option>
-            <option value="P2">P2 中危 (1亿฿)</option>
-            <option value="P3">P3 低危 (3000万฿)</option>
+            <option value="P0">P0 紧急</option>
+            <option value="P1">P1 高</option>
+            <option value="P2">P2 中</option>
+            <option value="P3">P3 低</option>
           </select>
         )}
 
-        {/* Issue Status + Project Link + Promote to Skill */}
-        {(note.type === 'issue' || note.topCategory === '07-Issues-悬赏问题') && (
+        {/* Issue Status + Project Link + Device/Env + Verified + Promote to SOP */}
+        {isIssueType && (
           <>
             <select
               value={note.issueStatus || 'open'}
@@ -476,8 +516,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               className="px-2 py-0.5 rounded-full bg-[var(--bg-muted)] text-[var(--text-primary)] border border-[var(--border-subtle)] cursor-pointer focus:outline-none"
             >
               <option value="open">待排查</option>
-              <option value="investigating">攻坚中</option>
-              <option value="resolved">已捕获</option>
+              <option value="investigating">排查中</option>
+              <option value="verifying">待验证</option>
+              <option value="resolved">已解决</option>
               <option value="archived">已沉淀</option>
             </select>
 
@@ -499,6 +540,34 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               ))}
             </datalist>
 
+            <input
+              defaultValue={note.device || ''}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v !== (note.device || '')) void handleFrontmatterUpdate({ device: v || undefined });
+              }}
+              placeholder="设备/环境..."
+              title="关联设备或运行环境"
+              className="w-24 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none focus:border-[var(--accent)]"
+            />
+
+            <select
+              value={note.verifiedStatus || 'unverified'}
+              onChange={(e) =>
+                void handleFrontmatterUpdate({
+                  verifiedStatus: e.target.value,
+                  verifiedAt: e.target.value !== 'unverified' ? new Date().toISOString().slice(0, 10) : undefined,
+                })
+              }
+              aria-label="技术验证状态"
+              className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 cursor-pointer focus:outline-none"
+            >
+              <option value="unverified">未验证</option>
+              <option value="offline">离线已验证</option>
+              <option value="hardware">实机已验证</option>
+              <option value="outdated">可能过期</option>
+            </select>
+
             {onPromoteIssueToSkill && (
               <button
                 type="button"
@@ -506,35 +575,76 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30 font-medium cursor-pointer hover:opacity-85"
               >
                 <Sparkles className="w-3 h-3" />
-                <span>沉淀为技能</span>
+                <span>生成 SOP</span>
               </button>
             )}
           </>
         )}
 
-        {/* Project Due Date */}
-        {(note.type === 'project' || note.topCategory === '01-Projects-当前项目') && (
-          <input
-            type="date"
-            value={note.due || ''}
-            onChange={(e) => void handleFrontmatterUpdate({ due: e.target.value || undefined })}
-            title="项目目标截止日期"
-            className="px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none"
-          />
+        {/* Project Due Date + Blocked Toggle + Next Action */}
+        {isProjectType && (
+          <>
+            <input
+              type="date"
+              value={note.due || ''}
+              onChange={(e) => void handleFrontmatterUpdate({ due: e.target.value || undefined })}
+              title="项目目标截止日期"
+              className="px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none"
+            />
+            <input
+              defaultValue={note.nextAction || ''}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v !== (note.nextAction || '')) void handleFrontmatterUpdate({ nextAction: v || undefined });
+              }}
+              placeholder="下一步行动..."
+              className="w-36 px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="button"
+              onClick={() => void handleFrontmatterUpdate({ blocked: !note.blocked })}
+              className={`px-2 py-0.5 rounded-full border cursor-pointer font-medium ${
+                note.blocked
+                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/35'
+                  : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+              }`}
+              title="标记当前是否阻塞（不会丢失原阶段）"
+            >
+              {note.blocked ? '⛔ 已阻塞' : '标记阻塞'}
+            </button>
+          </>
         )}
 
-        {/* Skill Haki Level */}
-        {(note.type === 'skill' || note.topCategory === '08-Skills-技能沉淀') && (
-          <select
-            value={note.skillLevel || 'buso'}
-            onChange={(e) => void handleFrontmatterUpdate({ skillLevel: e.target.value })}
-            aria-label="霸气熟练度"
-            className="px-2 py-0.5 rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/30 font-semibold cursor-pointer focus:outline-none"
-          >
-            <option value="kenbun">见闻色 · 入门</option>
-            <option value="buso">武装色 · 熟练</option>
-            <option value="haoshoku">霸王色 · 精通</option>
-          </select>
+        {/* Skill Haki Level & Verification Status */}
+        {isSkillType && (
+          <>
+            <select
+              value={note.skillLevel || 'buso'}
+              onChange={(e) => void handleFrontmatterUpdate({ skillLevel: e.target.value })}
+              aria-label="霸气熟练度"
+              className="px-2 py-0.5 rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/30 font-semibold cursor-pointer focus:outline-none"
+            >
+              <option value="kenbun">见闻色 · 入门</option>
+              <option value="buso">武装色 · 熟练</option>
+              <option value="haoshoku">霸王色 · 精通</option>
+            </select>
+            <select
+              value={note.verifiedStatus || 'unverified'}
+              onChange={(e) =>
+                void handleFrontmatterUpdate({
+                  verifiedStatus: e.target.value,
+                  verifiedAt: e.target.value !== 'unverified' ? new Date().toISOString().slice(0, 10) : undefined,
+                })
+              }
+              aria-label="验证状态"
+              className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 cursor-pointer focus:outline-none"
+            >
+              <option value="unverified">未验证</option>
+              <option value="offline">离线已验证</option>
+              <option value="hardware">实机已验证</option>
+              <option value="outdated">可能过期</option>
+            </select>
+          </>
         )}
 
         {note.tags.map((tag) => (
@@ -583,54 +693,74 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
           </button>
         )}
 
-        {/* Character Ability Quick Actions (Real Markdown tools!) */}
+        {/* Clear action names + instant undo support */}
         <span className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 hidden sm:inline-block" />
         <button
           type="button"
           onClick={() => {
+            setPendingUndoBody(bodyDraft);
             const next = `${bodyDraft.trimEnd()}${ZORO_THREE_SWORD_TEMPLATE}`;
             setBodyDraft(next);
             void persistBody(next);
-            onToast('⚔️ 已插入索隆「三刀流排查清单」');
+            onToast('已插入排查清单（索隆三刀流），可随时一键撤销');
           }}
           title="索隆 · 三刀流：插入结构化问题排查清单"
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-emerald-600 text-[var(--text-secondary)] cursor-pointer"
         >
           <CharacterAvatar characterId="zoro" size="xs" ring={false} className="!w-4 !h-4" />
-          <span>三刀排查</span>
+          <span>排查清单</span>
         </button>
         <button
           type="button"
           onClick={() => {
+            setPendingUndoBody(bodyDraft);
             const next = `${bodyDraft.trimEnd()}${LAW_ROOM_BREAKDOWN_TEMPLATE}`;
             setBodyDraft(next);
             void persistBody(next);
-            onToast('✂️ 已插入罗「ROOM 手术拆解模板」');
+            onToast('已插入任务拆分模板（罗 ROOM），可随时一键撤销');
           }}
           title="特拉法尔加·罗 · ROOM：将大问题拆解为原子子任务"
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500 text-[var(--text-secondary)] cursor-pointer"
         >
           <CharacterAvatar characterId="law" size="xs" ring={false} className="!w-4 !h-4" />
-          <span>ROOM 拆解</span>
+          <span>拆分任务</span>
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            const formatted = formatMarkdownWithSanji(bodyDraft);
-            if (formatted === bodyDraft) {
-              onToast('🍳 山治已检验：当前排版火候刚好，无需改动');
-              return;
-            }
-            setBodyDraft(formatted);
-            void persistBody(formatted);
-            onToast('🍳 山治排版料理完成：已规整标题、列表与多余空行');
-          }}
-          title="山治 · 排版料理：自动清理多余空行、修复标题空格与列表格式"
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-600 text-[var(--text-secondary)] cursor-pointer"
-        >
-          <CharacterAvatar characterId="sanji" size="xs" ring={false} className="!w-4 !h-4" />
-          <span>山治排版</span>
-        </button>
+        {bodyDraft.trim().length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              const formatted = formatMarkdownWithSanji(bodyDraft);
+              if (formatted === bodyDraft) {
+                onToast('当前排版已非常规整，无需调整');
+                return;
+              }
+              setPendingUndoBody(bodyDraft);
+              setBodyDraft(formatted);
+              void persistBody(formatted);
+              onToast('已规整 Markdown 排版（山治料理），不满意可点右侧「撤销改动」');
+            }}
+            title="山治 · 排版料理：自动清理多余空行、修复标题空格与列表格式"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-600 text-[var(--text-secondary)] cursor-pointer"
+          >
+            <CharacterAvatar characterId="sanji" size="xs" ring={false} className="!w-4 !h-4" />
+            <span>规整排版</span>
+          </button>
+        )}
+        {pendingUndoBody !== null && (
+          <button
+            type="button"
+            onClick={() => {
+              const restore = pendingUndoBody;
+              setPendingUndoBody(null);
+              setBodyDraft(restore);
+              void persistBody(restore);
+              onToast('已撤销刚才的模板/排版改动');
+            }}
+            className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 font-semibold cursor-pointer"
+          >
+            ↩ 撤销改动
+          </button>
+        )}
       </div>
     </div>
   );
@@ -724,6 +854,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               <Save className="w-3.5 h-3.5" />
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => void openHistoryModal()}
+            title="查看历史版本与一键恢复"
+            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            <History className="w-3.5 h-3.5" />
+          </button>
 
           {/* Layout Mode Switcher */}
           <div className="flex items-center p-0.5 rounded-lg bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-xs">
@@ -936,7 +1075,14 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               <div className={layout === 'read' ? 'max-w-[780px] mx-auto pb-20 space-y-5' : 'pb-20'}>
                 {layout === 'read' && notionPageHeader}
                 <MarkdownPreview
-                  content={bodyDraft}
+                  content={
+                    layout === 'read'
+                      ? bodyDraft.replace(
+                          new RegExp(`^\\s*#\\s+${note.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:\\r?\\n)+`),
+                          ''
+                        )
+                      : bodyDraft
+                  }
                   isDark={isDark}
                   notes={notes}
                   onOpenWikiLink={onOpenWikiLink}
@@ -1269,6 +1415,109 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
           </aside>
         )}
       </div>
+
+      {/* Automatic Local Version History Modal */}
+      {historyOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setHistoryOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl max-h-[82vh] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <History className="w-4 h-4 text-[var(--accent)]" />
+                  <span>历史版本快照 · {note.title}</span>
+                </h3>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  每次保存自动在本地 data/history/ 留存快照（最多保留最近 20 版），点击即可预览并恢复
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                className="p-1 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--border-subtle)] overflow-hidden">
+              <div className="overflow-y-auto p-3 space-y-1.5">
+                {historyItems.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)] py-8 text-center">
+                    暂无历史快照（修改并保存后会自动生成）
+                  </p>
+                ) : (
+                  historyItems.map((item, idx) => (
+                    <button
+                      key={item.versionId}
+                      type="button"
+                      onClick={() => {
+                        void api.getNoteHistoryContent(note.id, item.versionId).then((snap) => {
+                          setHistoryPreview({ versionId: snap.versionId, content: snap.content });
+                        });
+                      }}
+                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs cursor-pointer transition-colors ${
+                        historyPreview?.versionId === item.versionId
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {idx === 0 ? '上一版快照' : `历史版本 #${historyItems.length - idx}`}
+                      </div>
+                      <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
+                        {item.savedAt.slice(0, 19).replace('T', ' ')} · {(item.size / 1024).toFixed(1)} KB
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div className="md:col-span-2 flex flex-col min-h-0 bg-[var(--code-bg)]">
+                {historyPreview ? (
+                  <>
+                    <div className="px-4 py-2 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--bg-sidebar)] text-xs">
+                      <span className="text-[var(--text-muted)]">只读快照预览</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              const res = await api.restoreNoteHistory(note.id, historyPreview.versionId);
+                              setBodyDraft(res.note.body);
+                              setInlineTitle(res.note.title);
+                              onNoteUpdated(res.note);
+                              setHistoryOpen(false);
+                              onToast('已成功恢复至所选历史版本');
+                            } catch (err) {
+                              onToast(err instanceof Error ? err.message : '恢复失败');
+                            }
+                          })();
+                        }}
+                        className="px-3 py-1 rounded-lg bg-[var(--accent)] text-white font-semibold cursor-pointer"
+                      >
+                        恢复此版本
+                      </button>
+                    </div>
+                    <pre className="flex-1 overflow-auto p-4 text-xs font-mono leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]">
+                      {historyPreview.content}
+                    </pre>
+                  </>
+                ) : (
+                  <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-muted)] p-6">
+                    ← 点击左侧任意版本查看快照内容
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
