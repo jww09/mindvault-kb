@@ -35,6 +35,30 @@ export const DEFAULT_SETTINGS = {
   },
 };
 
+export const PORTABLE_SETTINGS_FIELDS = [
+  'kbName',
+  'kbSubtitle',
+  'captainName',
+  'captainAvatar',
+  'aiAvatar',
+  'theme',
+  'defaultFolder',
+  'dailyFolder',
+  'dailyTemplate',
+  'customSpaces',
+  'dismissedConflicts',
+];
+
+export function toPortableSettings(settings) {
+  const portable = {};
+  for (const key of PORTABLE_SETTINGS_FIELDS) {
+    if (settings && settings[key] !== undefined) {
+      portable[key] = settings[key];
+    }
+  }
+  return portable;
+}
+
 export function createSettingsStore(dataDir = DEFAULT_DATA_DIR) {
   const settingsFile = path.join(dataDir, 'settings.json');
 

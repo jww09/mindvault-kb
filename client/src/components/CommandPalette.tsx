@@ -205,7 +205,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="全文检索标题、正文、代码块、命令、报错、IP、路径或文件..."
+            placeholder="搜索笔记、代码、报错和附件…"
             className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <button

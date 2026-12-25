@@ -57,6 +57,7 @@ interface LeftSidebarProps {
   onOpenCreateFolder: () => void;
   onOpenDailyNote: () => void;
   onOpenImport: () => void;
+  onOpenBackup?: () => void;
   onDuplicateNote: (id: string) => void;
   onDeleteNote: (id: string) => void;
   onTogglePinNote: (note: NoteSummary) => void;
@@ -100,6 +101,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onOpenCreateFolder,
   onOpenDailyNote,
   onOpenImport,
+  onOpenBackup,
   onDuplicateNote,
   onDeleteNote,
   onTogglePinNote,
@@ -1059,14 +1061,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             <Upload className="w-3.5 h-3.5" />
             <span>导入</span>
           </button>
-          <a
-            href="/api/export/zip"
-            title="导出整库 .zip 备份"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-hover)]"
+          <button
+            type="button"
+            onClick={() => onOpenBackup?.()}
+            title="导出笔记与附件 / 完整备份与安全恢复"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>备份</span>
-          </a>
+            <span>备份/恢复</span>
+          </button>
         </div>
 
         <div className="flex items-center gap-1">

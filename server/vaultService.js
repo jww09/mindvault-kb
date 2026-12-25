@@ -127,14 +127,244 @@ export class VaultService {
     return { effectiveType: 'note', typeSource: 'default' };
   }
 
+  computeRawHash(rawContent) {
+    return crypto.createHash('sha1').update(String(rawContent || ''), 'utf8').digest('hex').slice(0, 16);
+  }
+
   getHistoryKey(noteId) {
     return crypto.createHash('sha1').update(toPosix(noteId)).digest('hex').slice(0, 16);
+  }
+
+  getHistoryIndexPath() {
+    return path.join(this.historyDir, '_index.json');
+  }
+
+  async readHistoryIndex() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.getHistoryIndexPath(), 'utf8'));
+      return {
+        version: 2,
+        byPath: parsed?.byPath && typeof parsed.byPath === 'object' ? parsed.byPath : {},
+        detachedLegacyKeys:
+          parsed?.detachedLegacyKeys && typeof parsed.detachedLegacyKeys === 'object'
+            ? parsed.detachedLegacyKeys
+            : {},
+      };
+    } catch {
+      return { version: 2, byPath: {}, detachedLegacyKeys: {} };
+    }
+  }
+
+  async writeHistoryIndex(index) {
+    await fs.mkdir(this.historyDir, { recursive: true });
+    const target = this.getHistoryIndexPath();
+    const tmp = `${target}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+    await fs.rename(tmp, target);
+  }
+
+  async legacyBucketExists(legacyKey) {
+    try {
+      await fs.access(path.join(this.historyDir, legacyKey, 'manifest.json'));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  generateDocId() {
+    return `d-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+
+  async resolveHistoryDocId(noteId, { create = false } = {}) {
+    const cleanId = toPosix(noteId);
+    const index = await this.readHistoryIndex();
+    if (index.byPath[cleanId]) {
+      return index.byPath[cleanId];
+    }
+    const legacyKey = this.getHistoryKey(cleanId);
+    const hasLegacy = !index.detachedLegacyKeys[legacyKey] && (await this.legacyBucketExists(legacyKey));
+    if (hasLegacy) {
+      if (create) {
+        index.byPath[cleanId] = legacyKey;
+        await this.writeHistoryIndex(index);
+      }
+      return legacyKey;
+    }
+    if (create) {
+      const docId = this.generateDocId();
+      index.byPath[cleanId] = docId;
+      await this.writeHistoryIndex(index);
+      return docId;
+    }
+    return null;
+  }
+
+  async registerNewNoteHistoryIdentity(noteId) {
+    const cleanId = toPosix(noteId);
+    const index = await this.readHistoryIndex();
+    const legacyKey = this.getHistoryKey(cleanId);
+    if (!index.detachedLegacyKeys[legacyKey] && (await this.legacyBucketExists(legacyKey))) {
+      index.detachedLegacyKeys[legacyKey] = {
+        path: cleanId,
+        reason: 'new-note-created-at-path',
+        at: new Date().toISOString(),
+      };
+    }
+    index.byPath[cleanId] = this.generateDocId();
+    await this.writeHistoryIndex(index);
+    return index.byPath[cleanId];
+  }
+
+  async moveHistoryIdentity(oldId, nextId) {
+    const cleanOld = toPosix(oldId);
+    const cleanNext = toPosix(nextId);
+    if (cleanOld === cleanNext) return;
+    const index = await this.readHistoryIndex();
+    const oldLegacy = this.getHistoryKey(cleanOld);
+    const hasOldLegacy = !index.detachedLegacyKeys[oldLegacy] && (await this.legacyBucketExists(oldLegacy));
+    const docId = index.byPath[cleanOld] || (hasOldLegacy ? oldLegacy : null);
+    if (docId) {
+      index.byPath[cleanNext] = docId;
+      delete index.byPath[cleanOld];
+      if (hasOldLegacy) {
+        index.detachedLegacyKeys[oldLegacy] = {
+          path: cleanOld,
+          reason: `migrated-to:${cleanNext}`,
+          at: new Date().toISOString(),
+        };
+      }
+      await this.writeHistoryIndex(index);
+    } else if (hasOldLegacy) {
+      index.detachedLegacyKeys[oldLegacy] = {
+        path: cleanOld,
+        reason: `moved:${cleanNext}`,
+        at: new Date().toISOString(),
+      };
+      await this.writeHistoryIndex(index);
+    }
+    // Prevent a new note later created at cleanOld from reusing cleanNext's bucket
+    const nextLegacy = this.getHistoryKey(cleanNext);
+    if (!docId && !index.detachedLegacyKeys[nextLegacy] && (await this.legacyBucketExists(nextLegacy))) {
+      index.detachedLegacyKeys[nextLegacy] = {
+        path: cleanNext,
+        reason: 'occupied-by-moved-note',
+        at: new Date().toISOString(),
+      };
+      await this.writeHistoryIndex(index);
+    }
+  }
+
+  async moveFolderHistoryIdentities(oldFolder, newFolder) {
+    const prefix = `${toPosix(oldFolder)}/`;
+    const index = await this.readHistoryIndex();
+    let changed = false;
+
+    for (const [p, docId] of Object.entries({ ...index.byPath })) {
+      if (p.startsWith(prefix)) {
+        const nextPath = `${toPosix(newFolder)}/${p.slice(prefix.length)}`;
+        index.byPath[nextPath] = docId;
+        delete index.byPath[p];
+        changed = true;
+      }
+    }
+    // Also migrate any unclaimed legacy buckets matching notes under oldFolder
+    for (const n of this.notes.values()) {
+      if (n.folder === oldFolder || n.folder.startsWith(prefix)) {
+        const legacyKey = this.getHistoryKey(n.id);
+        const nextPath = `${toPosix(newFolder)}/${n.id.slice(prefix.length)}`;
+        if (
+          !index.byPath[nextPath] &&
+          !index.detachedLegacyKeys[legacyKey] &&
+          (await this.legacyBucketExists(legacyKey))
+        ) {
+          index.byPath[nextPath] = legacyKey;
+          index.detachedLegacyKeys[legacyKey] = {
+            path: n.id,
+            reason: `folder-renamed-to:${nextPath}`,
+            at: new Date().toISOString(),
+          };
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      await this.writeHistoryIndex(index);
+    }
+  }
+
+  async detachHistoryIdentity(noteId, reason = 'deleted') {
+    const cleanId = toPosix(noteId);
+    const index = await this.readHistoryIndex();
+    const legacyKey = this.getHistoryKey(cleanId);
+    const hasLegacy = !index.detachedLegacyKeys[legacyKey] && (await this.legacyBucketExists(legacyKey));
+    const docId = index.byPath[cleanId] || (hasLegacy ? legacyKey : null);
+    let changed = false;
+    if (cleanId in index.byPath) {
+      delete index.byPath[cleanId];
+      changed = true;
+    }
+    if (hasLegacy) {
+      index.detachedLegacyKeys[legacyKey] = {
+        path: cleanId,
+        reason,
+        at: new Date().toISOString(),
+      };
+      changed = true;
+    }
+    if (changed) {
+      await this.writeHistoryIndex(index);
+    }
+    return docId;
+  }
+
+  async restoreHistoryIdentity(noteId, docId) {
+    if (!docId) return;
+    const cleanId = toPosix(noteId);
+    const index = await this.readHistoryIndex();
+    index.byPath[cleanId] = docId;
+    await this.writeHistoryIndex(index);
+  }
+
+  async previewLegacyHistoryMigration() {
+    const index = await this.readHistoryIndex();
+    const mappedDocIds = new Set(Object.values(index.byPath));
+    const unmappedLegacyBuckets = [];
+    const detachedLegacyBuckets = Object.entries(index.detachedLegacyKeys).map(([key, info]) => ({
+      bucketKey: key,
+      ...info,
+    }));
+    try {
+      const entries = await fs.readdir(this.historyDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (mappedDocIds.has(ent.name) || index.detachedLegacyKeys[ent.name]) continue;
+        const manifestFile = path.join(this.historyDir, ent.name, 'manifest.json');
+        try {
+          const list = JSON.parse(await fs.readFile(manifestFile, 'utf8'));
+          if (Array.isArray(list) && list.length > 0) {
+            unmappedLegacyBuckets.push({
+              bucketKey: ent.name,
+              noteId: list[0]?.noteId || 'unknown',
+              versionCount: list.length,
+              latestAt: list[0]?.savedAt || null,
+            });
+          }
+        } catch {
+          // ignore unreadable dirs
+        }
+      }
+    } catch {
+      // no history dir yet
+    }
+    return { unmappedLegacyBuckets, detachedLegacyBuckets };
   }
 
   async saveHistorySnapshot(noteId, rawContent) {
     try {
       if (!rawContent) return;
-      const dir = path.join(this.historyDir, this.getHistoryKey(noteId));
+      const docId = await this.resolveHistoryDocId(noteId, { create: true });
+      const dir = path.join(this.historyDir, docId);
       await fs.mkdir(dir, { recursive: true });
       const manifestFile = path.join(dir, 'manifest.json');
       let list = [];
@@ -153,6 +383,7 @@ export class VaultService {
       list.unshift({
         versionId,
         fileName,
+        docId,
         noteId: toPosix(noteId),
         hash: contentHash,
         size: Buffer.byteLength(rawContent, 'utf8'),
@@ -170,10 +401,13 @@ export class VaultService {
 
   async listNoteHistory(noteId) {
     const cleanId = toPosix(noteId);
-    const dir = path.join(this.historyDir, this.getHistoryKey(cleanId));
+    const docId = await this.resolveHistoryDocId(cleanId, { create: false });
+    if (!docId) return [];
+    const dir = path.join(this.historyDir, docId);
     try {
       const list = JSON.parse(await fs.readFile(path.join(dir, 'manifest.json'), 'utf8'));
-      return Array.isArray(list) ? list : [];
+      if (!Array.isArray(list)) return [];
+      return list.filter((item) => !item.docId || item.docId === docId);
     } catch {
       return [];
     }
@@ -181,10 +415,14 @@ export class VaultService {
 
   async getNoteHistoryContent(noteId, versionId) {
     const cleanId = toPosix(noteId);
+    const docId = await this.resolveHistoryDocId(cleanId, { create: false });
+    if (!docId) throw new Error('历史版本不存在或不属于当前笔记');
     const list = await this.listNoteHistory(cleanId);
     const entry = list.find((item) => item.versionId === versionId);
-    if (!entry) throw new Error('历史版本不存在');
-    const abs = path.join(this.historyDir, this.getHistoryKey(cleanId), entry.fileName);
+    if (!entry || (entry.docId && entry.docId !== docId)) {
+      throw new Error('历史版本不存在或不属于当前笔记');
+    }
+    const abs = path.join(this.historyDir, docId, entry.fileName);
     const content = await fs.readFile(abs, 'utf8');
     return { ...entry, content };
   }
@@ -725,6 +963,7 @@ export class VaultService {
       frontmatter: note.frontmatter,
       body: note.body,
       rawContent: note.rawContent,
+      rawHash: this.computeRawHash(note.rawContent),
       headings: note.headings,
       outgoingLinks: note.outgoingLinks,
       backlinks,
@@ -786,17 +1025,27 @@ export class VaultService {
     const absFile = this.resolveSafePath(relPath);
     this.markInternalWrite();
     await fs.writeFile(absFile, initialRaw, 'utf8');
+    await this.registerNewNoteHistoryIdentity(relPath);
     await this.rebuildIndex();
     return this.getNote(relPath);
   }
 
-  async updateNote(id, { rawContent, frontmatter, body }) {
+  async updateNote(id, { rawContent, frontmatter, body, expectedHash }) {
     const cleanId = toPosix(id);
     if (!this.notes.has(cleanId)) {
       throw new Error(`笔记不存在: ${cleanId}`);
     }
     const absFile = this.resolveSafePath(cleanId);
     const existing = this.notes.get(cleanId);
+    const currentHash = this.computeRawHash(existing.rawContent);
+    if (typeof expectedHash === 'string' && expectedHash && expectedHash !== currentHash) {
+      const err = new Error('检测到外部修改冲突：磁盘文件已被其他程序或标签页更新');
+      err.status = 409;
+      err.conflict = true;
+      err.diskHash = currentHash;
+      err.diskNote = this.getNote(cleanId);
+      throw err;
+    }
     if (existing?.rawContent) {
       await this.saveHistorySnapshot(cleanId, existing.rawContent);
     }
@@ -862,6 +1111,7 @@ export class VaultService {
     if (nextId !== oldId) {
       await fs.writeFile(absNew, updatedRaw, 'utf8');
       await fs.unlink(absOld);
+      await this.moveHistoryIdentity(oldId, nextId);
     } else {
       await fs.writeFile(absOld, updatedRaw, 'utf8');
     }
@@ -1150,11 +1400,13 @@ export class VaultService {
     this.markInternalWrite();
 
     if (permanent) {
+      await this.detachHistoryIdentity(cleanId, 'permanent-delete');
       await fs.unlink(absFile);
       await this.rebuildIndex();
       return { deletedId: cleanId, trashed: false };
     }
 
+    const historyDocId = await this.detachHistoryIdentity(cleanId, 'moved-to-trash');
     await fs.mkdir(this.getTrashDir(), { recursive: true });
     const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const trashFileName = `${trashId}--${existing.fileName}`;
@@ -1167,6 +1419,7 @@ export class VaultService {
       trashId,
       trashFileName,
       originalId: cleanId,
+      historyDocId,
       title: existing.title,
       folder: existing.folder,
       excerpt: existing.excerpt,
@@ -1243,6 +1496,9 @@ export class VaultService {
     this.markInternalWrite();
     await fs.writeFile(absTarget, rawContent, 'utf8');
     await fs.unlink(absTrashFile).catch(() => {});
+    if (entry.historyDocId) {
+      await this.restoreHistoryIdentity(targetId, entry.historyDocId);
+    }
 
     manifest.splice(idx, 1);
     await this.writeTrashManifest(manifest);
@@ -1301,6 +1557,7 @@ export class VaultService {
 
     this.markInternalWrite();
     await fs.rename(absOld, absNew);
+    await this.moveFolderHistoryIdentities(cleanOld, newRel);
     await this.rebuildIndex();
     return { oldFolder: cleanOld, newFolder: newRel, folders: this.folders };
   }
@@ -1309,17 +1566,25 @@ export class VaultService {
     const cleanId = toPosix(noteId);
     const note = this.notes.get(cleanId);
     if (!note) throw new Error('笔记不存在');
-    const lines = String(note.body || '').split(/\r?\n/);
+    const raw = String(note.rawContent || '');
+    // Locate exact frontmatter boundary preserving original CRLF / LF line endings & YAML byte-for-byte
+    const fmMatch = raw.match(/^(---\r?\n[\s\S]*?\r?\n---\r?\n)/);
+    const fmPrefix = fmMatch ? fmMatch[1] : '';
+    const bodyRaw = fmMatch ? raw.slice(fmPrefix.length) : raw;
+    const rawLines = bodyRaw.split(/(\r?\n)/);
+    // rawLines alternates [line0, eol0, line1, eol1, ...]
     const idx = Number(lineIndex);
-    if (!Number.isInteger(idx) || idx < 0 || idx >= lines.length) {
+    const slot = idx * 2;
+    if (!Number.isInteger(idx) || idx < 0 || slot >= rawLines.length) {
       throw new Error('待办行号无效');
     }
-    const line = lines[idx];
-    const m = line.match(/^(\s*-\s*)\[([ xX])\](\s+.*)$/);
+    const line = rawLines[slot];
+    const m = line.match(/^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/);
     if (!m) throw new Error('该行不是有效的待办事项');
     const shouldCheck = typeof nextDone === 'boolean' ? nextDone : m[2].toLowerCase() !== 'x';
-    lines[idx] = `${m[1]}[${shouldCheck ? 'x' : ' '}]${m[3]}`;
-    await this.updateNote(cleanId, { body: lines.join('\n') });
+    rawLines[slot] = `${m[1]}${shouldCheck ? 'x' : ' '}${m[3]}`;
+    const patchedRaw = `${fmPrefix}${rawLines.join('')}`;
+    await this.updateNote(cleanId, { rawContent: patchedRaw });
     return { noteId: cleanId, line: idx, done: shouldCheck };
   }
 
@@ -1387,7 +1652,7 @@ export class VaultService {
         (n) => n.folder === cleanFolder || n.folder.startsWith(`${cleanFolder}/`)
       );
       for (const n of affectedNotes) {
-        await this.deleteNote(n.id, false);
+        await this.deleteNote(n.id, { permanent: false });
         trashedNotes += 1;
       }
       const affectedFiles = Array.from(this.files.values()).filter(

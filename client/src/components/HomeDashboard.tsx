@@ -73,6 +73,7 @@ interface HomeDashboardProps {
   onOpenWeeklyReport: () => void;
   onOpenChopperCheckup: () => void;
   onOpenBrookReview: () => void;
+  onOpenBackup?: () => void;
   onOpenCommandPalette: () => void;
   onUpdateProjectStatus: (note: NoteSummary, nextStatus: string) => void;
   onUpdateIssueStatus: (note: NoteSummary, nextStatus: IssueStatus) => void;
@@ -105,6 +106,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onOpenWeeklyReport,
   onOpenChopperCheckup,
   onOpenBrookReview,
+  onOpenBackup,
   onOpenCommandPalette,
   onUpdateProjectStatus,
   onUpdateIssueStatus,
@@ -519,8 +521,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 </button>
               )}
             </div>
-            <div className="space-y-1.5">
-              {activeConflicts.slice(0, 2).map((c) => (
+            {activeConflicts.length <= 2 && (
+              <div className="space-y-1.5">
+                {activeConflicts.map((c) => (
                 <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 pl-5">
                   {activeConflicts.length > 1 && (
                     <span className="text-[11px] text-[var(--text-secondary)]">{formatConflictSentence(c)}</span>
@@ -563,7 +566,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   </div>
                 </div>
               ))}
-            </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -961,12 +965,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </button>
 
               <div className="flex items-center gap-3 text-[11px]">
-                <a
-                  href="/api/export/zip"
-                  className="text-sky-600 dark:text-sky-400 hover:underline hidden sm:inline"
-                >
-                  导出备份
-                </a>
+                {onOpenBackup && (
+                  <button
+                    type="button"
+                    onClick={onOpenBackup}
+                    className="text-sky-600 dark:text-sky-400 hover:underline hidden sm:inline cursor-pointer"
+                  >
+                    导出与恢复
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onChangeView('codex')}

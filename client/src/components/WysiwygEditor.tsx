@@ -51,6 +51,7 @@ interface WysiwygEditorProps {
   value: string;
   jumpTarget?: SearchJumpTarget | null;
   onChange: (nextMarkdown: string) => void;
+  onToggleTaskIndex?: (idx: number) => void;
   onSaveShortcut?: () => void;
   onOpenWikiLink?: (target: string) => void;
   isDark: boolean;
@@ -288,6 +289,7 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
   value,
   jumpTarget,
   onChange,
+  onToggleTaskIndex,
   onSaveShortcut,
   onOpenWikiLink,
   isDark,
@@ -297,6 +299,8 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const onToggleTaskIndexRef = useRef(onToggleTaskIndex);
+  onToggleTaskIndexRef.current = onToggleTaskIndex;
   const initialSplit = useMemo(
     () => splitDuplicateLeadingH1(value, title || ''),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -437,6 +441,22 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
             return true;
           }
           return false;
+        },
+        handleDOMEvents: {
+          click(view, event) {
+            const target = event.target as HTMLElement | null;
+            if (target instanceof HTMLInputElement && target.type === 'checkbox' && onToggleTaskIndexRef.current) {
+              const checkboxes = Array.from(view.dom.querySelectorAll('input[type="checkbox"]'));
+              const idx = checkboxes.indexOf(target);
+              if (idx !== -1) {
+                event.preventDefault();
+                event.stopPropagation();
+                onToggleTaskIndexRef.current(idx);
+                return true;
+              }
+            }
+            return false;
+          },
         },
       },
       onUpdate({ editor: ed }) {

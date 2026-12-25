@@ -484,3 +484,110 @@ test('P0-1: explicit type overrides folder, conflicts reported without mutating 
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-3 P0-1: history follows renamed/moved/trashed note and never leaks to new note at same path', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir, { dataDir });
+    const noteA = await vault.createNote({
+      folder: '测试目录',
+      title: 'A',
+      content: '---\ntitle: A\n---\n# A\n\nORIGINAL_A_V1\n',
+    });
+    await vault.updateNote(noteA.id, { body: '# A\n\nMODIFIED_A_V2\n' });
+    const histBeforeRename = await vault.listNoteHistory(noteA.id);
+    assert.equal(histBeforeRename.length, 1);
+    const oldVersionId = histBeforeRename[0].versionId;
+
+    // Rename A -> B
+    const renamed = await vault.renameOrMoveNote(noteA.id, { newTitle: 'B' });
+    assert.equal(renamed.note.id, '测试目录/B.md');
+    const histB = await vault.listNoteHistory(renamed.note.id);
+    assert.equal(histB.length, 1, 'B must keep original A history after rename');
+    const snapB = await vault.getNoteHistoryContent(renamed.note.id, oldVersionId);
+    assert.match(snapB.content, /ORIGINAL_A_V1/);
+
+    // Create brand-new A at the exact old path
+    const newA = await vault.createNote({
+      folder: '测试目录',
+      title: 'A',
+      content: '---\ntitle: A\n---\n# A\n\nBRAND_NEW_A\n',
+    });
+    const histNewA = await vault.listNoteHistory(newA.id);
+    assert.equal(histNewA.length, 0, 'New A must NOT inherit old A history');
+    await assert.rejects(
+      () => vault.restoreNoteHistory(newA.id, oldVersionId),
+      /历史版本不存在|不属于/
+    );
+    assert.match(vault.getNote(newA.id).body, /BRAND_NEW_A/);
+    assert.doesNotMatch(vault.getNote(newA.id).body, /ORIGINAL_A_V1/);
+
+    // Restore original content on B
+    await vault.restoreNoteHistory(renamed.note.id, oldVersionId);
+    assert.match(vault.getNote(renamed.note.id).body, /ORIGINAL_A_V1/);
+
+    // Move B to another folder + rename parent folder + restart
+    const movedB = await vault.renameOrMoveNote(renamed.note.id, { newFolder: '新目录/子目录' });
+    assert.ok((await vault.listNoteHistory(movedB.note.id)).length >= 1);
+    await vault.renameFolder('新目录', '改名目录');
+    const afterFolderId = '改名目录/子目录/B.md';
+    assert.ok((await vault.listNoteHistory(afterFolderId)).length >= 1);
+
+    // Duplicate creates independent empty history
+    const copyB = await vault.duplicateNote(afterFolderId);
+    assert.equal((await vault.listNoteHistory(copyB.id)).length, 0);
+
+    // Trash & recreate same path & restore from trash
+    const del = await vault.deleteNote(afterFolderId, { permanent: false });
+    const recreated = await vault.createNote({
+      folder: '改名目录/子目录',
+      title: 'B',
+      content: '---\ntitle: B\n---\n# B\n\nRECREATED_B\n',
+    });
+    assert.equal((await vault.listNoteHistory(recreated.id)).length, 0);
+    const restoredB = await vault.restoreFromTrash(del.trashId);
+    assert.ok((await vault.listNoteHistory(restoredB.id)).length >= 1, 'Restored note must retain its own history');
+
+    // Restart VaultService instance: history index survives restart
+    const restarted = new VaultService(dir, { dataDir });
+    await restarted.rebuildIndex();
+    assert.ok((await restarted.listNoteHistory(restoredB.id)).length >= 1);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-3 P1 & 5.2: toggleTodo preserves ~~~ fences/EOL/YAML and updateNote rejects stale expectedHash', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir, { dataDir });
+    const raw = '---\r\ntitle: 保留测试\r\ncustom_key: keep_me\r\n---\r\n# 保留测试\r\n\r\n- [ ] 待办甲\r\n- [ ] 待办乙\r\n\r\n~~~bash\r\necho keep-tildes\r\n~~~\r\n';
+    const note = await vault.createNote({ folder: 'P1目录', title: '保留测试', content: raw });
+    const ov = vault.getOverview();
+    const todo = ov.todos.find((t) => t.text === '待办甲');
+    await vault.toggleTodo(todo.noteId, todo.line, true);
+    const after = await fs.readFile(path.join(dir, 'P1目录', '保留测试.md'), 'utf8');
+    assert.equal(after, raw.replace('- [ ] 待办甲', '- [x] 待办甲'), 'toggleTodo must modify ONLY the target checkbox line');
+
+    // External edit conflict detection via expectedHash
+    const loaded = vault.getNote(note.id);
+    const externalRaw = after.replace('待办乙', '外部修改了待办乙');
+    await fs.writeFile(path.join(dir, 'P1目录', '保留测试.md'), externalRaw, 'utf8');
+    await vault.rebuildIndex();
+    await assert.rejects(
+      () =>
+        vault.updateNote(note.id, {
+          body: '# 保留测试\n\n网页旧草稿\n',
+          expectedHash: loaded.rawHash,
+        }),
+      /外部修改冲突/
+    );
+    assert.match(await fs.readFile(path.join(dir, 'P1目录', '保留测试.md'), 'utf8'), /外部修改了待办乙/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

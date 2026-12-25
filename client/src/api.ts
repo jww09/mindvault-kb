@@ -12,6 +12,20 @@ import type {
   WorkFileItem,
 } from './types';
 
+export class ApiError extends Error {
+  status: number;
+  conflict?: boolean;
+  diskHash?: string;
+  diskNote?: NoteDetail;
+  constructor(message: string, status: number, extra?: { conflict?: boolean; diskHash?: string; diskNote?: NoteDetail }) {
+    super(message);
+    this.status = status;
+    this.conflict = extra?.conflict;
+    this.diskHash = extra?.diskHash;
+    this.diskNote = extra?.diskNote;
+  }
+}
+
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   let res: Response;
   try {
@@ -32,12 +46,21 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    throw new ApiError(data.error || `请求失败 (${res.status})`, res.status, {
+      conflict: data.conflict,
+      diskHash: data.diskHash,
+      diskNote: data.diskNote,
+    });
   }
   return data as T;
 }
 
 export const api = {
+  getHealth: () =>
+    requestJson<{ ok: boolean; vaultDir: string; vaultKey: string; noteCount: number; timestamp: string }>(
+      '/api/health'
+    ),
+
   getOverview: () => requestJson<VaultOverview>('/api/vault/overview'),
 
   reindexVault: () => requestJson<VaultOverview>('/api/vault/reindex', { method: 'POST' }),
@@ -62,6 +85,7 @@ export const api = {
     rawContent?: string;
     frontmatter?: Record<string, unknown>;
     body?: string;
+    expectedHash?: string;
   }) =>
     requestJson<NoteDetail>('/api/notes', {
       method: 'PUT',
@@ -253,6 +277,45 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ id, versionId }),
     }),
+
+  inspectBackup: async (file: File) => {
+    const form = new FormData();
+    form.append('backup', file);
+    const res = await fetch('/api/backup/inspect', { method: 'POST', body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '备份包校验失败');
+    return data as {
+      valid: boolean;
+      formatVersion: number;
+      createdAt: string;
+      includes: string[];
+      excludes: string[];
+      noteCount: number;
+      fileCount: number;
+      historyCount: number;
+      hasSettings: boolean;
+      conflictsCount: number;
+      conflictsSample: string[];
+      checksumErrors: string[];
+    };
+  },
+
+  restoreBackup: async (file: File, overwrite = false) => {
+    const form = new FormData();
+    form.append('backup', file);
+    form.append('overwrite', String(overwrite));
+    const res = await fetch('/api/backup/restore', { method: 'POST', body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '恢复失败');
+    return data as {
+      ok: boolean;
+      noteCount: number;
+      fileCount: number;
+      historyCount: number;
+      restoredSettings: boolean;
+      safetyBackupDir: string | null;
+    };
+  },
 
   getGraph: () => requestJson<GraphData>('/api/graph'),
 

@@ -37,9 +37,16 @@ import type {
   SavedSearchContext,
   SearchJumpTarget,
 } from '../types';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
 import { splitDuplicateLeadingH1 } from '../utils/noteLabels';
+import {
+  clearPersistedDraftIfRev,
+  forceClearPersistedDraft,
+  loadPersistedDraft,
+  savePersistedDraft,
+} from '../utils/draftStore';
+import { toggleTaskLineInMarkdown } from '../utils/markdownPatch';
 import { MarkdownEditor } from './MarkdownEditor';
 import { WysiwygEditor } from './WysiwygEditor';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -57,6 +64,7 @@ interface NoteTab {
 
 interface NoteWorkspaceProps {
   note: NoteDetail;
+  vaultKey?: string;
   notes: NoteSummary[];
   openTabs: NoteTab[];
   canGoBack: boolean;
@@ -73,6 +81,7 @@ interface NoteWorkspaceProps {
   onGoForward: () => void;
   onCloseTab: (id: string) => void;
   onNoteUpdated: (updated: NoteDetail) => void;
+  onNotePersisted?: (updated: NoteDetail) => void;
   onOpenNote: (id: string) => void;
   onOpenWikiLink: (target: string) => void;
   onSelectTag: (tag: string) => void;
@@ -106,6 +115,7 @@ const TYPE_OPTIONS = [
 
 export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   note,
+  vaultKey = 'default',
   notes,
   openTabs,
   canGoBack,
@@ -122,6 +132,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   onGoForward,
   onCloseTab,
   onNoteUpdated,
+  onNotePersisted,
   onOpenNote,
   onOpenWikiLink,
   onSelectTag,
@@ -152,6 +163,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyItems, setHistoryItems] = useState<NoteHistoryItem[]>([]);
   const [historyPreview, setHistoryPreview] = useState<{ versionId: string; content: string } | null>(null);
+  const [conflictState, setConflictState] = useState<{ diskNote: NoteDetail; diskHash: string } | null>(null);
+  const [showConflictDiff, setShowConflictDiff] = useState(false);
+  const [pendingRecoveredDraft, setPendingRecoveredDraft] = useState<{ body: string; savedAt: string } | null>(null);
 
   const editorScrollRef = useRef<HTMLElement | null>(null);
   const previewScrollRef = useRef<HTMLDivElement | null>(null);
@@ -159,15 +173,28 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestNoteRef = useRef(note);
   latestNoteRef.current = note;
-  const dirtyDraftsRef = useRef<Map<string, string>>(new Map());
+  const loadedHashRef = useRef<Map<string, string>>(new Map());
+  const revByNoteRef = useRef<Map<string, number>>(new Map());
   const bodyDraftRef = useRef(bodyDraft);
   bodyDraftRef.current = bodyDraft;
   const saveStateRef = useRef(saveState);
   saveStateRef.current = saveState;
+  const vaultKeyRef = useRef(vaultKey);
+  vaultKeyRef.current = vaultKey;
+  const onNotePersistedRef = useRef(onNotePersisted);
+  onNotePersistedRef.current = onNotePersisted;
+  const onNoteUpdatedRef = useRef(onNoteUpdated);
+  onNoteUpdatedRef.current = onNoteUpdated;
+
+  const bumpNoteRev = (id: string) => {
+    const next = (revByNoteRef.current.get(id) || 0) + 1;
+    revByNoteRef.current.set(id, next);
+    return next;
+  };
 
   useEffect(() => {
     const prevId = latestNoteRef.current.id;
-    // Flush any unsaved draft cleanly when switching notes — never silently lose input or write to the wrong note!
+    // Flush any unsaved draft cleanly when switching notes or unmounting (e.g. clicking 待办 right after toggling!)
     return () => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
@@ -175,14 +202,24 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       }
       if (saveStateRef.current === 'dirty') {
         const unsavedBody = bodyDraftRef.current;
-        dirtyDraftsRef.current.set(prevId, unsavedBody);
+        const rev = revByNoteRef.current.get(prevId) || 1;
+        const baseHash = loadedHashRef.current.get(prevId);
+        savePersistedDraft(vaultKeyRef.current, prevId, { body: unsavedBody, baseHash, rev });
         void api
-          .updateNote({ id: prevId, body: unsavedBody })
-          .then(() => {
-            dirtyDraftsRef.current.delete(prevId);
+          .updateNote({ id: prevId, body: unsavedBody, expectedHash: baseHash })
+          .then((updated) => {
+            if (updated.rawHash) loadedHashRef.current.set(prevId, updated.rawHash);
+            clearPersistedDraftIfRev(vaultKeyRef.current, prevId, rev);
+            // P0-2 Fix: ALWAYS notify parent so overview/todo counts update even after unmounting NoteWorkspace!
+            if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
+            else onNoteUpdatedRef.current(updated);
           })
-          .catch(() => {
-            onToast('上一篇笔记保存失败，草稿已暂存内存，切回可继续保存');
+          .catch((err) => {
+            const msg =
+              err instanceof ApiError && err.conflict
+                ? '上一篇笔记存在外部修改冲突，本地草稿已持久化保留'
+                : '上一篇笔记保存失败，本地草稿已持久化保留';
+            onToast(msg);
           });
       }
     };
@@ -190,19 +227,23 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   }, [note.id]);
 
   useEffect(() => {
-    const recoveredDraft = dirtyDraftsRef.current.get(note.id);
-    if (recoveredDraft !== undefined && recoveredDraft !== note.body) {
-      setBodyDraft(recoveredDraft);
-      setSaveState('dirty');
-      onToast('已恢复上次未保存成功的草稿');
+    if (note.rawHash) loadedHashRef.current.set(note.id, note.rawHash);
+    setConflictState(null);
+    setShowConflictDiff(false);
+    const persisted = loadPersistedDraft(vaultKey, note.id);
+    if (persisted && persisted.body !== note.body) {
+      setPendingRecoveredDraft({ body: persisted.body, savedAt: persisted.savedAt });
     } else {
-      setBodyDraft(note.body);
-      setSaveState('saved');
+      if (persisted) forceClearPersistedDraft(vaultKey, note.id);
+      setPendingRecoveredDraft(null);
     }
+    setBodyDraft(note.body);
+    setSaveState('saved');
     setInlineTitle(note.title);
     setMenuOpen(false);
     setAiActionResult(null);
     setAiMessages([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note.id]);
 
   useEffect(() => {
@@ -212,43 +253,91 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   useEffect(() => {
     if (saveState === 'saved' && note.body !== bodyDraft) {
       setBodyDraft(note.body);
+      if (note.rawHash) loadedHashRef.current.set(note.id, note.rawHash);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note.body]);
 
-  const persistBody = async (nextBody: string, fmPatch?: Record<string, unknown>) => {
+  const persistBody = async (
+    nextBody: string,
+    fmPatch?: Record<string, unknown>,
+    opts?: { forceOverwrite?: boolean }
+  ) => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    const target = latestNoteRef.current;
+    const targetId = target.id;
+    const myRev = revByNoteRef.current.get(targetId) || bumpNoteRev(targetId);
+    const expectedHash = opts?.forceOverwrite ? undefined : loadedHashRef.current.get(targetId);
+
     setSaveState('saving');
     try {
-      const target = latestNoteRef.current;
       const updated = await api.updateNote({
-        id: target.id,
+        id: targetId,
         frontmatter: {
           ...target.frontmatter,
           ...(fmPatch || {}),
         },
         body: nextBody,
+        expectedHash,
       });
-      onNoteUpdated(updated);
-      dirtyDraftsRef.current.delete(target.id);
-      setSaveState('saved');
+      if (updated.rawHash) loadedHashRef.current.set(targetId, updated.rawHash);
+      clearPersistedDraftIfRev(vaultKeyRef.current, targetId, myRev);
+      if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
+      else onNoteUpdated(updated);
+
+      const currentRev = revByNoteRef.current.get(targetId) || 0;
+      if (latestNoteRef.current.id === targetId && myRev >= currentRev) {
+        setConflictState(null);
+        setShowConflictDiff(false);
+        setPendingRecoveredDraft(null);
+        setSaveState('saved');
+      }
     } catch (err) {
-      dirtyDraftsRef.current.set(latestNoteRef.current.id, nextBody);
-      setSaveState('dirty');
-      onToast(err instanceof Error ? err.message : '保存失败，草稿已保留');
+      savePersistedDraft(vaultKeyRef.current, targetId, {
+        body: nextBody,
+        baseHash: loadedHashRef.current.get(targetId),
+        rev: myRev,
+      });
+      if (latestNoteRef.current.id === targetId) {
+        setSaveState('dirty');
+      }
+      if (err instanceof ApiError && err.conflict && err.diskNote) {
+        if (latestNoteRef.current.id === targetId) {
+          setConflictState({ diskNote: err.diskNote, diskHash: err.diskHash || '' });
+        }
+        onToast('检测到外部修改冲突，已保留双方内容（请处理顶部冲突提示）');
+        return;
+      }
+      onToast(err instanceof Error ? err.message : '保存失败，本地草稿已保留');
     }
   };
 
   const handleBodyChange = (next: string) => {
+    const id = latestNoteRef.current.id;
+    const rev = bumpNoteRev(id);
     setBodyDraft(next);
     setSaveState('dirty');
+    savePersistedDraft(vaultKeyRef.current, id, {
+      body: next,
+      baseHash: loadedHashRef.current.get(id),
+      rev,
+    });
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       void persistBody(next);
     }, 600);
+  };
+
+  const handleSurgicalTaskToggle = (idx: number) => {
+    const patched = toggleTaskLineInMarkdown(bodyDraftRef.current, idx);
+    if (patched === null) return;
+    const id = latestNoteRef.current.id;
+    bumpNoteRev(id);
+    setBodyDraft(patched);
+    void persistBody(patched);
   };
 
   useEffect(() => {
@@ -1100,6 +1189,118 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         </div>
       </header>
 
+      {/* Persistent Draft Recovery Banner (5.1) */}
+      {pendingRecoveredDraft && !conflictState && (
+        <div className="px-4 py-2 border-b border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <span className="text-amber-800 dark:text-amber-300">
+            检测到此笔记存在未保存成功的本地草稿（{pendingRecoveredDraft.savedAt.slice(0, 19).replace('T', ' ')}），与当前磁盘内容不同。
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setBodyDraft(pendingRecoveredDraft.body);
+                bumpNoteRev(note.id);
+                setSaveState('dirty');
+                setPendingRecoveredDraft(null);
+              }}
+              className="px-2.5 py-0.5 rounded-lg bg-[var(--accent)] text-white font-semibold cursor-pointer"
+            >
+              恢复草稿
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                forceClearPersistedDraft(vaultKey, note.id);
+                setPendingRecoveredDraft(null);
+              }}
+              className="px-2.5 py-0.5 rounded-lg border border-amber-500/35 text-[var(--text-secondary)] cursor-pointer"
+            >
+              丢弃草稿
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* External Edit Conflict Banner (5.2) */}
+      {conflictState && (
+        <div className="px-4 py-2.5 border-b border-rose-500/40 bg-rose-500/10 space-y-2 text-xs shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-rose-700 dark:text-rose-300">
+              检测到外部修改冲突：磁盘文件已被其他程序或标签页更新，未覆盖磁盘。
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowConflictDiff((v) => !v)}
+                className="px-2.5 py-0.5 rounded-lg border border-rose-500/35 bg-[var(--bg-elevated)] cursor-pointer"
+              >
+                {showConflictDiff ? '收起差异' : '对比差异'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void (async () => {
+                    try {
+                      const copy = await api.createNote({
+                        folder: note.folder,
+                        title: `${note.title}-冲突副本`,
+                        frontmatter: { ...note.frontmatter, title: `${note.title}-冲突副本` },
+                      });
+                      await api.updateNote({ id: copy.id, body: bodyDraft });
+                      forceClearPersistedDraft(vaultKey, note.id);
+                      setConflictState(null);
+                      onToast(`已将本地草稿另存为：${copy.title}`);
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : '另存副本失败');
+                    }
+                  })();
+                }}
+                className="px-2.5 py-0.5 rounded-lg border border-rose-500/35 bg-[var(--bg-elevated)] cursor-pointer"
+              >
+                另存为副本
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (conflictState.diskNote.rawHash) {
+                    loadedHashRef.current.set(note.id, conflictState.diskNote.rawHash);
+                  }
+                  forceClearPersistedDraft(vaultKey, note.id);
+                  setBodyDraft(conflictState.diskNote.body);
+                  setSaveState('saved');
+                  setConflictState(null);
+                  setShowConflictDiff(false);
+                  onNoteUpdated(conflictState.diskNote);
+                }}
+                className="px-2.5 py-0.5 rounded-lg border border-rose-500/35 bg-[var(--bg-elevated)] cursor-pointer"
+              >
+                加载磁盘版
+              </button>
+              <button
+                type="button"
+                onClick={() => void persistBody(bodyDraft, undefined, { forceOverwrite: true })}
+                className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+              >
+                覆盖磁盘（留存快照）
+              </button>
+            </div>
+          </div>
+          {showConflictDiff && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-48 overflow-auto">
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
+                <div className="font-semibold text-[11px] mb-1 text-[var(--accent)]">我的本地草稿</div>
+                <pre className="text-[11px] font-mono whitespace-pre-wrap">{bodyDraft}</pre>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
+                <div className="font-semibold text-[11px] mb-1 text-emerald-600">磁盘当前版本</div>
+                <pre className="text-[11px] font-mono whitespace-pre-wrap">{conflictState.diskNote.body}</pre>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Editor + Preview + Right Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <div className="flex-1 min-w-0 flex overflow-hidden">
@@ -1111,6 +1312,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                 value={bodyDraft}
                 jumpTarget={jumpTarget}
                 onChange={handleBodyChange}
+                onToggleTaskIndex={handleSurgicalTaskToggle}
                 onSaveShortcut={() => void persistBody(bodyDraft)}
                 onOpenWikiLink={onOpenWikiLink}
                 isDark={isDark}

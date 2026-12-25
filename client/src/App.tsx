@@ -24,6 +24,7 @@ import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard
 import { CrewCodexView } from './components/CrewCodexView';
 import { BrookReviewModal, ChopperCheckupModal } from './components/CrewAbilitiesModal';
 import { ConflictResolveModal, type ConflictActionMode } from './components/ConflictResolveModal';
+import { BackupModal } from './components/BackupModal';
 import { WorkFileViewer } from './components/WorkFileViewer';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
@@ -52,6 +53,7 @@ interface NoteTab {
 
 export default function App() {
   const [overview, setOverview] = useState<VaultOverview | null>(null);
+  const [vaultKey, setVaultKey] = useState<string>('default');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -109,6 +111,7 @@ export default function App() {
   const [chopperOpen, setChopperOpen] = useState(false);
   const [brookOpen, setBrookOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -162,9 +165,14 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [ov, st] = await Promise.all([api.getOverview(), api.getSettings()]);
+        const [ov, st, hl] = await Promise.all([
+          api.getOverview(),
+          api.getSettings(),
+          api.getHealth().catch(() => null),
+        ]);
         setOverview(ov);
         setSettings(st);
+        if (hl?.vaultKey) setVaultKey(hl.vaultKey);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '加载知识库失败');
       }
@@ -767,6 +775,7 @@ export default function App() {
           onOpenCreateFolder={() => setCreateFolderOpen(true)}
           onOpenDailyNote={() => void handleOpenDailyNote()}
           onOpenImport={() => setImportOpen(true)}
+          onOpenBackup={() => setBackupOpen(true)}
           onDuplicateNote={(id) => void handleDuplicateNote(id)}
           onDeleteNote={(id) => void handleDeleteNote(id)}
           onTogglePinNote={(note) => void handleTogglePinNote(note)}
@@ -998,6 +1007,7 @@ export default function App() {
             onOpenWeeklyReport={() => setWeeklyReportOpen(true)}
             onOpenChopperCheckup={() => setChopperOpen(true)}
             onOpenBrookReview={() => setBrookOpen(true)}
+            onOpenBackup={() => setBackupOpen(true)}
             onOpenCommandPalette={() => setCommandOpen(true)}
             onUpdateProjectStatus={(note, nextStatus) => void handleUpdateProjectStatus(note, nextStatus)}
             onUpdateIssueStatus={(note, nextStatus) => void handleUpdateIssueStatus(note, nextStatus)}
@@ -1010,6 +1020,7 @@ export default function App() {
         {activeView === 'note' && activeNote && (
           <NoteWorkspace
             note={activeNote}
+            vaultKey={vaultKey}
             notes={overview?.notes || []}
             openTabs={openTabs}
             canGoBack={canGoBack}
@@ -1030,6 +1041,14 @@ export default function App() {
               setOpenTabs((prev) =>
                 prev.map((t) => (t.id === updated.id ? { id: updated.id, title: updated.title } : t))
               );
+              void refreshOverview();
+            }}
+            onNotePersisted={(updated) => {
+              // P0-2: ALWAYS refresh overview/todo stats even if NoteWorkspace already switched or unmounted!
+              setOpenTabs((prev) =>
+                prev.map((t) => (t.id === updated.id ? { id: updated.id, title: updated.title } : t))
+              );
+              setActiveNote((curr) => (curr && curr.id === updated.id ? updated : curr));
               void refreshOverview();
             }}
             onOpenNote={(id) => void openNoteById(id)}
@@ -1236,6 +1255,20 @@ export default function App() {
           void refreshOverview();
           showToast(`成功导入 ${count} 篇 Markdown 笔记`);
         }}
+      />
+
+      <BackupModal
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
+        onRestored={async () => {
+          const [ov, st] = await Promise.all([refreshOverview(), api.getSettings()]);
+          setSettings(st);
+          if (activeNote && !ov.notes.some((n) => n.id === activeNote.id)) {
+            setActiveNote(null);
+            setActiveView('dashboard');
+          }
+        }}
+        onToast={showToast}
       />
 
       <SettingsModal

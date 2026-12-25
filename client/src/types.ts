@@ -163,6 +163,7 @@ export interface NoteDetail extends NoteSummary {
   frontmatter: Record<string, unknown>;
   body: string;
   rawContent: string;
+  rawHash?: string;
   headings: HeadingItem[];
   outgoingLinks: OutgoingLink[];
   backlinks: BacklinkItem[];

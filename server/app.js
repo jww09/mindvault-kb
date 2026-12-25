@@ -1,8 +1,10 @@
 import express from 'express';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
 import multer from 'multer';
 import archiver from 'archiver';
 import mammoth from 'mammoth';
@@ -10,7 +12,9 @@ import {
   CLIENT_DIST_DIR,
   DEFAULT_DATA_DIR,
   DEFAULT_VAULT_DIR,
+  PORTABLE_SETTINGS_FIELDS,
   createSettingsStore,
+  toPortableSettings,
 } from './config.js';
 import { VaultService, sanitizeFilename, toPosix } from './vaultService.js';
 import {
@@ -113,9 +117,11 @@ export async function createApp(options = {}) {
 
   // Health
   app.get('/api/health', (_req, res) => {
+    const vaultKey = crypto.createHash('sha1').update(vaultDir).digest('hex').slice(0, 12);
     res.json({
       ok: true,
       vaultDir,
+      vaultKey,
       noteCount: vaultService.notes.size,
       timestamp: new Date().toISOString(),
     });
@@ -175,14 +181,22 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Update note
+  // Update note (supports optional expectedHash for external-edit conflict detection)
   app.put('/api/notes', async (req, res, next) => {
     try {
-      const { id, rawContent, frontmatter, body } = req.body || {};
+      const { id, rawContent, frontmatter, body, expectedHash } = req.body || {};
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
-      const note = await vaultService.updateNote(id, { rawContent, frontmatter, body });
+      const note = await vaultService.updateNote(id, { rawContent, frontmatter, body, expectedHash });
       res.json(note);
     } catch (err) {
+      if (err?.conflict) {
+        return res.status(409).json({
+          error: err.message,
+          conflict: true,
+          diskHash: err.diskHash,
+          diskNote: err.diskNote,
+        });
+      }
       next(err);
     }
   });
@@ -623,6 +637,15 @@ export async function createApp(options = {}) {
     }
   });
 
+  app.get('/api/history/legacy-preview', async (_req, res, next) => {
+    try {
+      const preview = await vaultService.previewLegacyHistoryMigration();
+      res.json(preview);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Full-text & metadata search (including fenced code blocks, commands, logs, and editable files)
   app.get('/api/search', async (req, res, next) => {
     try {
@@ -704,12 +727,12 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Export entire vault as zip backup
+  // Export notes & attachments only as zip (does NOT include data/history or data/settings.json)
   app.get('/api/export/zip', (_req, res, next) => {
     try {
       const dateTag = new Date().toISOString().slice(0, 10);
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="grandline-logbook-backup-${dateTag}.zip"`);
+      res.setHeader('Content-Disposition', `attachment; filename="grandline-notes-assets-${dateTag}.zip"`);
 
       const archive = archiver('zip', { zlib: { level: 9 } });
       archive.on('error', (err) => next(err));
@@ -722,6 +745,279 @@ export async function createApp(options = {}) {
       archive.finalize();
     } catch (err) {
       next(err);
+    }
+  });
+
+  // Helper: collect all files under a directory relative POSIX paths
+  async function walkFilesForBackup(baseDir, skipDirs = new Set()) {
+    const out = [];
+    async function walk(cur, rel) {
+      let entries = [];
+      try {
+        entries = await fs.readdir(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (skipDirs.has(ent.name) || ent.name.endsWith('.tmp')) continue;
+        const abs = path.join(cur, ent.name);
+        const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) await walk(abs, nextRel);
+        else if (ent.isFile()) out.push({ abs, rel: nextRel });
+      }
+    }
+    await walk(baseDir, '');
+    return out;
+  }
+
+  function extractZipBufferToDir(zipBuffer, outDir) {
+    const tmpZip = path.join(os.tmpdir(), `kb-bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.zip`);
+    return fs.writeFile(tmpZip, zipBuffer).then(async () => {
+      try {
+        if (process.platform === 'win32') {
+          const safeZip = tmpZip.replace(/'/g, "''");
+          const safeOut = outDir.replace(/'/g, "''");
+          execFileSync(
+            'powershell.exe',
+            ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${safeZip}' -DestinationPath '${safeOut}' -Force`],
+            { stdio: 'pipe' }
+          );
+        } else {
+          execFileSync('unzip', ['-o', '-q', tmpZip, '-d', outDir], { stdio: 'pipe' });
+        }
+      } catch (err) {
+        throw new Error(`备份 ZIP 文件已损坏或无法解压: ${err.message}`);
+      } finally {
+        await fs.unlink(tmpZip).catch(() => {});
+      }
+    });
+  }
+
+  async function validateExtractedBackup(extractDir) {
+    const manifestPath = path.join(extractDir, 'manifest.json');
+    let manifest;
+    try {
+      manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    } catch {
+      throw new Error('缺少有效 manifest.json：这不是「完整备份」包（仅笔记附件 ZIP 请直接解压到 vault 目录）');
+    }
+    if (manifest?.app !== 'grandline-logbook') {
+      throw new Error('备份包应用标识不匹配');
+    }
+    if (manifest?.formatVersion !== 1) {
+      throw new Error(`不兼容的备份格式版本: ${manifest?.formatVersion}（当前仅支持版本 1）`);
+    }
+
+    const fileHashes = manifest.fileHashes && typeof manifest.fileHashes === 'object' ? manifest.fileHashes : {};
+    const checksumErrors = [];
+    const vaultItems = [];
+    const historyItems = [];
+    const conflicts = [];
+
+    for (const [zipRel, expectedSha] of Object.entries(fileHashes)) {
+      const normalized = toPosix(zipRel);
+      if (normalized.includes('..') || path.isAbsolute(normalized)) {
+        throw new Error(`备份包包含非法路径: ${zipRel}`);
+      }
+      const absExtracted = path.resolve(extractDir, normalized);
+      if (!absExtracted.startsWith(path.resolve(extractDir) + path.sep)) {
+        throw new Error(`备份包路径越界: ${zipRel}`);
+      }
+      try {
+        const buf = await fs.readFile(absExtracted);
+        const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+        if (actualSha !== expectedSha) {
+          checksumErrors.push(normalized);
+        }
+      } catch {
+        checksumErrors.push(`${normalized}（缺失）`);
+      }
+      if (normalized.startsWith('vault/')) {
+        const relInsideVault = normalized.slice('vault/'.length);
+        vaultItems.push(relInsideVault);
+        const targetAbs = path.resolve(vaultDir, relInsideVault);
+        if (existsSync(targetAbs)) conflicts.push(relInsideVault);
+      } else if (normalized.startsWith('history/')) {
+        historyItems.push(normalized.slice('history/'.length));
+      }
+    }
+
+    let portableSettings = null;
+    try {
+      const rawSet = JSON.parse(await fs.readFile(path.join(extractDir, 'settings-portable.json'), 'utf8'));
+      portableSettings = toPortableSettings(rawSet);
+    } catch {
+      portableSettings = null;
+    }
+
+    const noteCount = vaultItems.filter((r) => r.toLowerCase().endsWith('.md') && !r.startsWith('_templates/')).length;
+    const fileCount = vaultItems.filter((r) => !r.toLowerCase().endsWith('.md') && !r.startsWith('_templates/')).length;
+    return {
+      valid: checksumErrors.length === 0,
+      manifest,
+      noteCount,
+      fileCount,
+      vaultItems,
+      historyCount: historyItems.length,
+      hasSettings: Boolean(portableSettings),
+      portableSettings,
+      conflicts,
+      checksumErrors,
+    };
+  }
+
+  // Export FULL portable backup (notes + assets + history + allowlisted non-secret settings + SHA-256 manifest)
+  app.get('/api/export/full-backup', async (_req, res, next) => {
+    try {
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const settings = await settingsStore.loadSettings();
+      const portableSettings = toPortableSettings(settings);
+      const portableBuf = Buffer.from(JSON.stringify(portableSettings, null, 2), 'utf8');
+
+      const vaultFiles = await walkFilesForBackup(vaultDir, new Set(['.trash', 'node_modules']));
+      const historyDir = path.join(dataDir, 'history');
+      const historyFiles = await walkFilesForBackup(historyDir);
+
+      const fileHashes = {};
+      for (const vf of vaultFiles) {
+        const buf = await fs.readFile(vf.abs);
+        fileHashes[`vault/${vf.rel}`] = crypto.createHash('sha256').update(buf).digest('hex');
+      }
+      for (const hf of historyFiles) {
+        const buf = await fs.readFile(hf.abs);
+        fileHashes[`history/${hf.rel}`] = crypto.createHash('sha256').update(buf).digest('hex');
+      }
+      fileHashes['settings-portable.json'] = crypto.createHash('sha256').update(portableBuf).digest('hex');
+
+      const manifest = {
+        app: 'grandline-logbook',
+        formatVersion: 1,
+        createdAt: new Date().toISOString(),
+        includes: ['vault', 'history', 'settings-portable'],
+        excludes: ['ai.apiKey', 'ai.baseUrl', 'ai.model', '.trash'],
+        portableSettingsFields: PORTABLE_SETTINGS_FIELDS,
+        counts: {
+          vaultFiles: vaultFiles.length,
+          historyFiles: historyFiles.length,
+        },
+        fileHashes,
+      };
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="grandline-full-backup-${dateTag}.zip"`);
+      const archive = archiver('zip', { zlib: { level: 9 } });
+      archive.on('error', (err) => next(err));
+      archive.pipe(res);
+      archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
+      archive.append(portableBuf, { name: 'settings-portable.json' });
+      for (const vf of vaultFiles) {
+        archive.file(vf.abs, { name: `vault/${vf.rel}` });
+      }
+      for (const hf of historyFiles) {
+        archive.file(hf.abs, { name: `history/${hf.rel}` });
+      }
+      archive.finalize();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const uploadBackupZip = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 200 * 1024 * 1024 },
+  });
+
+  app.post('/api/backup/inspect', uploadBackupZip.single('backup'), async (req, res) => {
+    if (!req.file?.buffer) {
+      return res.status(400).json({ error: '请选择备份 ZIP 文件' });
+    }
+    const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-inspect-'));
+    try {
+      await extractZipBufferToDir(req.file.buffer, extractDir);
+      const report = await validateExtractedBackup(extractDir);
+      res.json({
+        valid: report.valid,
+        formatVersion: report.manifest.formatVersion,
+        createdAt: report.manifest.createdAt,
+        includes: report.manifest.includes,
+        excludes: report.manifest.excludes,
+        noteCount: report.noteCount,
+        fileCount: report.fileCount,
+        historyCount: report.historyCount,
+        hasSettings: report.hasSettings,
+        conflictsCount: report.conflicts.length,
+        conflictsSample: report.conflicts.slice(0, 12),
+        checksumErrors: report.checksumErrors,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    } finally {
+      await fs.rm(extractDir, { recursive: true, force: true });
+    }
+  });
+
+  app.post('/api/backup/restore', uploadBackupZip.single('backup'), async (req, res) => {
+    if (!req.file?.buffer) {
+      return res.status(400).json({ error: '请选择备份 ZIP 文件' });
+    }
+    const allowOverwrite = req.body?.overwrite === 'true' || req.body?.overwrite === true;
+    const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-restore-'));
+    try {
+      await extractZipBufferToDir(req.file.buffer, extractDir);
+      const report = await validateExtractedBackup(extractDir);
+      if (!report.valid) {
+        return res.status(400).json({
+          error: `备份校验失败（${report.checksumErrors.length} 个文件校验不通过），未修改当前知识库`,
+          checksumErrors: report.checksumErrors,
+        });
+      }
+      if (report.conflicts.length > 0 && !allowOverwrite) {
+        return res.status(409).json({
+          error: `目标库已存在 ${report.conflicts.length} 个同名文件，默认拒绝覆盖（请恢复到空目录或显式勾选覆盖）`,
+          conflictsCount: report.conflicts.length,
+          conflictsSample: report.conflicts.slice(0, 12),
+        });
+      }
+
+      // Safety snapshot before overwriting an existing vault
+      let safetyBackupDir = null;
+      if (allowOverwrite && report.conflicts.length > 0) {
+        safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
+        await fs.mkdir(safetyBackupDir, { recursive: true });
+        await fs.cp(vaultDir, path.join(safetyBackupDir, 'vault'), { recursive: true });
+        if (existsSync(path.join(dataDir, 'history'))) {
+          await fs.cp(path.join(dataDir, 'history'), path.join(safetyBackupDir, 'history'), { recursive: true });
+        }
+      }
+
+      // Copy verified vault files
+      vaultService.markInternalWrite();
+      const extractedVault = path.join(extractDir, 'vault');
+      if (existsSync(extractedVault)) {
+        await fs.cp(extractedVault, vaultDir, { recursive: true, force: allowOverwrite });
+      }
+      // Copy verified history files
+      const extractedHistory = path.join(extractDir, 'history');
+      if (existsSync(extractedHistory)) {
+        await fs.cp(extractedHistory, path.join(dataDir, 'history'), { recursive: true, force: true });
+      }
+      // Merge portable non-secret settings (NEVER overwrites current ai.apiKey)
+      if (report.portableSettings) {
+        await settingsStore.saveSettings(report.portableSettings);
+      }
+      await vaultService.rebuildIndex();
+      res.json({
+        ok: true,
+        noteCount: report.noteCount,
+        fileCount: report.fileCount,
+        historyCount: report.historyCount,
+        restoredSettings: report.hasSettings,
+        safetyBackupDir,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    } finally {
+      await fs.rm(extractDir, { recursive: true, force: true });
     }
   });
 
