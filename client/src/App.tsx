@@ -17,6 +17,7 @@ import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
 import { CrewCodexView } from './components/CrewCodexView';
+import { BrookReviewModal, ChopperCheckupModal } from './components/CrewAbilitiesModal';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -83,6 +84,8 @@ export default function App() {
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [weeklyReportOpen, setWeeklyReportOpen] = useState(false);
+  const [chopperOpen, setChopperOpen] = useState(false);
+  const [brookOpen, setBrookOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -636,6 +639,9 @@ export default function App() {
             }
             onOpenDailyNote={() => void handleOpenDailyNote()}
             onOpenWeeklyReport={() => setWeeklyReportOpen(true)}
+            onOpenChopperCheckup={() => setChopperOpen(true)}
+            onOpenBrookReview={() => setBrookOpen(true)}
+            onOpenCommandPalette={() => setCommandOpen(true)}
             onUpdateProjectStatus={(note, nextStatus) => void handleUpdateProjectStatus(note, nextStatus)}
             onUpdateIssueStatus={(note, nextStatus) => void handleUpdateIssueStatus(note, nextStatus)}
             onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
@@ -856,6 +862,20 @@ export default function App() {
           showToast(`已保存周报：${note.title}`);
         }}
         onToast={showToast}
+      />
+
+      <ChopperCheckupModal
+        open={chopperOpen}
+        notes={overview?.notes || []}
+        onClose={() => setChopperOpen(false)}
+        onSelectNote={(id) => void openNoteById(id)}
+      />
+
+      <BrookReviewModal
+        open={brookOpen}
+        notes={overview?.notes || []}
+        onClose={() => setBrookOpen(false)}
+        onSelectNote={(id) => void openNoteById(id)}
       />
 
       {toast && (

@@ -45,6 +45,9 @@ interface HomeDashboardProps {
   onOpenCreateNote: (folder?: string, templateId?: string) => void;
   onOpenDailyNote: () => void;
   onOpenWeeklyReport: () => void;
+  onOpenChopperCheckup: () => void;
+  onOpenBrookReview: () => void;
+  onOpenCommandPalette: () => void;
   onUpdateProjectStatus: (note: NoteSummary, nextStatus: string) => void;
   onUpdateIssueStatus: (note: NoteSummary, nextStatus: IssueStatus) => void;
   onPromoteIssueToSkill: (issueId: string) => void;
@@ -65,6 +68,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onOpenCreateNote,
   onOpenDailyNote,
   onOpenWeeklyReport,
+  onOpenChopperCheckup,
+  onOpenBrookReview,
+  onOpenCommandPalette,
   onUpdateProjectStatus,
   onUpdateIssueStatus,
   onPromoteIssueToSkill,
@@ -138,17 +144,87 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const captainChar = getCharacterById(captainAvatar);
   const spaceMascotId = SPACE_MASCOT_MAP[activeSpace.id] || 'luffy';
 
-  const CREW_SPACE_JUMP: Record<string, string> = {
-    luffy: 'all',
-    zoro: 'issues',
-    nami: 'daily',
-    usopp: 'inbox',
-    sanji: 'skills',
-    chopper: 'issues',
-    robin: 'skills',
-    franky: 'projects',
-    brook: 'archives',
-    jinbe: 'knowledge',
+  // Nami's real weather forecast alerts (computed strictly from actual vault notes)
+  const weatherAlerts = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const in3Days = new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10);
+    const overdue = allNotes.filter(
+      (n) =>
+        (n.type === 'project' || n.topCategory === '01-Projects-当前项目') &&
+        n.status !== 'evergreen' &&
+        n.status !== 'archived' &&
+        n.due &&
+        n.due < today
+    );
+    const dueSoon = allNotes.filter(
+      (n) =>
+        (n.type === 'project' || n.topCategory === '01-Projects-当前项目') &&
+        n.status !== 'evergreen' &&
+        n.status !== 'archived' &&
+        n.due &&
+        n.due >= today &&
+        n.due <= in3Days
+    );
+    const p0Open = allNotes.filter((n) => {
+      const isIssue = n.type === 'issue' || n.topCategory === '07-Issues-悬赏问题';
+      if (!isIssue) return false;
+      const st = n.issueStatus || (n.status === 'evergreen' ? 'resolved' : 'open');
+      return st !== 'resolved' && st !== 'archived' && n.priority === 'P0';
+    });
+    return { overdue, dueSoon, p0Open };
+  }, [allNotes]);
+
+  const CREW_ABILITIES: Record<string, { label: string; tip: string; run: () => void }> = {
+    luffy: {
+      label: '领航立项',
+      tip: '路飞 · 船长决策：一键立项新工作项目',
+      run: () => onOpenCreateNote('01-Projects-当前项目', '_templates/07-工作项目立项与追踪.md'),
+    },
+    zoro: {
+      label: '三刀排障',
+      tip: '索隆 · 斩断难题：进入悬赏问题台账',
+      run: () => onSelectSpace('issues'),
+    },
+    nami: {
+      label: '航线日志',
+      tip: '娜美 · 航海士：写今日航海日志与天候复盘',
+      run: () => onOpenDailyNote(),
+    },
+    usopp: {
+      label: '狙击检索',
+      tip: '乌索普 · 见闻色狙击：打开 Ctrl+K 全局快搜',
+      run: () => onOpenCommandPalette(),
+    },
+    sanji: {
+      label: '排版料理',
+      tip: '山治 · 精炼整理：打开技能沉淀库（笔记内可一键「山治排版」）',
+      run: () => onSelectSpace('skills'),
+    },
+    chopper: {
+      label: '健康体检',
+      tip: '乔巴 · 船医诊断：扫描孤岛笔记、逾期项目与未闭环问题',
+      run: () => onOpenChopperCheckup(),
+    },
+    robin: {
+      label: 'AI 副船长',
+      tip: '罗宾 · 历史正文解读：打开 AI 副船长流式问答',
+      run: () => onChangeView('ai'),
+    },
+    franky: {
+      label: '船坞项目',
+      tip: '弗兰奇 · 船匠建造：进入航路项目看板与独立客户端',
+      run: () => onSelectSpace('projects'),
+    },
+    brook: {
+      label: '灵魂温故',
+      tip: '布鲁克 · 灵魂回音：随机重温一篇老技能或归档笔记',
+      run: () => onOpenBrookReview(),
+    },
+    jinbe: {
+      label: '稳舵周报',
+      tip: '甚平 · 舵手复盘：一键汇总 7/14/30 天工作周报',
+      run: () => onOpenWeeklyReport(),
+    },
   };
 
   if (activeSpace.id === 'projects') {
@@ -354,51 +430,100 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
 
         {!isSingleSpace && (
-          /* Straw Hat Full Crew Strip (All 10 members!) */
+          /* Straw Hat Full Crew Interactive Toolbelt (All 10 members with REAL abilities!) */
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-4 py-3 space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-2">
-                <span>草帽一伙 · 航路同行（10 人全员）</span>
+                <span>草帽一伙 · 专属能力工具带（10 人全员）</span>
                 <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
-                  点击伙伴直达对应工作区
+                  点击每位伙伴触发对应功能
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => onChangeView('codex')}
-                className="text-xs font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <span>查看全员海贼图鉴</span>
-                <ArrowRight className="w-3 h-3" />
-              </button>
-            </div>
-            <div className="flex items-center gap-3 overflow-x-auto pb-1">
-              {STRAW_HAT_CREW.map((member) => (
-                <button
-                  key={member.id}
-                  type="button"
-                  onClick={() => {
-                    const targetSpace = CREW_SPACE_JUMP[member.id];
-                    if (targetSpace) onSelectSpace(targetSpace);
-                  }}
-                  className="group flex flex-col items-center gap-1 shrink-0 w-16 cursor-pointer"
-                  title={`${member.name} · ${member.role}（${member.bounty}）`}
+              <div className="flex items-center gap-3">
+                <a
+                  href="/api/export/zip"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                  title="贝加庞克 · 庞克记录：一键打包下载全库 Markdown 与附件 ZIP"
                 >
-                  <CharacterAvatar
-                    character={member}
-                    size="lg"
-                    rounded="full"
-                    className="op-portrait-tint group-hover:scale-105 group-hover:border-[var(--accent)] transition-all"
-                  />
-                  <span className="text-[11px] font-semibold text-[var(--text-primary)] truncate w-full text-center">
-                    {member.name.replace(/^.*·/, '')}
-                  </span>
-                  <span className="text-[9.5px] leading-none text-[var(--text-muted)] truncate w-full text-center">
-                    {member.role}
-                  </span>
+                  <CharacterAvatar characterId="vegapunk" size="xs" ring={false} className="!w-4 !h-4" />
+                  <span>庞克全库备份</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => onChangeView('codex')}
+                  className="text-xs font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>海贼图鉴</span>
+                  <ArrowRight className="w-3 h-3" />
                 </button>
-              ))}
+              </div>
             </div>
+            <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+              {STRAW_HAT_CREW.map((member) => {
+                const ab = CREW_ABILITIES[member.id];
+                return (
+                  <button
+                    key={member.id}
+                    type="button"
+                    onClick={() => ab?.run()}
+                    className="group flex flex-col items-center gap-1 shrink-0 w-[68px] py-1.5 rounded-xl hover:bg-[var(--bg-hover)]/70 transition-colors cursor-pointer"
+                    title={ab?.tip || `${member.name} · ${member.role}`}
+                  >
+                    <CharacterAvatar
+                      character={member}
+                      size="lg"
+                      rounded="full"
+                      className="op-portrait-tint group-hover:scale-105 group-hover:border-[var(--accent)] transition-all"
+                    />
+                    <span className="text-[11px] font-bold text-[var(--text-primary)] truncate w-full text-center">
+                      {member.name.replace(/^.*·/, '')}
+                    </span>
+                    <span className="text-[9.5px] leading-none font-medium text-[var(--accent)] truncate w-full text-center">
+                      {ab?.label || member.role}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Nami's Real Weather Warning Strip */}
+            {(weatherAlerts.overdue.length > 0 ||
+              weatherAlerts.dueSoon.length > 0 ||
+              weatherAlerts.p0Open.length > 0) && (
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)]/70 text-[11px]">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                  <CharacterAvatar characterId="nami" size="xs" ring={false} className="!w-5 !h-5" />
+                  <span>娜美天候预警：</span>
+                </span>
+                {weatherAlerts.p0Open.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSpace('issues')}
+                    className="px-2 py-0.5 rounded-full bg-red-600/12 text-red-700 dark:text-red-400 border border-red-500/25 font-medium cursor-pointer"
+                  >
+                    🌪️ {weatherAlerts.p0Open.length} 个 P0 极危风暴
+                  </button>
+                )}
+                {weatherAlerts.overdue.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSpace('projects')}
+                    className="px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-700 dark:text-rose-400 border border-rose-500/25 font-medium cursor-pointer"
+                  >
+                    ⛈️ {weatherAlerts.overdue.length} 个逾期项目
+                  </button>
+                )}
+                {weatherAlerts.dueSoon.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSpace('projects')}
+                    className="px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 font-medium cursor-pointer"
+                  >
+                    🌬️ {weatherAlerts.dueSoon.length} 个 3 天内临期
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

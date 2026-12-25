@@ -34,6 +34,12 @@ import { formatFolderDisplayName } from '../spaces';
 import { MarkdownEditor } from './MarkdownEditor';
 import { WysiwygEditor } from './WysiwygEditor';
 import { MarkdownPreview } from './MarkdownPreview';
+import { CharacterAvatar } from './CharacterAvatar';
+import {
+  LAW_ROOM_BREAKDOWN_TEMPLATE,
+  ZORO_THREE_SWORD_TEMPLATE,
+  formatMarkdownWithSanji,
+} from './CrewAbilitiesModal';
 
 interface NoteTab {
   id: string;
@@ -576,6 +582,55 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
             <span>标签</span>
           </button>
         )}
+
+        {/* Character Ability Quick Actions (Real Markdown tools!) */}
+        <span className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 hidden sm:inline-block" />
+        <button
+          type="button"
+          onClick={() => {
+            const next = `${bodyDraft.trimEnd()}${ZORO_THREE_SWORD_TEMPLATE}`;
+            setBodyDraft(next);
+            void persistBody(next);
+            onToast('⚔️ 已插入索隆「三刀流排查清单」');
+          }}
+          title="索隆 · 三刀流：插入结构化问题排查清单"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-emerald-600 text-[var(--text-secondary)] cursor-pointer"
+        >
+          <CharacterAvatar characterId="zoro" size="xs" ring={false} className="!w-4 !h-4" />
+          <span>三刀排查</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const next = `${bodyDraft.trimEnd()}${LAW_ROOM_BREAKDOWN_TEMPLATE}`;
+            setBodyDraft(next);
+            void persistBody(next);
+            onToast('✂️ 已插入罗「ROOM 手术拆解模板」');
+          }}
+          title="特拉法尔加·罗 · ROOM：将大问题拆解为原子子任务"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500 text-[var(--text-secondary)] cursor-pointer"
+        >
+          <CharacterAvatar characterId="law" size="xs" ring={false} className="!w-4 !h-4" />
+          <span>ROOM 拆解</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const formatted = formatMarkdownWithSanji(bodyDraft);
+            if (formatted === bodyDraft) {
+              onToast('🍳 山治已检验：当前排版火候刚好，无需改动');
+              return;
+            }
+            setBodyDraft(formatted);
+            void persistBody(formatted);
+            onToast('🍳 山治排版料理完成：已规整标题、列表与多余空行');
+          }}
+          title="山治 · 排版料理：自动清理多余空行、修复标题空格与列表格式"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-600 text-[var(--text-secondary)] cursor-pointer"
+        >
+          <CharacterAvatar characterId="sanji" size="xs" ring={false} className="!w-4 !h-4" />
+          <span>山治排版</span>
+        </button>
       </div>
     </div>
   );

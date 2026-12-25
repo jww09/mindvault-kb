@@ -86,7 +86,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'usopp',
-    avatarFile: 'usopp.jpg',
+    avatarFile: 'usopp.png',
     name: '乌索普',
     alias: 'GOD·乌索普',
     faction: 'strawhat',
@@ -110,7 +110,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'chopper',
-    avatarFile: 'chopper.jpg',
+    avatarFile: 'chopper.png',
     name: '托尼托尼·乔巴',
     alias: '爱吃棉花糖的驯鹿',
     faction: 'strawhat',
@@ -184,7 +184,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'whitebeard',
-    avatarFile: 'whitebeard.jpg',
+    avatarFile: 'whitebeard.png',
     name: '爱德华·纽盖特',
     alias: '白胡子 · 世界最强男人',
     faction: 'yonko',
@@ -256,7 +256,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'bigmom',
-    avatarFile: 'bigmom.jpg',
+    avatarFile: 'bigmom.png',
     name: '夏洛特·玲玲',
     alias: 'BIG MOM',
     faction: 'yonko',
@@ -268,7 +268,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'blackbeard',
-    avatarFile: 'blackbeard.jpg',
+    avatarFile: 'blackbeard.png',
     name: '马歇尔·D·蒂奇',
     alias: '黑胡子 · 四皇',
     faction: 'yonko',
@@ -292,7 +292,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'ace',
-    avatarFile: 'ace.jpg',
+    avatarFile: 'ace.png',
     name: '波特卡斯·D·艾斯',
     alias: '火拳',
     faction: 'yonko',
@@ -316,7 +316,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'shiki',
-    avatarFile: 'shiki.jpg',
+    avatarFile: 'shiki.png',
     name: '金狮子·史基',
     alias: '飞空海贼',
     faction: 'yonko',
@@ -354,7 +354,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'law',
-    avatarFile: 'law.jpg',
+    avatarFile: 'law.png',
     name: '特拉法尔加·罗',
     alias: '死亡外科医生',
     faction: 'ally',
@@ -366,7 +366,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'kid',
-    avatarFile: 'kid.jpg',
+    avatarFile: 'kid.png',
     name: '尤斯塔斯·基德',
     alias: '船长·基德',
     faction: 'ally',
@@ -462,7 +462,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'ivankov',
-    avatarFile: 'ivankov.jpg',
+    avatarFile: 'ivankov.png',
     name: '安布里奥·伊万科夫',
     alias: '人妖王 · 奇迹之人',
     faction: 'ally',
@@ -474,7 +474,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'koala',
-    avatarFile: 'koala.jpg',
+    avatarFile: 'koala.png',
     name: '克尔拉',
     alias: '革命军代师父',
     faction: 'ally',
@@ -498,7 +498,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'vegapunk',
-    avatarFile: 'vegapunk.jpg',
+    avatarFile: 'vegapunk.png',
     name: '贝加庞克',
     alias: '世界第一科学家',
     faction: 'ally',
@@ -510,7 +510,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'hiriluk',
-    avatarFile: 'hiriluk.jpg',
+    avatarFile: 'hiriluk.png',
     name: 'Dr. 希鲁鲁克',
     alias: '奇迹庸医',
     faction: 'ally',
@@ -546,7 +546,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'cavendish',
-    avatarFile: 'cavendish.jpg',
+    avatarFile: 'cavendish.png',
     name: '卡文迪许',
     alias: '白马 · 海贼贵公子',
     faction: 'ally',
@@ -582,7 +582,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'pedro',
-    avatarFile: 'pedro.jpg',
+    avatarFile: 'pedro.png',
     name: '佩德罗',
     alias: '侠客团团长',
     faction: 'ally',
@@ -594,7 +594,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'nekomamushi',
-    avatarFile: 'nekomamushi.jpg',
+    avatarFile: 'nekomamushi.png',
     name: '猫蝮蛇',
     alias: '佐乌黑夜之王',
     faction: 'ally',
@@ -606,7 +606,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'shirahoshi',
-    avatarFile: 'shirahoshi.jpg',
+    avatarFile: 'shirahoshi.png',
     name: '白星公主',
     alias: '古代兵器·波塞冬',
     faction: 'ally',
@@ -630,7 +630,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'pudding',
-    avatarFile: 'pudding.jpg',
+    avatarFile: 'pudding.png',
     name: '夏洛特·布琳',
     alias: '三眼族天才甜点师',
     faction: 'ally',
@@ -656,7 +656,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   // ---- 海军与世界政府 (11) ----
   {
     id: 'garp',
-    avatarFile: 'garp.jpg',
+    avatarFile: 'garp.png',
     name: '蒙奇·D·卡普',
     alias: '海军英雄 · 铁拳',
     faction: 'marine',
@@ -680,7 +680,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'akainu',
-    avatarFile: 'akainu.jpg',
+    avatarFile: 'akainu.png',
     name: '萨卡斯基',
     alias: '赤犬',
     faction: 'marine',
@@ -716,7 +716,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'fujitora',
-    avatarFile: 'fujitora.jpg',
+    avatarFile: 'fujitora.png',
     name: '一笑',
     alias: '藤虎',
     faction: 'marine',
@@ -752,7 +752,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'smoker',
-    avatarFile: 'smoker.jpg',
+    avatarFile: 'smoker.png',
     name: '斯摩格',
     alias: '白猎人',
     faction: 'marine',
@@ -764,7 +764,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'tashigi',
-    avatarFile: 'tashigi.jpg',
+    avatarFile: 'tashigi.png',
     name: '达斯琪',
     alias: '名刀鉴赏家',
     faction: 'marine',
@@ -788,7 +788,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'hannyabal',
-    avatarFile: 'hannyabal.jpg',
+    avatarFile: 'hannyabal.png',
     name: '汉尼拔',
     alias: '推进城现任署长',
     faction: 'marine',
@@ -864,7 +864,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   // ---- 经典强敌 (11) ----
   {
     id: 'doflamingo',
-    avatarFile: 'doflamingo.jpg',
+    avatarFile: 'doflamingo.png',
     name: '唐吉诃德·多弗朗明哥',
     alias: '天夜叉 · JOKER',
     faction: 'villain',
@@ -900,7 +900,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'queen',
-    avatarFile: 'queen.jpg',
+    avatarFile: 'queen.png',
     name: '奎因（Queen）',
     alias: '疫灾 · 大看板',
     faction: 'villain',
@@ -912,7 +912,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'enel',
-    avatarFile: 'enel.jpg',
+    avatarFile: 'enel.png',
     name: '艾尼路',
     alias: '空岛神',
     faction: 'villain',
@@ -948,7 +948,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'perona',
-    avatarFile: 'perona.jpg',
+    avatarFile: 'perona.png',
     name: '佩罗娜',
     alias: '幽灵公主',
     faction: 'villain',
@@ -960,7 +960,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'caesar',
-    avatarFile: 'caesar.jpg',
+    avatarFile: 'caesar.png',
     name: '凯撒·库朗',
     alias: 'M·凯撒',
     faction: 'villain',
@@ -972,7 +972,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'monet',
-    avatarFile: 'monet.jpg',
+    avatarFile: 'monet.png',
     name: '莫奈',
     alias: '雪女',
     faction: 'villain',
@@ -984,7 +984,7 @@ export const ONE_PIECE_CHARACTERS: OnePieceCharacter[] = [
   },
   {
     id: 'bellamy',
-    avatarFile: 'bellamy.jpg',
+    avatarFile: 'bellamy.png',
     name: '贝拉米',
     alias: '鬣狗',
     faction: 'villain',
