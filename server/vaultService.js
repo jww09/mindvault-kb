@@ -1012,18 +1012,63 @@ export class VaultService {
     return { cleared: manifest.length };
   }
 
-  async deleteFolder(folderPath) {
-    const cleanFolder = toPosix(folderPath);
+  async renameFolder(folderPath, newName) {
+    const cleanOld = toPosix(folderPath).replace(/^\/+|\/+$/g, '');
+    if (!cleanOld) throw new Error('文件夹路径不能为空');
+    const safeNewSegment = sanitizeFilename(String(newName || '').trim());
+    if (!safeNewSegment) throw new Error('新的文件夹名称不能为空');
+    const oldParts = cleanOld.split('/');
+    if (oldParts.length === 1 && (IGNORED_DIRS.has(safeNewSegment) || safeNewSegment === TEMPLATE_DIR)) {
+      throw new Error('不能使用系统保留目录名');
+    }
+    const newRel = [...oldParts.slice(0, -1), safeNewSegment].join('/');
+    if (newRel === cleanOld) {
+      return { oldFolder: cleanOld, newFolder: newRel, folders: this.folders };
+    }
+
+    const absOld = this.resolveSafePath(cleanOld);
+    const absNew = this.resolveSafePath(newRel);
+    try {
+      await fs.access(absNew);
+      throw new Error(`目标文件夹「${safeNewSegment}」已存在`);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+
+    this.markInternalWrite();
+    await fs.rename(absOld, absNew);
+    await this.rebuildIndex();
+    return { oldFolder: cleanOld, newFolder: newRel, folders: this.folders };
+  }
+
+  async deleteFolder(folderPath, { force = false } = {}) {
+    const cleanFolder = toPosix(folderPath).replace(/^\/+|\/+$/g, '');
     if (!cleanFolder) throw new Error('文件夹路径不能为空');
     const absFolder = this.resolveSafePath(cleanFolder);
     const entries = await fs.readdir(absFolder);
-    if (entries.length > 0) {
+    if (entries.length > 0 && !force) {
       throw new Error('文件夹内仍有内容，请先移出或删除其中的笔记与子目录');
     }
+
+    let trashedNotes = 0;
+    if (entries.length > 0 && force) {
+      const affectedNotes = Array.from(this.notes.values()).filter(
+        (n) => n.folder === cleanFolder || n.folder.startsWith(`${cleanFolder}/`)
+      );
+      for (const n of affectedNotes) {
+        await this.deleteNote(n.id, false);
+        trashedNotes += 1;
+      }
+      this.markInternalWrite();
+      await fs.rm(absFolder, { recursive: true, force: true });
+      await this.rebuildIndex();
+      return { deletedFolder: cleanFolder, trashedNotes, folders: this.folders };
+    }
+
     this.markInternalWrite();
     await fs.rmdir(absFolder);
     await this.rebuildIndex();
-    return { deletedFolder: cleanFolder, folders: this.folders };
+    return { deletedFolder: cleanFolder, trashedNotes: 0, folders: this.folders };
   }
 
   async createFolder(folderPath) {

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   CalendarDays,
@@ -11,14 +11,17 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  FolderOutput,
   FolderPlus,
   Hash,
   MonitorDown,
   PanelLeftClose,
+  Pencil,
   Pin,
   Plus,
   Search,
   Sprout,
+  Target,
   Trash2,
   Trees,
   Upload,
@@ -52,6 +55,12 @@ interface LeftSidebarProps {
   onDuplicateNote: (id: string) => void;
   onDeleteNote: (id: string) => void;
   onTogglePinNote: (note: NoteSummary) => void;
+  onRenameNote?: (note: NoteSummary) => void;
+  onRenameFolder?: (folderPath: string, newName: string) => Promise<void>;
+  onDeleteFolder?: (folderPath: string, noteCount: number) => Promise<void>;
+  onCreateSubfolder?: (parentFolder: string, subName: string) => Promise<void>;
+  onRevealPath?: (relPath: string, selectFile?: boolean) => void;
+  onToast?: (msg: string) => void;
   onDeleteCustomSpace?: (spaceId: string) => void;
   onCollapse: () => void;
 }
@@ -82,6 +91,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDuplicateNote,
   onDeleteNote,
   onTogglePinNote,
+  onRenameNote,
+  onRenameFolder,
+  onDeleteFolder,
+  onCreateSubfolder,
+  onRevealPath,
+  onToast,
   onDeleteCustomSpace,
   onCollapse,
 }) => {
@@ -89,6 +104,78 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [filterText, setFilterText] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'folder'; x: number; y: number; folder: string; displayName: string; noteCount: number }
+    | { kind: 'note'; x: number; y: number; note: NoteSummary }
+    | { kind: 'empty'; x: number; y: number }
+    | null
+  >(null);
+  const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
+  const [renameFolderInput, setRenameFolderInput] = useState('');
+  const [creatingSubParent, setCreatingSubParent] = useState<string | null>(null);
+  const [subFolderInput, setSubFolderInput] = useState('');
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  const clampMenuPos = (clientX: number, clientY: number) => ({
+    x: Math.min(clientX, Math.max(8, window.innerWidth - 216)),
+    y: Math.min(clientY, Math.max(8, window.innerHeight - 280)),
+  });
+
+  const openFolderContextMenu = (e: React.MouseEvent, folder: string, displayName: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const noteCount = (overview?.notes || []).filter(
+      (n) => n.folder === folder || n.folder.startsWith(`${folder}/`)
+    ).length;
+    const { x, y } = clampMenuPos(e.clientX, e.clientY);
+    setCtxMenu({ kind: 'folder', x, y, folder, displayName, noteCount });
+  };
+
+  const openNoteContextMenu = (e: React.MouseEvent, note: NoteSummary) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const { x, y } = clampMenuPos(e.clientX, e.clientY);
+    setCtxMenu({ kind: 'note', x, y, note });
+  };
+
+  const startInlineRenameFolder = (folder: string) => {
+    const rawSegment = folder.split('/').pop() || folder;
+    setRenamingFolder(folder);
+    setRenameFolderInput(rawSegment);
+    setCtxMenu(null);
+  };
+
+  const commitInlineRenameFolder = async (folder: string) => {
+    const nextName = renameFolderInput.trim();
+    const oldSegment = folder.split('/').pop() || folder;
+    setRenamingFolder(null);
+    if (!nextName || nextName === oldSegment || !onRenameFolder) return;
+    await onRenameFolder(folder, nextName);
+  };
+
+  const commitCreateSubfolder = async (parent: string) => {
+    const sub = subFolderInput.trim();
+    setCreatingSubParent(null);
+    setSubFolderInput('');
+    if (!sub || !onCreateSubfolder) return;
+    await onCreateSubfolder(parent, sub);
+    setExpandedFolders((prev) => ({ ...prev, [parent]: true }));
+  };
 
   const isSingleSpaceMode = activeSpace.id !== 'all';
 
@@ -165,6 +252,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       <div
         key={note.id}
         style={{ paddingLeft: `${indentPx}px` }}
+        onContextMenu={(e) => openNoteContextMenu(e, note)}
         className={`group flex items-center justify-between pr-1.5 py-1.5 rounded-lg transition-colors ${
           isActive
             ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
@@ -331,7 +419,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       </div>
 
       {/* Scrollable Note List */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5"
+        onScroll={() => ctxMenu && setCtxMenu(null)}
+        onContextMenu={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            const { x, y } = clampMenuPos(e.clientX, e.clientY);
+            setCtxMenu({ kind: 'empty', x, y });
+          }
+        }}
+      >
         {(isSingleSpaceMode || sidebarTab === 'tree') && (
           <div className="space-y-1">
             {isSingleSpaceMode ? (
@@ -350,24 +448,52 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   const subName = folder.split('/').pop() || folder;
                   return (
                     <div key={folder} className="pt-1">
-                      <div className="group flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)]">
-                        <button
-                          type="button"
-                          onClick={() => toggleFolder(folder)}
-                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer font-medium"
-                        >
-                          {isOpen ? (
-                            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                          )}
-                          {isOpen ? (
-                            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
-                          ) : (
-                            <Folder className="w-3.5 h-3.5 text-[var(--accent)]" />
-                          )}
-                          <span className="truncate">{subName}</span>
-                        </button>
+                      <div
+                        onContextMenu={(e) => openFolderContextMenu(e, folder, subName)}
+                        className="group flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)]"
+                      >
+                        {renamingFolder === folder ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void commitInlineRenameFolder(folder);
+                            }}
+                            className="flex items-center gap-1.5 flex-1 min-w-0"
+                          >
+                            <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+                            <input
+                              autoFocus
+                              value={renameFolderInput}
+                              onChange={(e) => setRenameFolderInput(e.target.value)}
+                              onBlur={() => void commitInlineRenameFolder(folder)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setRenamingFolder(null);
+                                }
+                              }}
+                              className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs text-[var(--text-primary)] focus:outline-none"
+                            />
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => toggleFolder(folder)}
+                            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer font-medium"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                            )}
+                            {isOpen ? (
+                              <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                            ) : (
+                              <Folder className="w-3.5 h-3.5 text-[var(--accent)]" />
+                            )}
+                            <span className="truncate">{subName}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenCreateNote(folder)}
@@ -377,6 +503,30 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           <Plus className="w-3.5 h-3.5" />
                         </button>
                       </div>
+                      {creatingSubParent === folder && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void commitCreateSubfolder(folder);
+                          }}
+                          className="pl-6 pr-2 py-1"
+                        >
+                          <input
+                            autoFocus
+                            value={subFolderInput}
+                            onChange={(e) => setSubFolderInput(e.target.value)}
+                            onBlur={() => void commitCreateSubfolder(folder)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setCreatingSubParent(null);
+                                setSubFolderInput('');
+                              }
+                            }}
+                            placeholder="输入子文件夹名回车..."
+                            className="w-full px-2 py-1 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs focus:outline-none"
+                          />
+                        </form>
+                      )}
                       {isOpen && (
                         <div className="space-y-0.5 mt-0.5">
                           {notesInFolder.map((n) => renderNoteRow(n, 22))}
@@ -428,25 +578,51 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     <div key={folder}>
                       <div
                         style={{ paddingLeft: `${8 + depth * 12}px` }}
+                        onContextMenu={(e) => openFolderContextMenu(e, folder, cleanName)}
                         className="group flex items-center justify-between pr-1.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[12.5px] text-[var(--text-secondary)]"
                       >
-                        <button
-                          type="button"
-                          onClick={() => toggleFolder(folder)}
-                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
-                        >
-                          {isOpen ? (
-                            <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
-                          )}
-                          {isOpen ? (
-                            <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
-                          ) : (
-                            <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
-                          )}
-                          <span className="truncate font-medium">{cleanName}</span>
-                        </button>
+                        {renamingFolder === folder ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void commitInlineRenameFolder(folder);
+                            }}
+                            className="flex items-center gap-1.5 flex-1 min-w-0"
+                          >
+                            <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+                            <input
+                              autoFocus
+                              value={renameFolderInput}
+                              onChange={(e) => setRenameFolderInput(e.target.value)}
+                              onBlur={() => void commitInlineRenameFolder(folder)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setRenamingFolder(null);
+                                }
+                              }}
+                              className="flex-1 min-w-0 px-1.5 py-0.5 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs text-[var(--text-primary)] focus:outline-none"
+                            />
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => toggleFolder(folder)}
+                            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            {isOpen ? (
+                              <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
+                            ) : (
+                              <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--accent)] opacity-85" />
+                            )}
+                            <span className="truncate font-medium">{cleanName}</span>
+                          </button>
+                        )}
                         <div className="flex items-center gap-1 shrink-0">
                           <span className="text-[11px] text-[var(--text-muted)] px-1 group-hover:hidden">
                             {folderNotes.length}
@@ -473,6 +649,32 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           </div>
                         </div>
                       </div>
+
+                      {creatingSubParent === folder && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void commitCreateSubfolder(folder);
+                          }}
+                          style={{ paddingLeft: `${26 + depth * 12}px` }}
+                          className="pr-2 py-1"
+                        >
+                          <input
+                            autoFocus
+                            value={subFolderInput}
+                            onChange={(e) => setSubFolderInput(e.target.value)}
+                            onBlur={() => void commitCreateSubfolder(folder)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setCreatingSubParent(null);
+                                setSubFolderInput('');
+                              }
+                            }}
+                            placeholder="输入子文件夹名回车..."
+                            className="w-full px-2 py-1 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] text-xs focus:outline-none"
+                          />
+                        </form>
+                      )}
 
                       {isOpen && folderNotes.length > 0 && (
                         <div className="space-y-0.5 mt-0.5 mb-1">
@@ -615,6 +817,256 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           )}
         </div>
       </div>
+      {/* Windows-style Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 min-w-[200px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1.5 shadow-2xl text-xs text-[var(--text-primary)] select-none"
+        >
+          {ctxMenu.kind === 'folder' && (
+            <>
+              <div className="px-3 py-1 text-[10.5px] font-semibold text-[var(--text-muted)] truncate border-b border-[var(--border-subtle)] mb-1">
+                📁 {ctxMenu.displayName}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenCreateNote(ctxMenu.folder);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FilePlus2 className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>新建笔记</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingSubParent(ctxMenu.folder);
+                  setSubFolderInput('');
+                  setExpandedFolders((prev) => ({ ...prev, [ctxMenu.folder]: true }));
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>新建子文件夹</span>
+              </button>
+              {findSpaceIdForFolder(ctxMenu.folder) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sid = findSpaceIdForFolder(ctxMenu.folder);
+                    if (sid) onSelectSpace(sid);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <Target className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>聚焦此空间</span>
+                </button>
+              )}
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              {onRevealPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRevealPath(ctxMenu.folder, false);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <FolderOutput className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>在资源管理器中打开</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(ctxMenu.folder.split('/').pop() || ctxMenu.folder);
+                  onToast?.('已复制文件夹名称');
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>复制名称</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => startInlineRenameFolder(ctxMenu.folder)}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <Pencil className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>重命名</span>
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">F2</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetFolder = ctxMenu.folder;
+                  const count = ctxMenu.noteCount;
+                  setCtxMenu(null);
+                  void onDeleteFolder?.(targetFolder, count);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-rose-500/12 text-rose-600 dark:text-rose-400 cursor-pointer text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>删除</span>
+                </span>
+                <span className="text-[10px] opacity-70">Del</span>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === 'note' && (
+            <>
+              <div className="px-3 py-1 text-[10.5px] font-semibold text-[var(--text-muted)] truncate border-b border-[var(--border-subtle)] mb-1">
+                📄 {ctxMenu.note.title}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectNote(ctxMenu.note.id);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FileText className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>打开</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onTogglePinNote(ctxMenu.note);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <Pin className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>{ctxMenu.note.pinned ? '取消置顶' : '置顶笔记'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDuplicateNote(ctxMenu.note.id);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>创建副本</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              {onRevealPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRevealPath(ctxMenu.note.id, true);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <FolderOutput className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span>在资源管理器中显示</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(ctxMenu.note.title);
+                  onToast?.('已复制笔记标题');
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>复制标题</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              {onRenameNote && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRenameNote(ctxMenu.note);
+                    setCtxMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Pencil className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    <span>重命名 / 移动</span>
+                  </span>
+                  <span className="text-[10px] text-[var(--text-muted)]">F2</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteNote(ctxMenu.note.id);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-rose-500/12 text-rose-600 dark:text-rose-400 cursor-pointer text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>删除（移入回收站）</span>
+                </span>
+                <span className="text-[10px] opacity-70">Del</span>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === 'empty' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenCreateFolder();
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>新建文件夹</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenCreateNote(activeSpace.defaultFolder);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+              >
+                <FilePlus2 className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span>新建笔记</span>
+              </button>
+              {onRevealPath && (
+                <>
+                  <div className="my-1 h-px bg-[var(--border-subtle)]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRevealPath('', false);
+                      setCtxMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                  >
+                    <FolderOutput className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    <span>在资源管理器中打开目录</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </aside>
   );
 };

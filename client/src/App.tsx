@@ -598,6 +598,85 @@ export default function App() {
           onDuplicateNote={(id) => void handleDuplicateNote(id)}
           onDeleteNote={(id) => void handleDeleteNote(id)}
           onTogglePinNote={(note) => void handleTogglePinNote(note)}
+          onRenameNote={(note) => {
+            void (async () => {
+              await openNoteById(note.id);
+              setRenameOpen(true);
+            })();
+          }}
+          onRenameFolder={async (folderPath, newName) => {
+            try {
+              const res = await api.renameFolder(folderPath, newName);
+              await refreshOverview();
+              const nextSettings = await api.getSettings();
+              setSettings(nextSettings);
+              if (activeNote && (activeNote.folder === res.oldFolder || activeNote.folder.startsWith(`${res.oldFolder}/`))) {
+                const nextId = `${res.newFolder}${activeNote.id.slice(res.oldFolder.length)}`;
+                setOpenTabs((prev) =>
+                  prev.map((t) =>
+                    t.id.startsWith(`${res.oldFolder}/`)
+                      ? { ...t, id: `${res.newFolder}${t.id.slice(res.oldFolder.length)}` }
+                      : t
+                  )
+                );
+                await openNoteById(nextId);
+              } else {
+                setOpenTabs((prev) =>
+                  prev.map((t) =>
+                    t.id.startsWith(`${res.oldFolder}/`)
+                      ? { ...t, id: `${res.newFolder}${t.id.slice(res.oldFolder.length)}` }
+                      : t
+                  )
+                );
+              }
+              showToast(`已重命名文件夹为「${res.newFolder.split('/').pop()}」`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '重命名文件夹失败');
+            }
+          }}
+          onDeleteFolder={async (folderPath, noteCount) => {
+            const name = folderPath.split('/').pop() || folderPath;
+            const ok =
+              noteCount > 0
+                ? window.confirm(
+                    `文件夹「${name}」内仍有 ${noteCount} 篇笔记。\n\n确定删除吗？（其中的所有笔记会安全移入回收站，可随时恢复）`
+                  )
+                : window.confirm(`确定删除空文件夹「${name}」吗？`);
+            if (!ok) return;
+            try {
+              const res = await api.deleteFolder(folderPath, noteCount > 0);
+              if (
+                activeNote &&
+                (activeNote.folder === folderPath || activeNote.folder.startsWith(`${folderPath}/`))
+              ) {
+                setActiveNote(null);
+                setActiveView('dashboard');
+              }
+              await refreshOverview();
+              showToast(
+                res.trashedNotes && res.trashedNotes > 0
+                  ? `已删除「${name}」（${res.trashedNotes} 篇笔记已移入回收站）`
+                  : `已删除文件夹「${name}」`
+              );
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '删除文件夹失败');
+            }
+          }}
+          onCreateSubfolder={async (parentFolder, subName) => {
+            try {
+              await api.createFolder(`${parentFolder}/${subName}`);
+              await refreshOverview();
+              showToast(`已新建子文件夹「${subName}」`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '新建子文件夹失败');
+            }
+          }}
+          onRevealPath={(relPath, selectFile) => {
+            void api
+              .revealInExplorer(relPath, selectFile)
+              .catch((err) => showToast(err instanceof Error ? err.message : '打开资源管理器失败'));
+          }}
+          onToast={showToast}
           onDeleteCustomSpace={(id) => void handleDeleteCustomSpace(id)}
           onCollapse={() => setSidebarCollapsed(true)}
         />

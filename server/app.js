@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import multer from 'multer';
 import archiver from 'archiver';
 import {
@@ -291,7 +292,7 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Create / delete folder
+  // Create / rename / delete / reveal folder
   app.post('/api/folders', async (req, res, next) => {
     try {
       const { folderPath } = req.body || {};
@@ -302,14 +303,68 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.delete('/api/folders', async (req, res, next) => {
+  app.post('/api/folders/rename', async (req, res, next) => {
     try {
-      const folderPath = String(req.query.folderPath || req.body?.folderPath || '');
-      if (!folderPath) return res.status(400).json({ error: '缺少文件夹路径' });
-      const result = await vaultService.deleteFolder(folderPath);
+      const { folderPath, newName } = req.body || {};
+      if (!folderPath || !newName) {
+        return res.status(400).json({ error: '缺少原文件夹路径或新名称' });
+      }
+      const result = await vaultService.renameFolder(folderPath, newName);
+      const settings = await settingsStore.loadSettings();
+      if (Array.isArray(settings.customSpaces) && settings.customSpaces.length > 0) {
+        let changed = false;
+        const nextSpaces = settings.customSpaces.map((sp) => {
+          const nextFolders = (sp.folders || []).map((f) => {
+            if (f === result.oldFolder) {
+              changed = true;
+              return result.newFolder;
+            }
+            if (f.startsWith(`${result.oldFolder}/`)) {
+              changed = true;
+              return `${result.newFolder}${f.slice(result.oldFolder.length)}`;
+            }
+            return f;
+          });
+          return { ...sp, folders: nextFolders };
+        });
+        if (changed) {
+          await settingsStore.saveSettings({ customSpaces: nextSpaces });
+        }
+      }
       res.json(result);
     } catch (err) {
       next(err);
+    }
+  });
+
+  app.delete('/api/folders', async (req, res, next) => {
+    try {
+      const folderPath = String(req.query.folderPath || req.body?.folderPath || '');
+      const force = req.query.force === 'true' || req.body?.force === true;
+      if (!folderPath) return res.status(400).json({ error: '缺少文件夹路径' });
+      const result = await vaultService.deleteFolder(folderPath, { force });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/fs/reveal', (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      const absTarget = relPath ? vaultService.resolveSafePath(relPath) : vaultDir;
+      const isSelectFile = Boolean(req.body?.selectFile);
+      if (process.platform === 'win32') {
+        const args = isSelectFile ? [`/select,${absTarget}`] : [absTarget];
+        spawn('explorer.exe', args, { detached: true, stdio: 'ignore' }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', isSelectFile ? ['-R', absTarget] : [absTarget], { detached: true, stdio: 'ignore' }).unref();
+      } else {
+        spawn('xdg-open', [path.dirname(absTarget)], { detached: true, stdio: 'ignore' }).unref();
+      }
+      res.json({ ok: true, path: absTarget });
+    } catch (err) {
+      res.status(400).json({ error: err.message || '打开目录失败' });
     }
   });
 

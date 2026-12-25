@@ -127,11 +127,23 @@ export const api = {
       body: JSON.stringify({ folderPath }),
     }),
 
-  deleteFolder: (folderPath: string) =>
-    requestJson<{ deletedFolder: string; folders: string[] }>(
-      `/api/folders?folderPath=${encodeURIComponent(folderPath)}`,
+  renameFolder: (folderPath: string, newName: string) =>
+    requestJson<{ oldFolder: string; newFolder: string; folders: string[] }>('/api/folders/rename', {
+      method: 'POST',
+      body: JSON.stringify({ folderPath, newName }),
+    }),
+
+  deleteFolder: (folderPath: string, force = false) =>
+    requestJson<{ deletedFolder: string; trashedNotes?: number; folders: string[] }>(
+      `/api/folders?folderPath=${encodeURIComponent(folderPath)}${force ? '&force=true' : ''}`,
       { method: 'DELETE' }
     ),
+
+  revealInExplorer: (relPath: string, selectFile = false) =>
+    requestJson<{ ok: boolean; path: string }>('/api/fs/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ path: relPath, selectFile }),
+    }),
 
   search: (params: { q?: string; tag?: string; folder?: string; status?: string; type?: string }) => {
     const qs = new URLSearchParams();

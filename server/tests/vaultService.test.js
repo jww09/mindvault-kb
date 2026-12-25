@@ -307,3 +307,33 @@ test('VaultService handles work metadata, bounty calculation, promoteIssueToSkil
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('VaultService renames folders and force-deletes non-empty folders safely to trash', async () => {
+  const dir = await makeTempDir();
+  try {
+    const vault = new VaultService(dir);
+    await vault.createFolder('项目');
+    await vault.createNote({
+      folder: '项目',
+      title: '测试文档',
+      content: '---\ntitle: "测试文档"\n---\n\n内容。\n',
+    });
+
+    const renamed = await vault.renameFolder('项目', '重要项目');
+    assert.equal(renamed.oldFolder, '项目');
+    assert.equal(renamed.newFolder, '重要项目');
+    assert.ok(vault.folders.includes('重要项目'));
+    assert.ok(!vault.folders.includes('项目'));
+    assert.ok(vault.getNote('重要项目/测试文档.md'));
+
+    await assert.rejects(() => vault.deleteFolder('重要项目'), /文件夹内仍有内容/);
+    const del = await vault.deleteFolder('重要项目', { force: true });
+    assert.equal(del.trashedNotes, 1);
+    assert.ok(!vault.folders.includes('重要项目'));
+    const trash = await vault.listTrash();
+    assert.equal(trash.length, 1);
+    assert.equal(trash[0].title, '测试文档');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
