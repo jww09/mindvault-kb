@@ -162,9 +162,35 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
 
   // AI Copilot state for current note
   const [aiBusy, setAiBusy] = useState(false);
-  const [aiActionResult, setAiActionResult] = useState<{ action: string; text: string } | null>(null);
+  const [aiActionResult, setAiActionResult] = useState<{
+    action: string;
+    text: string;
+    model?: string;
+    requestedModel?: string;
+    fallbackUsed?: boolean;
+    fallbackReason?: string;
+  } | null>(null);
   const [aiInput, setAiInput] = useState('');
-  const [aiMessages, setAiMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
+  const [aiMessages, setAiMessages] = useState<
+    Array<{
+      role: 'user' | 'assistant';
+      content: string;
+      model?: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+      fallbackReason?: string;
+    }>
+  >([]);
+  const aiTokenRef = useRef(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      aiTokenRef.current += 1;
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+    };
+  }, []);
 
   // Undo preview for automated formatting / template insertion & local Version History
   const [pendingUndoBody, setPendingUndoBody] = useState<string | null>(null);
@@ -312,6 +338,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     setSaveState('saved');
     setInlineTitle(note.title);
     setMenuOpen(false);
+    aiTokenRef.current += 1;
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiBusy(false);
     setAiActionResult(null);
     setAiMessages([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -622,17 +652,39 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   };
 
   const runAiAction = async (action: 'summarize' | 'suggest' | 'polish' | 'flashcards') => {
+    aiTokenRef.current += 1;
+    const token = aiTokenRef.current;
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     setAiBusy(true);
     try {
       if (saveState === 'dirty') {
         await persistBody(bodyDraft);
       }
-      const res = await api.aiNoteAction({ noteId: note.id, action });
-      setAiActionResult({ action, text: res.reply });
+      if (token !== aiTokenRef.current) return;
+      const res = await api.aiNoteAction({ noteId: note.id, action }, { signal: controller.signal });
+      if (token !== aiTokenRef.current) return;
+      setAiActionResult({
+        action,
+        text: res.reply,
+        model: res.model,
+        requestedModel: res.requestedModel,
+        fallbackUsed: res.fallbackUsed,
+        fallbackReason: res.fallbackReason,
+      });
+      if (res.fallbackUsed && res.model) {
+        onToast(`原模型暂不可用，已自动切换至 ${res.model}`);
+      }
     } catch (err) {
+      if (token !== aiTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       onToast(err instanceof Error ? err.message : 'AI 分析失败');
     } finally {
-      setAiBusy(false);
+      if (token === aiTokenRef.current) {
+        aiAbortRef.current = null;
+        setAiBusy(false);
+      }
     }
   };
 
@@ -640,27 +692,79 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     e.preventDefault();
     const q = aiInput.trim();
     if (!q || aiBusy) return;
+    aiTokenRef.current += 1;
+    const token = aiTokenRef.current;
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     const nextMsgs = [...aiMessages, { role: 'user' as const, content: q }];
     setAiMessages(nextMsgs);
     setAiInput('');
     setAiBusy(true);
     try {
       let streamed = '';
+      let fallbackMeta: {
+        model?: string;
+        requestedModel?: string;
+        fallbackUsed?: boolean;
+        fallbackReason?: string;
+      } = {};
       setAiMessages([...nextMsgs, { role: 'assistant', content: '' }]);
       await api.aiChatStream(
-        { messages: nextMsgs, currentNoteId: note.id, scope: 'note' },
         {
-          onDelta: (delta) => {
-            streamed += delta;
-            setAiMessages([...nextMsgs, { role: 'assistant', content: streamed }]);
+          messages: nextMsgs.map((m) => ({ role: m.role, content: m.content })),
+          currentNoteId: note.id,
+          scope: 'note',
+        },
+        {
+          onFallback: ({ requestedModel, model, reason }) => {
+            if (token !== aiTokenRef.current) return;
+            fallbackMeta = { model, requestedModel, fallbackUsed: true, fallbackReason: reason };
+            setAiMessages([...nextMsgs, { role: 'assistant', content: streamed, ...fallbackMeta }]);
           },
-          onError: (err) => onToast(err),
-        }
+          onDelta: (delta) => {
+            if (token !== aiTokenRef.current) return;
+            streamed += delta;
+            setAiMessages([...nextMsgs, { role: 'assistant', content: streamed, ...fallbackMeta }]);
+          },
+          onDone: (_mode, model, meta) => {
+            if (token !== aiTokenRef.current) return;
+            if (meta?.fallbackUsed) {
+              fallbackMeta = {
+                model: model || fallbackMeta.model,
+                requestedModel: meta.requestedModel || fallbackMeta.requestedModel,
+                fallbackUsed: true,
+                fallbackReason: meta.fallbackReason || fallbackMeta.fallbackReason,
+              };
+            }
+            setAiMessages([...nextMsgs, { role: 'assistant', content: streamed, ...fallbackMeta }]);
+          },
+          onError: (err) => {
+            if (token !== aiTokenRef.current) return;
+            setAiMessages([
+              ...nextMsgs,
+              {
+                role: 'assistant',
+                content: streamed ? `${streamed}\n\n> ⚠️ ${err}` : `请求失败：${err}`,
+                ...fallbackMeta,
+              },
+            ]);
+            onToast(err);
+          },
+        },
+        { signal: controller.signal }
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'AI 对话失败');
+      if (token !== aiTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const errMsg = err instanceof Error ? err.message : 'AI 对话失败';
+      setAiMessages([...nextMsgs, { role: 'assistant', content: `请求失败：${errMsg}` }]);
+      onToast(errMsg);
     } finally {
-      setAiBusy(false);
+      if (token === aiTokenRef.current) {
+        aiAbortRef.current = null;
+        setAiBusy(false);
+      }
     }
   };
 
@@ -1833,6 +1937,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                           )}
                         </div>
                       </div>
+                      {aiActionResult.fallbackUsed && aiActionResult.model && (
+                        <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-2 py-1 text-[10.5px] text-amber-700 dark:text-amber-300">
+                          已从 {aiActionResult.requestedModel || '原模型'} 自动切换至 <strong>{aiActionResult.model}</strong>
+                          {aiActionResult.fallbackReason ? `（${aiActionResult.fallbackReason}）` : ''}
+                        </div>
+                      )}
                       <MarkdownPreview
                         content={aiActionResult.text}
                         isDark={isDark}
@@ -1856,14 +1966,22 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                       {m.role === 'user' ? (
                         <div className="whitespace-pre-wrap">{m.content}</div>
                       ) : (
-                        <MarkdownPreview
-                          content={m.content || '...'}
-                          isDark={isDark}
-                          notes={notes}
-                          onOpenWikiLink={onOpenWikiLink}
-                          onSelectTag={onSelectTag}
-                          className="!text-xs"
-                        />
+                        <div className="space-y-1.5">
+                          {m.fallbackUsed && m.model && (
+                            <div className="rounded-md border border-amber-500/30 bg-amber-500/8 px-2 py-1 text-[10.5px] text-amber-700 dark:text-amber-300">
+                              已从 {m.requestedModel || '原模型'} 自动切换至 <strong>{m.model}</strong>
+                              {m.fallbackReason ? `（${m.fallbackReason}）` : ''}
+                            </div>
+                          )}
+                          <MarkdownPreview
+                            content={m.content || '...'}
+                            isDark={isDark}
+                            notes={notes}
+                            onOpenWikiLink={onOpenWikiLink}
+                            onSelectTag={onSelectTag}
+                            className="!text-xs"
+                          />
+                        </div>
                       )}
                     </div>
                   ))}

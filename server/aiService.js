@@ -1,8 +1,33 @@
+export const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+];
+
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+const FALLBACK_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+
 export function normalizeChatEndpoint(baseUrl) {
   const clean = String(baseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
   if (clean.endsWith('/chat/completions')) return clean;
   if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
   return `${clean}/chat/completions`;
+}
+
+function normalizeNativeGeminiBase(baseUrl) {
+  let clean = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta')
+    .trim()
+    .replace(/\/+$/, '');
+  if (/^https?:\/\/generativelanguage\.googleapis\.com$/i.test(clean)) {
+    clean = `${clean}/v1beta`;
+  }
+  return clean;
+}
+
+export function isGeminiEndpoint(baseUrl) {
+  return String(baseUrl || '').trim().toLowerCase().includes('generativelanguage.googleapis.com');
 }
 
 function isNativeGeminiEndpoint(baseUrl) {
@@ -19,7 +44,96 @@ function isLocalEndpoint(baseUrl) {
   }
 }
 
-function formatUpstreamError(status, errText, providerLabel = 'AI 接口') {
+export function normalizeModelName(model, fallback = DEFAULT_OPENAI_MODEL) {
+  const clean = String(model || '').trim().replace(/^models\//, '');
+  return clean || fallback;
+}
+
+export function buildModelCandidates(primaryModel, baseUrl, allowFallback = true) {
+  const fallbackDefault = isGeminiEndpoint(baseUrl) ? DEFAULT_GEMINI_MODEL : DEFAULT_OPENAI_MODEL;
+  const primary = normalizeModelName(primaryModel, fallbackDefault);
+  if (!allowFallback || !isGeminiEndpoint(baseUrl)) {
+    return [primary];
+  }
+  const seen = new Set([primary.toLowerCase()]);
+  const candidates = [primary];
+  for (const m of GEMINI_FALLBACK_MODELS) {
+    const key = m.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(m);
+    }
+  }
+  return candidates;
+}
+
+class UpstreamError extends Error {
+  constructor(message, opts = {}) {
+    super(message);
+    this.name = 'UpstreamError';
+    this.status = opts.status ?? null;
+    this.shortReason = opts.shortReason || '';
+    this.retryableForFallback = Boolean(opts.retryableForFallback);
+    this.isTimeout = Boolean(opts.isTimeout);
+    this.isAbort = Boolean(opts.isAbort);
+    this.errorCode = opts.errorCode || null;
+  }
+}
+
+function createAbortError(message = '请求已取消') {
+  return new UpstreamError(message, {
+    isAbort: true,
+    retryableForFallback: false,
+    shortReason: '请求已取消',
+  });
+}
+
+function isExternalAbortError(err, externalSignal) {
+  return Boolean(externalSignal?.aborted || err?.isAbort);
+}
+
+function isTimeoutError(err) {
+  return Boolean(err?.isTimeout || err?.name === 'TimeoutError');
+}
+
+function defaultSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function waitBackoff(ms, signal, sleepFn) {
+  if (signal?.aborted) throw createAbortError();
+  if (sleepFn) {
+    await sleepFn(ms);
+    if (signal?.aborted) throw createAbortError();
+    return;
+  }
+  await defaultSleep(ms, signal);
+}
+
+function buildCombinedSignal(timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([externalSignal, timeoutSignal]);
+  }
+  return timeoutSignal;
+}
+
+function extractErrorDetail(errText) {
   let detail = '';
   try {
     const parsed = JSON.parse(errText);
@@ -30,51 +144,218 @@ function formatUpstreamError(status, errText, providerLabel = 'AI 接口') {
   } catch {
     detail = String(errText || '').replace(/\s+/g, ' ').trim();
   }
-  const shortDetail = (detail || errText || '').slice(0, 220);
-
-  if (status === 401 || status === 403) {
-    return `${providerLabel}鉴权失败 (${status})：API Key 无效、已过期或未开通对应模型权限。(${shortDetail})`;
-  }
-  if (status === 404) {
-    return `${providerLabel}地址或模型不存在 (404)：请检查 Base URL 或模型名称是否正确。(${shortDetail})`;
-  }
-  if (status === 429) {
-    return `${providerLabel}触发限流或配额不足 (429)：请稍后重试或检查账户额度。(${shortDetail})`;
-  }
-  if (status === 503) {
-    return `${providerLabel}当前高负载繁忙 (503)：该模型临时拥堵，建议切换其它模型（如 gemini-3.5-flash-lite / gemini-3.8-flash）或稍后重试。(${shortDetail})`;
-  }
-  return `${providerLabel}返回错误 (${status}): ${shortDetail}`;
+  return (detail || String(errText || '')).slice(0, 220);
 }
 
-async function fetchWithRetry(url, init, retries = 1) {
+function formatUpstreamErrorDetails(status, errText, providerLabel = 'AI 接口') {
+  const shortDetail = extractErrorDetail(errText);
+  const retryableForFallback = FALLBACK_HTTP_STATUSES.has(status);
+
+  if (status === 401 || status === 403) {
+    return {
+      message: `${providerLabel}鉴权失败 (${status})：API Key 无效、已过期或未开通对应模型权限。(${shortDetail})`,
+      shortReason: `鉴权失败 (${status})`,
+      retryableForFallback: false,
+    };
+  }
+  if (status === 404) {
+    return {
+      message: `${providerLabel}地址或模型不存在 (404)：请检查 Base URL 或模型名称是否正确。(${shortDetail})`,
+      shortReason: '模型或地址不存在 (404)',
+      retryableForFallback: false,
+    };
+  }
+  if (status === 429) {
+    return {
+      message: `${providerLabel}触发限流或配额不足 (429)：请稍后重试或检查账户额度。(${shortDetail})`,
+      shortReason: '原模型限流或配额不足 (429)',
+      retryableForFallback: true,
+    };
+  }
+  if (status === 503) {
+    return {
+      message: `${providerLabel}当前高负载繁忙 (503)：该模型临时拥堵，建议切换其它模型（如 gemini-3.5-flash-lite / gemini-3.1-flash-lite）或稍后重试。(${shortDetail})`,
+      shortReason: '原模型高负载拥堵 (503)',
+      retryableForFallback: true,
+    };
+  }
+  if (status === 502 || status === 504) {
+    return {
+      message: `${providerLabel}上游网关暂不可用 (${status})：请稍后重试或切换其它模型。(${shortDetail})`,
+      shortReason: `上游网关暂不可用 (${status})`,
+      retryableForFallback: true,
+    };
+  }
+  return {
+    message: `${providerLabel}返回错误 (${status}): ${shortDetail}`,
+    shortReason: `HTTP ${status}`,
+    retryableForFallback,
+  };
+}
+
+function createUpstreamHttpError(status, errText, providerLabel = 'AI 接口') {
+  const { message, shortReason, retryableForFallback } = formatUpstreamErrorDetails(
+    status,
+    errText,
+    providerLabel
+  );
+  return new UpstreamError(message, { status, shortReason, retryableForFallback });
+}
+
+export async function fetchWithRetry(url, init = {}, optionsOrRetries = 1) {
+  const opts =
+    typeof optionsOrRetries === 'number'
+      ? { retries: optionsOrRetries }
+      : optionsOrRetries || {};
+
+  const retries = Number.isFinite(opts.retries) ? Math.max(0, opts.retries) : 1;
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(1000, opts.timeoutMs) : 45000;
+  const retryDelayMs = Number.isFinite(opts.retryDelayMs) ? Math.max(0, opts.retryDelayMs) : 700;
+  const externalSignal = opts.signal || null;
+  const fetchImpl = opts.fetchImpl || fetch;
+  const sleepFn = opts.sleepFn || null;
+  const retryOnStatuses = opts.retryOnStatuses || RETRYABLE_HTTP_STATUSES;
+  const retryOnTimeout = Boolean(opts.retryOnTimeout);
+
   let lastRes = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw createAbortError();
+    }
+    // Fresh timeout signal per attempt so a timeout on attempt 1 never poisons attempt 2.
+    const attemptSignal = buildCombinedSignal(timeoutMs, externalSignal);
     try {
-      const res = await fetch(url, init);
-      if (res.status === 503 && attempt < retries) {
+      const res = await fetchImpl(url, { ...init, signal: attemptSignal });
+      if (retryOnStatuses.has(res.status) && attempt < retries) {
         lastRes = res;
-        await new Promise((r) => setTimeout(r, 700));
+        res.body?.cancel?.().catch(() => {});
+        const delay = retryDelayMs * 2 ** attempt;
+        await waitBackoff(delay, externalSignal, sleepFn);
         continue;
       }
       return res;
     } catch (err) {
+      if (isExternalAbortError(err, externalSignal)) {
+        throw createAbortError();
+      }
+      if (isTimeoutError(err)) {
+        if (retryOnTimeout && attempt < retries) {
+          const delay = Math.min(retryDelayMs * 2 ** attempt, 1500);
+          await waitBackoff(delay, externalSignal, sleepFn);
+          continue;
+        }
+        throw new UpstreamError('请求超时，上游模型响应过慢或网络受阻', {
+          isTimeout: true,
+          retryableForFallback: true,
+          shortReason: '原模型响应超时',
+          errorCode: 'TIMEOUT',
+        });
+      }
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 500));
+        const delay = Math.min(retryDelayMs, 500) * 2 ** attempt;
+        await waitBackoff(delay, externalSignal, sleepFn);
         continue;
       }
-      const msg = err?.name === 'TimeoutError' ? '请求超时，请检查网络连接或代理设置' : err.message;
-      throw new Error(`无法连接到接口：${msg}`);
+      throw new UpstreamError(`无法连接到接口：${err?.message || '网络异常'}`, {
+        retryableForFallback: false,
+        shortReason: '网络连接失败',
+        errorCode: 'NETWORK_ERROR',
+      });
     }
   }
   return lastRes;
 }
 
-async function callNativeGemini({ aiConfig, messages, temperature, timeoutMs = 45000 }) {
-  const base = String(aiConfig.baseUrl || 'https://generativelanguage.googleapis.com/v1beta')
-    .trim()
-    .replace(/\/+$/, '');
-  const model = (aiConfig.model || 'gemini-4-hydrogen').replace(/^models\//, '');
+async function fetchStreamHeadersWithRetry({
+  url,
+  init,
+  headerTimeoutMs,
+  retries,
+  retryDelayMs,
+  externalSignal,
+  fetchImpl,
+  sleepFn,
+}) {
+  let lastRes = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw createAbortError();
+    }
+    const headerController = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => headerController.abort();
+    externalSignal?.addEventListener?.('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      headerController.abort();
+    }, headerTimeoutMs);
+
+    try {
+      const res = await fetchImpl(url, { ...init, signal: headerController.signal });
+      clearTimeout(timer);
+      externalSignal?.removeEventListener?.('abort', onExternalAbort);
+
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < retries) {
+        lastRes = res;
+        res.body?.cancel?.().catch(() => {});
+        await waitBackoff(retryDelayMs * 2 ** attempt, externalSignal, sleepFn);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener?.('abort', onExternalAbort);
+
+      if (externalSignal?.aborted || err?.isAbort) {
+        throw createAbortError();
+      }
+      if (timedOut || isTimeoutError(err)) {
+        throw new UpstreamError('请求超时，上游模型首字响应过慢', {
+          isTimeout: true,
+          retryableForFallback: true,
+          shortReason: '原模型响应超时',
+          errorCode: 'TIMEOUT',
+        });
+      }
+      if (attempt < retries) {
+        await waitBackoff(Math.min(retryDelayMs, 500) * 2 ** attempt, externalSignal, sleepFn);
+        continue;
+      }
+      throw new UpstreamError(`无法连接到接口：${err?.message || '网络异常'}`, {
+        retryableForFallback: false,
+        shortReason: '网络连接失败',
+        errorCode: 'NETWORK_ERROR',
+      });
+    }
+  }
+  return lastRes;
+}
+
+function summarizeAllCandidatesFailed(requestedModel, triedModels, primaryErr, lastErr) {
+  if (triedModels.length <= 1) return primaryErr;
+  const fallbackList = triedModels.slice(1).join('、');
+  const combined = `主模型 ${requestedModel} 暂不可用（${primaryErr.shortReason || primaryErr.message}）；已自动尝试备用模型 ${fallbackList} 仍未成功。最后错误：${lastErr.message}`;
+  return new UpstreamError(combined, {
+    status: primaryErr.status ?? lastErr.status,
+    shortReason: primaryErr.shortReason,
+    retryableForFallback: false,
+    errorCode: 'ALL_MODELS_FAILED',
+  });
+}
+
+async function callNativeGeminiSingle({
+  aiConfig,
+  model,
+  messages,
+  temperature,
+  timeoutMs,
+  retries,
+  retryDelayMs,
+  signal,
+  fetchImpl,
+  sleepFn,
+}) {
+  const base = normalizeNativeGeminiBase(aiConfig.baseUrl);
   const endpoint = `${base}/models/${encodeURIComponent(model)}:generateContent`;
   const apiKey = (aiConfig.apiKey || '').trim();
   if (!apiKey) throw new Error('NO_API_KEY');
@@ -102,19 +383,22 @@ async function callNativeGemini({ aiConfig, messages, temperature, timeoutMs = 4
     body.systemInstruction = { parts: systemParts };
   }
 
-  const response = await fetchWithRetry(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
+  const response = await fetchWithRetry(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+    { timeoutMs, retries, retryDelayMs, signal, fetchImpl, sleepFn }
+  );
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(formatUpstreamError(response.status, errText, 'Gemini 接口'));
+    throw createUpstreamHttpError(response.status, errText, 'Gemini 接口');
   }
 
   const json = await response.json();
@@ -130,17 +414,19 @@ async function callNativeGemini({ aiConfig, messages, temperature, timeoutMs = 4
   };
 }
 
-export async function callChatCompletion({
+async function callOpenAiCompatSingle({
   aiConfig,
+  model,
   messages,
   temperature,
-  timeoutMs = 45000,
+  timeoutMs,
   reasoningEffort,
+  retries,
+  retryDelayMs,
+  signal,
+  fetchImpl,
+  sleepFn,
 }) {
-  if (isNativeGeminiEndpoint(aiConfig.baseUrl)) {
-    return callNativeGemini({ aiConfig, messages, temperature, timeoutMs });
-  }
-
   const endpoint = normalizeChatEndpoint(aiConfig.baseUrl);
   const apiKey = (aiConfig.apiKey || '').trim();
 
@@ -156,24 +442,27 @@ export async function callChatCompletion({
   }
 
   const payload = {
-    model: aiConfig.model || 'gpt-4o-mini',
+    model,
     messages,
     temperature: temperature ?? aiConfig.temperature ?? 0.4,
   };
-  if (reasoningEffort && String(aiConfig.baseUrl || '').includes('generativelanguage.googleapis.com')) {
+  if (reasoningEffort && isGeminiEndpoint(aiConfig.baseUrl)) {
     payload.reasoning_effort = reasoningEffort;
   }
 
-  const response = await fetchWithRetry(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const response = await fetchWithRetry(
+    endpoint,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    },
+    { timeoutMs, retries, retryDelayMs, signal, fetchImpl, sleepFn }
+  );
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(formatUpstreamError(response.status, errText, 'AI 接口'));
+    throw createUpstreamHttpError(response.status, errText, 'AI 接口');
   }
 
   const json = await response.json();
@@ -184,25 +473,175 @@ export async function callChatCompletion({
   return {
     reply: String(reply).trim(),
     usage: json.usage || null,
-    model: json.model || aiConfig.model,
+    model: json.model || model,
   };
 }
 
-export async function testAiConnection(aiConfig) {
-  const result = await callChatCompletion({
-    aiConfig,
-    messages: [
-      { role: 'system', content: '你是一个测试助手。' },
-      { role: 'user', content: '请回复：连接成功' },
-    ],
-    temperature: 0,
-    timeoutMs: 25000,
-    reasoningEffort: 'low',
-  });
-  return result;
+export async function callChatCompletion({
+  aiConfig,
+  messages,
+  temperature,
+  timeoutMs = 45000,
+  reasoningEffort,
+  allowFallback = true,
+  retries = 1,
+  retryDelayMs = 700,
+  signal = null,
+  fetchImpl = fetch,
+  sleepFn = null,
+}) {
+  const cfg = aiConfig || {};
+  const nativeGemini = isNativeGeminiEndpoint(cfg.baseUrl);
+  const candidates = buildModelCandidates(cfg.model, cfg.baseUrl, allowFallback);
+  const requestedModel = candidates[0];
+
+  let primaryErr = null;
+  let lastErr = null;
+  const triedModels = [];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const isLast = i === candidates.length - 1;
+    const attemptTimeoutMs =
+      candidates.length > 1 && !isLast ? Math.min(timeoutMs, 18000) : timeoutMs;
+    triedModels.push(candidate);
+
+    try {
+      const result = nativeGemini
+        ? await callNativeGeminiSingle({
+            aiConfig: cfg,
+            model: candidate,
+            messages,
+            temperature,
+            timeoutMs: attemptTimeoutMs,
+            retries,
+            retryDelayMs,
+            signal,
+            fetchImpl,
+            sleepFn,
+          })
+        : await callOpenAiCompatSingle({
+            aiConfig: cfg,
+            model: candidate,
+            messages,
+            temperature,
+            timeoutMs: attemptTimeoutMs,
+            reasoningEffort,
+            retries,
+            retryDelayMs,
+            signal,
+            fetchImpl,
+            sleepFn,
+          });
+
+      const fallbackUsed = i > 0;
+      return {
+        ...result,
+        requestedModel,
+        fallbackUsed,
+        fallbackReason: fallbackUsed ? primaryErr?.shortReason || '原模型暂不可用' : null,
+      };
+    } catch (err) {
+      if (isExternalAbortError(err, signal)) throw err;
+      if (!primaryErr) primaryErr = err;
+      lastErr = err;
+
+      if (!err?.retryableForFallback || isLast) {
+        throw i > 0
+          ? summarizeAllCandidatesFailed(requestedModel, triedModels, primaryErr, lastErr)
+          : err;
+      }
+    }
+  }
+
+  throw summarizeAllCandidatesFailed(requestedModel, triedModels, primaryErr, lastErr);
 }
 
-export async function chatWithVault({ messages, currentNoteId, scope = 'vault', vaultService, settings }) {
+export async function testAiConnection(aiConfig, options = {}) {
+  const cfg = aiConfig || {};
+  const fetchImpl = options.fetchImpl || fetch;
+  const sleepFn = options.sleepFn || null;
+  const signal = options.signal || null;
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const retries = options.retries ?? 1;
+  const retryDelayMs = options.retryDelayMs ?? 700;
+  const requestedModel = normalizeModelName(
+    cfg.model,
+    isGeminiEndpoint(cfg.baseUrl) ? DEFAULT_GEMINI_MODEL : DEFAULT_OPENAI_MODEL
+  );
+
+  try {
+    return await callChatCompletion({
+      aiConfig: { ...cfg, model: requestedModel },
+      messages: [
+        { role: 'system', content: '你是一个测试助手。' },
+        { role: 'user', content: '请回复：连接成功' },
+      ],
+      temperature: 0,
+      timeoutMs,
+      reasoningEffort: 'low',
+      allowFallback: false,
+      retries,
+      retryDelayMs,
+      signal,
+      fetchImpl,
+      sleepFn,
+    });
+  } catch (err) {
+    if (isExternalAbortError(err, signal)) throw err;
+
+    // Never falsely report ok:true for a broken selected model; instead probe Gemini fallbacks
+    // so the user knows whether their API key is healthy and can switch with one click.
+    if (err?.retryableForFallback && isGeminiEndpoint(cfg.baseUrl)) {
+      const fallbacks = GEMINI_FALLBACK_MODELS.filter(
+        (m) => m.toLowerCase() !== requestedModel.toLowerCase()
+      );
+      for (const candidate of fallbacks) {
+        try {
+          await callChatCompletion({
+            aiConfig: { ...cfg, model: candidate },
+            messages: [
+              { role: 'system', content: '你是一个测试助手。' },
+              { role: 'user', content: '请回复：连接成功' },
+            ],
+            temperature: 0,
+            timeoutMs: Math.min(timeoutMs, 10000),
+            reasoningEffort: 'low',
+            allowFallback: false,
+            retries: 0,
+            retryDelayMs: 0,
+            signal,
+            fetchImpl,
+            sleepFn,
+          });
+          const enriched = new Error(
+            `当前模型 ${requestedModel} 暂不可用（${err.shortReason || err.message}），但你的 API Key 正常，推荐先切换为 ${candidate}（已实测可用）。`
+          );
+          enriched.requestedModel = requestedModel;
+          enriched.suggestedModel = candidate;
+          enriched.suggestedReason = err.shortReason || '';
+          enriched.errorCode = 'MODEL_UNAVAILABLE_WITH_FALLBACK';
+          throw enriched;
+        } catch (probeErr) {
+          if (probeErr?.errorCode === 'MODEL_UNAVAILABLE_WITH_FALLBACK') throw probeErr;
+          if (isExternalAbortError(probeErr, signal)) throw probeErr;
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+export async function chatWithVault({
+  messages,
+  currentNoteId,
+  scope = 'vault',
+  vaultService,
+  settings,
+  fetchImpl = fetch,
+  sleepFn = null,
+  signal = null,
+}) {
   const lastUserMsg = [...(messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
   const limit = scope === 'note' ? 1 : 6;
   const relevantNotes = vaultService.findRelevantNotesForQuery(lastUserMsg, limit, currentNoteId);
@@ -215,11 +654,10 @@ export async function chatWithVault({ messages, currentNoteId, scope = 'vault', 
     excerpt: n.excerpt,
   }));
 
-  const aiConfig = settings.ai || {};
+  const aiConfig = settings?.ai || {};
   const hasKey = Boolean(aiConfig.apiKey?.trim()) || isLocalEndpoint(aiConfig.baseUrl);
 
   if (!hasKey) {
-    // Graceful built-in local retrieval fallback when user hasn't configured an API Key yet
     const lines = [
       '你尚未配置远程 AI API Key（或本地 Ollama 地址），已为你自动启用 **本地检索问答模式**，从你的笔记库中匹配到以下最相关内容：',
       '',
@@ -261,6 +699,9 @@ export async function chatWithVault({ messages, currentNoteId, scope = 'vault', 
   const result = await callChatCompletion({
     aiConfig,
     messages: [{ role: 'system', content: systemContent }, ...conversation],
+    fetchImpl,
+    sleepFn,
+    signal,
   });
 
   return {
@@ -268,6 +709,9 @@ export async function chatWithVault({ messages, currentNoteId, scope = 'vault', 
     sources,
     mode: 'llm',
     model: result.model,
+    requestedModel: result.requestedModel,
+    fallbackUsed: result.fallbackUsed,
+    fallbackReason: result.fallbackReason,
   };
 }
 
@@ -283,7 +727,7 @@ function buildVaultChatPrompt({ messages, currentNoteId, scope, vaultService, se
     excerpt: n.excerpt,
   }));
 
-  const aiConfig = settings.ai || {};
+  const aiConfig = settings?.ai || {};
   const contextBlocks = relevantNotes.map((n, idx) => {
     const trimmedBody = n.body.slice(0, 3200);
     return `### 参考笔记 ${idx + 1}：[[${n.title}]]\n路径：${n.id}\n标签：${n.tags.join(', ') || '无'}\n内容：\n${trimmedBody}`;
@@ -307,6 +751,73 @@ function buildVaultChatPrompt({ messages, currentNoteId, scope, vaultService, se
   return { sources, systemContent, conversation, aiConfig };
 }
 
+async function consumeSseStream(readableStream, onData, { signal = null, idleTimeoutMs = 45000 } = {}) {
+  if (!readableStream) return;
+  const reader = readableStream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let idleTimer = null;
+
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+
+  const readChunkWithIdleTimeout = () =>
+    new Promise((resolve, reject) => {
+      idleTimer = setTimeout(() => {
+        reader.cancel().catch(() => {});
+        reject(
+          new UpstreamError('流式响应超时，连接长时间未返回数据', {
+            isTimeout: true,
+            retryableForFallback: true,
+            shortReason: '流式响应超时',
+            errorCode: 'TIMEOUT',
+          })
+        );
+      }, idleTimeoutMs);
+
+      reader.read().then(
+        (res) => {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+          resolve(res);
+        },
+        (err) => {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+          reject(err);
+        }
+      );
+    });
+
+  try {
+    while (true) {
+      if (signal?.aborted) throw createAbortError();
+      const { value, done } = await readChunkWithIdleTimeout();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('data:')) {
+          const dataStr = trimmed.slice(5).trim();
+          if (dataStr) onData(dataStr);
+        }
+      }
+    }
+    if (buffer.trim().startsWith('data:')) {
+      const dataStr = buffer.trim().slice(5).trim();
+      if (dataStr) onData(dataStr);
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    signal?.removeEventListener?.('abort', onAbort);
+    reader.releaseLock?.();
+  }
+}
+
 export async function streamChatWithVault({
   messages,
   currentNoteId,
@@ -314,6 +825,13 @@ export async function streamChatWithVault({
   vaultService,
   settings,
   onEvent,
+  signal = null,
+  fetchImpl = fetch,
+  sleepFn = null,
+  headerTimeoutMs = 15000,
+  idleTimeoutMs = 45000,
+  retries = 1,
+  retryDelayMs = 700,
 }) {
   const { sources, systemContent, conversation, aiConfig } = buildVaultChatPrompt({
     messages,
@@ -345,116 +863,184 @@ export async function streamChatWithVault({
     return;
   }
 
-  onEvent({ type: 'sources', sources, mode: 'llm', model: aiConfig.model });
+  const nativeGemini = isNativeGeminiEndpoint(aiConfig.baseUrl);
+  const candidates = buildModelCandidates(aiConfig.model, aiConfig.baseUrl, true);
+  const requestedModel = candidates[0];
+  onEvent({ type: 'sources', sources, mode: 'llm', model: requestedModel });
 
   const allMessages = [{ role: 'system', content: systemContent }, ...conversation];
   const apiKey = (aiConfig.apiKey || '').trim();
 
-  if (isNativeGeminiEndpoint(aiConfig.baseUrl)) {
-    const base = String(aiConfig.baseUrl || 'https://generativelanguage.googleapis.com/v1beta')
-      .trim()
-      .replace(/\/+$/, '');
-    const model = (aiConfig.model || 'gemini-3.5-flash-lite').replace(/^models\//, '');
-    const endpoint = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-    const contents = conversation.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
+  let primaryErr = null;
+  let lastErr = null;
+  const triedModels = [];
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemContent }] },
-        contents,
-        generationConfig: { temperature: aiConfig.temperature ?? 0.4 },
-      }),
-      signal: AbortSignal.timeout(60000),
-    });
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const isLast = i === candidates.length - 1;
+    const attemptHeaderTimeout =
+      candidates.length > 1 && !isLast ? Math.min(headerTimeoutMs, 15000) : Math.max(headerTimeoutMs, 30000);
+    triedModels.push(candidate);
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(formatUpstreamError(response.status, errText, 'Gemini 接口'));
-    }
+    let hasEmittedDelta = false;
+    let streamInlineErr = null;
 
-    await consumeSseStream(response.body, (dataStr) => {
-      try {
-        const chunk = JSON.parse(dataStr);
-        const text = (chunk?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
-        if (text) onEvent({ type: 'delta', text });
-      } catch {
-        // ignore partial lines
-      }
-    });
-    onEvent({ type: 'done', mode: 'llm', model });
-    return;
-  }
-
-  const endpoint = normalizeChatEndpoint(aiConfig.baseUrl);
-  const headers = { 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: aiConfig.model || 'gpt-4o-mini',
-      messages: allMessages,
-      temperature: aiConfig.temperature ?? 0.4,
-      stream: true,
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(formatUpstreamError(response.status, errText, 'AI 接口'));
-  }
-
-  await consumeSseStream(response.body, (dataStr) => {
-    if (dataStr === '[DONE]') return;
     try {
-      const chunk = JSON.parse(dataStr);
-      const delta = chunk?.choices?.[0]?.delta?.content;
-      if (delta) onEvent({ type: 'delta', text: delta });
-    } catch {
-      // ignore keepalives
-    }
-  });
-  onEvent({ type: 'done', mode: 'llm', model: aiConfig.model });
-}
+      let response;
+      if (nativeGemini) {
+        const base = normalizeNativeGeminiBase(aiConfig.baseUrl);
+        const endpoint = `${base}/models/${encodeURIComponent(candidate)}:streamGenerateContent?alt=sse`;
+        const contents = conversation.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        }));
+        response = await fetchStreamHeadersWithRetry({
+          url: endpoint,
+          init: {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemContent }] },
+              contents,
+              generationConfig: { temperature: aiConfig.temperature ?? 0.4 },
+            }),
+          },
+          headerTimeoutMs: attemptHeaderTimeout,
+          retries,
+          retryDelayMs,
+          externalSignal: signal,
+          fetchImpl,
+          sleepFn,
+        });
+      } else {
+        const endpoint = normalizeChatEndpoint(aiConfig.baseUrl);
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        response = await fetchStreamHeadersWithRetry({
+          url: endpoint,
+          init: {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: candidate,
+              messages: allMessages,
+              temperature: aiConfig.temperature ?? 0.4,
+              stream: true,
+            }),
+          },
+          headerTimeoutMs: attemptHeaderTimeout,
+          retries,
+          retryDelayMs,
+          externalSignal: signal,
+          fetchImpl,
+          sleepFn,
+        });
+      }
 
-async function consumeSseStream(readableStream, onData) {
-  if (!readableStream) return;
-  const reader = readableStream.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw createUpstreamHttpError(
+          response.status,
+          errText,
+          nativeGemini ? 'Gemini 接口' : 'AI 接口'
+        );
+      }
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || '';
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('data:')) {
-        const dataStr = trimmed.slice(5).trim();
-        if (dataStr) onData(dataStr);
+      const fallbackUsed = i > 0;
+      const fallbackReason = fallbackUsed ? primaryErr?.shortReason || '原模型暂不可用' : null;
+      let fallbackEmitted = false;
+
+      await consumeSseStream(
+        response.body,
+        (dataStr) => {
+          if (dataStr === '[DONE]') return;
+          let inlineErrToThrow = null;
+          try {
+            const chunk = JSON.parse(dataStr);
+            const errObj = Array.isArray(chunk) ? chunk[0]?.error : chunk?.error;
+            if (errObj?.message) {
+              const code = Number(errObj.code) || 503;
+              inlineErrToThrow = createUpstreamHttpError(
+                code,
+                JSON.stringify({ error: errObj }),
+                nativeGemini ? 'Gemini 接口' : 'AI 接口'
+              );
+              streamInlineErr = inlineErrToThrow;
+            } else {
+              const text = nativeGemini
+                ? (chunk?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('')
+                : chunk?.choices?.[0]?.delta?.content;
+              if (text) {
+                if (fallbackUsed && !fallbackEmitted) {
+                  fallbackEmitted = true;
+                  onEvent({
+                    type: 'fallback',
+                    requestedModel,
+                    model: candidate,
+                    reason: fallbackReason,
+                  });
+                }
+                hasEmittedDelta = true;
+                onEvent({ type: 'delta', text });
+              }
+            }
+          } catch {
+            // ignore keepalive / partial comments
+          }
+          if (inlineErrToThrow) throw inlineErrToThrow;
+        },
+        { signal, idleTimeoutMs }
+      );
+
+      if (streamInlineErr) {
+        throw streamInlineErr;
+      }
+      if (!hasEmittedDelta) {
+        throw new Error(nativeGemini ? 'Gemini 接口未返回有效文本内容' : 'AI 接口未返回有效文本内容');
+      }
+
+      onEvent({
+        type: 'done',
+        mode: 'llm',
+        model: candidate,
+        requestedModel,
+        fallbackUsed,
+        fallbackReason,
+      });
+      return;
+    } catch (err) {
+      if (isExternalAbortError(err, signal)) throw err;
+      // Never mix output from two models once content deltas have already streamed to the user.
+      if (hasEmittedDelta) throw err;
+
+      if (!primaryErr) primaryErr = err;
+      lastErr = err;
+
+      if (!err?.retryableForFallback || isLast) {
+        throw i > 0
+          ? summarizeAllCandidatesFailed(requestedModel, triedModels, primaryErr, lastErr)
+          : err;
       }
     }
   }
-  if (buffer.trim().startsWith('data:')) {
-    const dataStr = buffer.trim().slice(5).trim();
-    if (dataStr) onData(dataStr);
-  }
+
+  throw summarizeAllCandidatesFailed(requestedModel, triedModels, primaryErr, lastErr);
 }
 
-export async function runNoteAiAction({ action, note, selectedText = '', vaultService, settings }) {
-  const aiConfig = settings.ai || {};
+export async function runNoteAiAction({
+  action,
+  note,
+  selectedText = '',
+  vaultService,
+  settings,
+  fetchImpl = fetch,
+  sleepFn = null,
+  signal = null,
+}) {
+  const aiConfig = settings?.ai || {};
   const allTitles = Array.from(vaultService.notes.values())
     .filter((n) => n.id !== note.id)
     .map((n) => n.title)
@@ -496,10 +1082,16 @@ ${note.body.slice(0, 4500)}`,
       },
       { role: 'user', content: prompt },
     ],
+    fetchImpl,
+    sleepFn,
+    signal,
   });
 
   return {
     reply: result.reply,
     model: result.model,
+    requestedModel: result.requestedModel,
+    fallbackUsed: result.fallbackUsed,
+    fallbackReason: result.fallbackReason,
   };
 }

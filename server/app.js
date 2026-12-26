@@ -1669,6 +1669,11 @@ export async function createApp(options = {}) {
 
   // AI endpoints
   app.post('/api/ai/test', async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
     try {
       const saved = await settingsStore.loadSettings();
       const incomingAi = req.body?.ai || {};
@@ -1680,10 +1685,28 @@ export async function createApp(options = {}) {
             ? incomingAi.apiKey
             : saved.ai.apiKey,
       };
-      const result = await testAiConnection(mergedAi);
-      res.json({ ok: true, reply: result.reply, model: result.model });
+      const result = await testAiConnection(mergedAi, { signal: abortController.signal });
+      if (!res.destroyed && !res.writableEnded) {
+        res.json({
+          ok: true,
+          reply: result.reply,
+          model: result.model,
+          requestedModel: result.requestedModel,
+        });
+      }
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      if (!abortController.signal.aborted && !err?.isAbort && !res.destroyed && !res.writableEnded) {
+        res.status(400).json({
+          ok: false,
+          error: err.message,
+          ...(err.requestedModel ? { requestedModel: err.requestedModel } : {}),
+          ...(err.suggestedModel ? { suggestedModel: err.suggestedModel } : {}),
+          ...(err.suggestedReason ? { suggestedReason: err.suggestedReason } : {}),
+          ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+        });
+      }
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -1710,8 +1733,16 @@ export async function createApp(options = {}) {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+
     const sendEvent = (obj) => {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      }
     };
 
     try {
@@ -1723,12 +1754,16 @@ export async function createApp(options = {}) {
         scope,
         vaultService,
         settings,
+        signal: abortController.signal,
         onEvent: sendEvent,
       });
     } catch (err) {
-      sendEvent({ type: 'error', error: err.message || 'AI 流式请求失败' });
+      if (!abortController.signal.aborted && !err?.isAbort) {
+        sendEvent({ type: 'error', error: err.message || 'AI 流式请求失败' });
+      }
     } finally {
-      res.end();
+      res.off('close', onClose);
+      if (!res.writableEnded) res.end();
     }
   });
 

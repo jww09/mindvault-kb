@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FolderPlus,
@@ -508,6 +508,8 @@ const AI_PRESETS = [
 
 const GEMINI_MODEL_CHIPS = [
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
   'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-4-neon',
@@ -531,10 +533,24 @@ export const SettingsModal: React.FC<{
   const [apiKey, setApiKey] = useState('');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    text: string;
+    suggestedModel?: string;
+  } | null>(null);
+  const testTokenRef = useRef(0);
+  const testAbortRef = useRef<AbortController | null>(null);
+
+  const cancelPendingTest = () => {
+    testTokenRef.current += 1;
+    testAbortRef.current?.abort();
+    testAbortRef.current = null;
+    setTesting(false);
+  };
 
   useEffect(() => {
     if (open && settings) {
+      cancelPendingTest();
       setKbName(settings.kbName);
       setKbSubtitle(settings.kbSubtitle);
       setCaptainName(settings.captainName || '草帽船长');
@@ -545,7 +561,14 @@ export const SettingsModal: React.FC<{
       setModel(settings.ai.model);
       setApiKey(settings.ai.hasApiKey ? '••••••••' : '');
       setTestResult(null);
+    } else if (!open) {
+      cancelPendingTest();
     }
+    return () => {
+      testTokenRef.current += 1;
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+    };
   }, [open, settings]);
 
   if (!open) return null;
@@ -581,15 +604,33 @@ export const SettingsModal: React.FC<{
   };
 
   const handleTest = async () => {
+    cancelPendingTest();
+    const token = testTokenRef.current;
+    const controller = new AbortController();
+    testAbortRef.current = controller;
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await api.testAiConnection({ baseUrl, model, apiKey });
-      setTestResult({ ok: true, text: `测试通过 (${res.model || model})：${res.reply}` });
+      const res = await api.testAiConnection({ baseUrl, model, apiKey }, controller.signal);
+      if (token !== testTokenRef.current) return;
+      if (res.ok) {
+        setTestResult({ ok: true, text: `测试通过 (${res.model || model})：${res.reply || ''}` });
+      } else {
+        setTestResult({
+          ok: false,
+          text: res.error || '连接测试失败',
+          suggestedModel: res.suggestedModel,
+        });
+      }
     } catch (err) {
+      if (token !== testTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setTestResult({ ok: false, text: err instanceof Error ? err.message : '连接测试失败' });
     } finally {
-      setTesting(false);
+      if (token === testTokenRef.current) {
+        testAbortRef.current = null;
+        setTesting(false);
+      }
     }
   };
 
@@ -714,6 +755,8 @@ export const SettingsModal: React.FC<{
                   key={p.label}
                   type="button"
                   onClick={() => {
+                    cancelPendingTest();
+                    setTestResult(null);
                     setBaseUrl(p.baseUrl);
                     setModel(p.model);
                   }}
@@ -749,7 +792,11 @@ export const SettingsModal: React.FC<{
                   <button
                     key={m}
                     type="button"
-                    onClick={() => setModel(m)}
+                    onClick={() => {
+                      cancelPendingTest();
+                      setTestResult(null);
+                      setModel(m);
+                    }}
                     className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer ${
                       model === m
                         ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
@@ -768,7 +815,11 @@ export const SettingsModal: React.FC<{
               <label className="block font-medium text-[var(--text-secondary)] mb-1">API Base URL</label>
               <input
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  cancelPendingTest();
+                  setTestResult(null);
+                  setBaseUrl(e.target.value);
+                }}
                 placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
                 className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
               />
@@ -777,8 +828,12 @@ export const SettingsModal: React.FC<{
               <label className="block font-medium text-[var(--text-secondary)] mb-1">模型名称 (Model)</label>
               <input
                 value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="gemini-4-hydrogen / gpt-4o-mini / deepseek-chat"
+                onChange={(e) => {
+                  cancelPendingTest();
+                  setTestResult(null);
+                  setModel(e.target.value);
+                }}
+                placeholder="gemini-3.5-flash-lite / gpt-4o-mini / deepseek-chat"
                 className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
@@ -791,8 +846,12 @@ export const SettingsModal: React.FC<{
             <input
               type="password"
               value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="AIza... 或 sk-...（使用本地 Ollama 可留空）"
+              onChange={(e) => {
+                cancelPendingTest();
+                setTestResult(null);
+                setApiKey(e.target.value);
+              }}
+              placeholder="AIza... 或 AQ.A... 或 sk-...（使用本地 Ollama 可留空）"
               className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
@@ -809,13 +868,29 @@ export const SettingsModal: React.FC<{
             </button>
             {testResult && (
               <div
-                className={`rounded-xl px-3 py-2 text-[11px] leading-relaxed break-words border ${
+                className={`rounded-xl px-3 py-2 text-[11px] leading-relaxed break-words border space-y-2 ${
                   testResult.ok
                     ? 'bg-emerald-500/8 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
                     : 'bg-rose-500/8 border-rose-500/25 text-rose-600 dark:text-rose-400'
                 }`}
               >
-                {testResult.text}
+                <div>{testResult.text}</div>
+                {!testResult.ok && testResult.suggestedModel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelPendingTest();
+                      setModel(testResult.suggestedModel!);
+                      setTestResult({
+                        ok: true,
+                        text: `已切换到 ${testResult.suggestedModel}（刚才已实测可用），点击「保存设置」生效。`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white text-[11px] font-medium hover:opacity-90 cursor-pointer"
+                  >
+                    一键切换为 {testResult.suggestedModel}
+                  </button>
+                )}
               </div>
             )}
           </div>

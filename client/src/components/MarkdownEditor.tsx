@@ -824,7 +824,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         selection: { anchor: from, head: from + replacement.length },
       });
       setSelectionMenu((prev) => ({ ...prev, open: false }));
-      onStatusToast?.(action === 'rewrite_selection' ? 'AI 已润色替换选中内容' : 'AI 已在下方补充扩写');
+      onStatusToast?.(
+        `${action === 'rewrite_selection' ? 'AI 已润色替换选中内容' : 'AI 已在下方补充扩写'}${
+          res.fallbackUsed && res.model ? `（已自动切至 ${res.model}）` : ''
+        }`
+      );
       view.focus();
     } catch (err) {
       onStatusToast?.(err instanceof Error ? err.message : 'AI 处理失败');

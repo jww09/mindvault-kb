@@ -44,6 +44,16 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const streamTokenRef = useRef(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamTokenRef.current += 1;
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -64,6 +74,12 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
   const sendQuestion = async (questionText: string) => {
     const q = questionText.trim();
     if (!q || loading) return;
+
+    streamTokenRef.current += 1;
+    const token = streamTokenRef.current;
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
 
     const userMsg: AiChatMessage = {
       id: `u-${Date.now()}`,
@@ -88,8 +104,12 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
     let streamedSources: AiSourceRef[] = [];
     let streamedMode = 'llm';
     let streamedModel: string | undefined;
+    let streamedRequestedModel: string | undefined;
+    let streamedFallbackUsed = false;
+    let streamedFallbackReason: string | undefined;
 
     const updateAssistant = (patch: Partial<AiChatMessage>) => {
+      if (token !== streamTokenRef.current) return;
       setMessages((prev) =>
         prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m))
       );
@@ -108,17 +128,33 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
             streamedModel = model;
             updateAssistant({ sources, mode, model });
           },
+          onFallback: ({ requestedModel, model, reason }) => {
+            streamedRequestedModel = requestedModel;
+            streamedModel = model;
+            streamedFallbackUsed = true;
+            streamedFallbackReason = reason;
+            updateAssistant({
+              requestedModel,
+              model,
+              fallbackUsed: true,
+              fallbackReason: reason,
+            });
+          },
           onDelta: (delta) => {
+            if (token !== streamTokenRef.current) return;
             streamedContent += delta;
             updateAssistant({ content: streamedContent });
             bottomRef.current?.scrollIntoView({ behavior: 'auto' });
           },
-          onDone: (mode, model) => {
+          onDone: (mode, model, meta) => {
             updateAssistant({
               content: streamedContent,
               sources: streamedSources,
               mode: mode || streamedMode,
               model: model || streamedModel,
+              requestedModel: meta?.requestedModel || streamedRequestedModel,
+              fallbackUsed: meta?.fallbackUsed ?? streamedFallbackUsed,
+              fallbackReason: meta?.fallbackReason || streamedFallbackReason,
             });
           },
           onError: (errMsg) => {
@@ -128,15 +164,23 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                 : `请求失败：${errMsg}`,
             });
           },
-        }
+        },
+        { signal: controller.signal }
       );
-      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+      if (token === streamTokenRef.current) {
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+      }
     } catch (err) {
+      if (token !== streamTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       updateAssistant({
         content: `请求失败：${err instanceof Error ? err.message : '未知错误'}`,
       });
     } finally {
-      setLoading(false);
+      if (token === streamTokenRef.current) {
+        streamAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -163,7 +207,13 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
           {messages.length > 0 && (
             <button
               type="button"
-              onClick={() => setMessages([])}
+              onClick={() => {
+                streamTokenRef.current += 1;
+                streamAbortRef.current?.abort();
+                streamAbortRef.current = null;
+                setLoading(false);
+                setMessages([]);
+              }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -237,6 +287,12 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                   <div className="whitespace-pre-wrap">{msg.content}</div>
                 ) : (
                   <div className="space-y-3">
+                    {msg.fallbackUsed && msg.model && (
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                        已从 {msg.requestedModel || '原模型'} 自动切换至 <strong>{msg.model}</strong>
+                        {msg.fallbackReason ? `（${msg.fallbackReason}）` : ''}
+                      </div>
+                    )}
                     {msg.content ? (
                       <MarkdownPreview
                         content={msg.content}

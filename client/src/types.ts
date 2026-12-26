@@ -388,5 +388,8 @@ export interface AiChatMessage {
   sources?: AiSourceRef[];
   mode?: string;
   model?: string;
+  requestedModel?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
   timestamp: number;
 }

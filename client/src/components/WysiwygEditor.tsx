@@ -689,7 +689,11 @@ export const WysiwygEditor: React.FC<WysiwygEditorProps> = ({
       const content = action === 'expand_selection' ? `${bubble.text}\n\n${res.reply}` : res.reply;
       editor.chain().focus().insertContent(content).run();
       setBubble((prev) => ({ ...prev, open: false }));
-      onStatusToast?.(action === 'rewrite_selection' ? 'AI 已润色替换' : 'AI 已补充扩写');
+      onStatusToast?.(
+        `${action === 'rewrite_selection' ? 'AI 已润色替换' : 'AI 已补充扩写'}${
+          res.fallbackUsed && res.model ? `（已自动切至 ${res.model}）` : ''
+        }`
+      );
     } catch (err) {
       onStatusToast?.(err instanceof Error ? err.message : 'AI 处理失败');
     } finally {

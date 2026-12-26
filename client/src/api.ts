@@ -402,11 +402,48 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  testAiConnection: (ai: Partial<AppSettings['ai']>) =>
-    requestJson<{ ok: boolean; reply?: string; model?: string; error?: string }>('/api/ai/test', {
-      method: 'POST',
-      body: JSON.stringify({ ai }),
-    }),
+  testAiConnection: async (
+    ai: Partial<AppSettings['ai']>,
+    signal?: AbortSignal
+  ): Promise<{
+    ok: boolean;
+    reply?: string;
+    model?: string;
+    requestedModel?: string;
+    suggestedModel?: string;
+    suggestedReason?: string;
+    errorCode?: string;
+    error?: string;
+  }> => {
+    let res: Response;
+    try {
+      res = await fetch('/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ai }),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof TypeError && /failed to fetch/i.test(err.message)) {
+        throw new Error(
+          '无法连接到本地知识库服务（服务可能已停止）。请双击项目根目录的「一键启动知识库.bat」重新启动后再试。'
+        );
+      }
+      throw err;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error || `请求失败 (${res.status})`,
+        requestedModel: data.requestedModel,
+        suggestedModel: data.suggestedModel,
+        suggestedReason: data.suggestedReason,
+        errorCode: data.errorCode,
+      };
+    }
+    return data;
+  },
 
   aiChat: (payload: {
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -418,6 +455,9 @@ export const api = {
       sources: Array<{ id: string; title: string; folder: string; tags: string[]; excerpt: string }>;
       mode: string;
       model?: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+      fallbackReason?: string;
     }>('/api/ai/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -431,10 +471,16 @@ export const api = {
     },
     handlers: {
       onSources?: (sources: AiSourceRef[], mode: string, model?: string) => void;
+      onFallback?: (info: { requestedModel: string; model: string; reason: string }) => void;
       onDelta?: (text: string) => void;
-      onDone?: (mode: string, model?: string) => void;
+      onDone?: (
+        mode: string,
+        model?: string,
+        meta?: { requestedModel?: string; fallbackUsed?: boolean; fallbackReason?: string }
+      ) => void;
       onError?: (error: string) => void;
-    }
+    },
+    options?: { signal?: AbortSignal }
   ) => {
     let res: Response;
     try {
@@ -442,6 +488,7 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: options?.signal,
       });
     } catch (err) {
       if (err instanceof TypeError && /failed to fetch/i.test(err.message)) {
@@ -469,8 +516,19 @@ export const api = {
         try {
           const evt = JSON.parse(trimmed.slice(5).trim());
           if (evt.type === 'sources') handlers.onSources?.(evt.sources || [], evt.mode, evt.model);
+          else if (evt.type === 'fallback')
+            handlers.onFallback?.({
+              requestedModel: evt.requestedModel || '',
+              model: evt.model || '',
+              reason: evt.reason || '',
+            });
           else if (evt.type === 'delta') handlers.onDelta?.(evt.text || '');
-          else if (evt.type === 'done') handlers.onDone?.(evt.mode, evt.model);
+          else if (evt.type === 'done')
+            handlers.onDone?.(evt.mode, evt.model, {
+              requestedModel: evt.requestedModel,
+              fallbackUsed: Boolean(evt.fallbackUsed),
+              fallbackReason: evt.fallbackReason || undefined,
+            });
           else if (evt.type === 'error') handlers.onError?.(evt.error || '请求失败');
         } catch {
           // ignore malformed chunks
@@ -479,14 +537,24 @@ export const api = {
     }
   },
 
-  aiNoteAction: (payload: {
-    noteId: string;
-    action: 'summarize' | 'suggest' | 'polish' | 'flashcards' | 'rewrite_selection' | 'expand_selection';
-    selectedText?: string;
-  }) =>
-    requestJson<{ reply: string; model?: string }>('/api/ai/note-action', {
+  aiNoteAction: (
+    payload: {
+      noteId: string;
+      action: 'summarize' | 'suggest' | 'polish' | 'flashcards' | 'rewrite_selection' | 'expand_selection';
+      selectedText?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
+    requestJson<{
+      reply: string;
+      model?: string;
+      requestedModel?: string;
+      fallbackUsed?: boolean;
+      fallbackReason?: string;
+    }>('/api/ai/note-action', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: options?.signal,
     }),
 
   subscribeVaultEvents: (onChange: () => void) => {
