@@ -65,6 +65,7 @@ interface NoteTab {
 interface NoteWorkspaceProps {
   note: NoteDetail;
   vaultKey?: string;
+  restoreBusy?: boolean;
   notes: NoteSummary[];
   openTabs: NoteTab[];
   canGoBack: boolean;
@@ -89,6 +90,7 @@ interface NoteWorkspaceProps {
   onDuplicateNote: (id: string) => void;
   onDeleteNote: (id: string) => void;
   onPromoteIssueToSkill?: (issueId: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   projectsList?: string[];
   onToast: (msg: string) => void;
 }
@@ -116,6 +118,7 @@ const TYPE_OPTIONS = [
 export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   note,
   vaultKey = 'default',
+  restoreBusy = false,
   notes,
   openTabs,
   canGoBack,
@@ -140,6 +143,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   onDuplicateNote,
   onDeleteNote,
   onPromoteIssueToSkill,
+  onDirtyChange,
   projectsList = [],
   onToast,
 }) => {
@@ -192,6 +196,35 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   onNotePersistedRef.current = onNotePersisted;
   const onNoteUpdatedRef = useRef(onNoteUpdated);
   onNoteUpdatedRef.current = onNoteUpdated;
+  const restoreInvalidatedRef = useRef(false);
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (restoreBusy) {
+      restoreInvalidatedRef.current = true;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    } else {
+      // Restore was aborted/failed without remounting: allow editing & saving again on this instance
+      restoreInvalidatedRef.current = false;
+    }
+  }, [restoreBusy]);
+
+  useEffect(() => {
+    onDirtyChange?.(saveState === 'dirty' || saveState === 'saving');
+    return () => {
+      if (restoreInvalidatedRef.current) onDirtyChange?.(false);
+    };
+  }, [saveState, onDirtyChange]);
 
   const bumpNoteRev = (id: string) => {
     const next = (revByNoteRef.current.get(id) || 0) + 1;
@@ -201,12 +234,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
 
   useEffect(() => {
     const prevId = latestNoteRef.current.id;
-    // Flush any unsaved draft cleanly when switching notes or unmounting (e.g. clicking 待办 right after toggling!)
+    // Flush any unsaved draft cleanly when switching notes or unmounting (NEVER flush during/after backup restore!)
     return () => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      if (restoreInvalidatedRef.current) return;
       if (saveStateRef.current === 'dirty') {
         const unsavedBody = bodyDraftRef.current;
         const rev = revByNoteRef.current.get(prevId) || 1;
@@ -286,6 +320,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     }
     const target = latestNoteRef.current;
     const targetId = target.id;
+    if (restoreInvalidatedRef.current) return;
     const myRev = revByNoteRef.current.get(targetId) || bumpNoteRev(targetId);
     const expectedHash = opts?.overrideExpectedHash ?? loadedHashRef.current.get(targetId) ?? '';
 
@@ -308,13 +343,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
               expectedHash,
             };
       const updated = await api.updateNote(payload);
+      // Ignore stale responses if this edit session was invalidated by backup restore!
+      if (restoreInvalidatedRef.current) return;
       if (updated.rawHash) loadedHashRef.current.set(targetId, updated.rawHash);
       clearPersistedDraftIfRev(vaultKeyRef.current, targetId, myRev);
       if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
       else onNoteUpdated(updated);
 
       const currentRev = revByNoteRef.current.get(targetId) || 0;
-      if (latestNoteRef.current.id === targetId && myRev >= currentRev) {
+      if (!unmountedRef.current && latestNoteRef.current.id === targetId && myRev >= currentRev) {
         setConflictState(null);
         setDeletedExternally(false);
         setShowConflictDiff(false);
@@ -322,6 +359,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         setSaveState('saved');
       }
     } catch (err) {
+      if (restoreInvalidatedRef.current) return;
       const ds = savePersistedDraft(vaultKeyRef.current, targetId, {
         body: nextBody,
         baseHash: loadedHashRef.current.get(targetId),
@@ -412,7 +450,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       if (saveState === 'dirty') {
         await persistBody(bodyDraft);
       }
-      const res = await api.renameNote({ id: note.id, newTitle: trimmed });
+      const res = await api.renameNote({
+        id: note.id,
+        newTitle: trimmed,
+        expectedHash: loadedHashRef.current.get(note.id) || note.rawHash,
+      });
       onNoteUpdated(res.note);
       if (res.updatedLinksCount > 0) {
         onToast(`已重命名为「${trimmed}」，并更新 ${res.updatedLinksCount} 处双向链接`);
@@ -532,6 +574,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       const res = await api.renameNote({
         id: note.id,
         newFolder: '06-Archives-归档库',
+        expectedHash: loadedHashRef.current.get(note.id) || note.rawHash,
       });
       const updated = await api.patchNoteMetadata({
         id: res.note.id,

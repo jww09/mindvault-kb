@@ -109,7 +109,8 @@ export async function extractZipBufferCrossPlatform(
 
     const cleaned = rawName.replace(/^\/+/, '');
     if (!cleaned) continue;
-    if (cleaned.includes('\0') || cleaned.includes('..') || /^[a-zA-Z]:/.test(cleaned) || path.isAbsolute(cleaned)) {
+    const hasParentSegment = cleaned.split('/').some((seg) => seg === '..');
+    if (cleaned.includes('\0') || hasParentSegment || /^[a-zA-Z]:/.test(cleaned) || path.isAbsolute(cleaned)) {
       throw makeZipError(`备份 ZIP 包含非法路径: ${rawName}`, 'zip_corrupt');
     }
 

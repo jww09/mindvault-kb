@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, PanelLeftOpen } from 'lucide-react';
 import type {
   AppSettings,
@@ -18,6 +18,7 @@ import type {
 import { api } from './api';
 import { resolveAllSpaces } from './spaces';
 import { buildMarkdownWithFrontmatter, findBestSpaceIdForNote, formatTypeLabel } from './utils/noteLabels';
+import { forceClearPersistedDraft } from './utils/draftStore';
 import { SpaceRail } from './components/SpaceRail';
 import { LeftSidebar } from './components/LeftSidebar';
 import { HomeDashboard, type QuickCaptureKind } from './components/HomeDashboard';
@@ -115,6 +116,22 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
+  const [vaultEpoch, setVaultEpoch] = useState(0);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [noteDirty, setNoteDirty] = useState(false);
+  const [noteReloadError, setNoteReloadError] = useState<{ noteId: string; message: string } | null>(null);
+  const [fileReloadError, setFileReloadError] = useState<{ fileId: string; message: string } | null>(null);
+  const vaultEpochRef = useRef(0);
+  const openSeqRef = useRef(0);
+  const restoreBusyRef = useRef(false);
+  const activeNoteRef = useRef<NoteDetail | null>(null);
+  activeNoteRef.current = activeNote;
+  const activeFileRef = useRef<WorkFileItem | null>(null);
+  activeFileRef.current = activeFile;
+  const lastRestoreNoteIdRef = useRef<string | null>(null);
+  const lastRestoreFileIdRef = useRef<string | null>(null);
+  const vaultKeyRef = useRef(vaultKey);
+  vaultKeyRef.current = vaultKey;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -179,13 +196,22 @@ export default function App() {
     })();
 
     const unsubscribe = api.subscribeVaultEvents(() => {
+      if (restoreBusyRef.current) return;
+      const myEpoch = vaultEpochRef.current;
       void refreshOverview();
       setActiveNote((curr) => {
         if (!curr) return null;
+        const currId = curr.id;
         void api
-          .getNote(curr.id)
-          .then((fresh) => setActiveNote(fresh))
-          .catch(() => setActiveNote(null));
+          .getNote(currId)
+          .then((fresh) => {
+            if (restoreBusyRef.current || myEpoch !== vaultEpochRef.current) return;
+            setActiveNote((latest) => (latest && latest.id === currId ? fresh : latest));
+          })
+          .catch(() => {
+            if (restoreBusyRef.current || myEpoch !== vaultEpochRef.current) return;
+            setActiveNote((latest) => (latest && latest.id === currId ? null : latest));
+          });
         return curr;
       });
     });
@@ -228,8 +254,13 @@ export default function App() {
     ) => {
       const pushHistory = typeof options === 'boolean' ? options : (options?.pushHistory ?? true);
       const opts = typeof options === 'object' ? options : undefined;
+      const mySeq = ++openSeqRef.current;
+      const myEpoch = vaultEpochRef.current;
       try {
         const detail = await api.getNote(id);
+        // Ignore stale open requests if another note was selected or backup restore committed
+        if (mySeq !== openSeqRef.current || myEpoch !== vaultEpochRef.current) return;
+        setNoteReloadError(null);
         // P0-1: Route activeSpace to a view that actually contains this note (never strand LeftSidebar in an empty space!)
         const nextSpaceId = findBestSpaceIdForNote(
           detail,
@@ -305,6 +336,7 @@ export default function App() {
         expectedFields: {
           type: conflict.rawType !== undefined ? conflict.rawType : undefined,
         },
+        expectedDocToken: conflict.docToken,
       });
       if (activeNote?.id === conflict.id) setActiveNote(updated);
       await refreshOverview();
@@ -522,6 +554,7 @@ export default function App() {
           id: note.id,
           patch: { status: nextStatus },
           expectedFields: { status: note.rawFields?.status },
+          expectedDocToken: note.docToken,
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
@@ -547,6 +580,7 @@ export default function App() {
             issueStatus: note.rawFields?.issueStatus,
             status: note.rawFields?.status,
           },
+          expectedDocToken: note.docToken,
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
@@ -616,6 +650,7 @@ export default function App() {
           id: note.id,
           patch: { pinned: !note.pinned },
           expectedFields: { pinned: note.rawFields?.pinned },
+          expectedDocToken: note.docToken,
         });
         if (activeNote?.id === note.id) setActiveNote(updated);
         await refreshOverview();
@@ -626,6 +661,108 @@ export default function App() {
     },
     [activeNote?.id, refreshOverview, showToast]
   );
+
+  const reloadAfterRestore = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    const myEpoch = vaultEpochRef.current;
+    const prevNoteId = lastRestoreNoteIdRef.current || activeNoteRef.current?.id || noteReloadError?.noteId || null;
+    const prevFileId = lastRestoreFileIdRef.current || activeFileRef.current?.id || fileReloadError?.fileId || null;
+    const errors: string[] = [];
+
+    // 1. Refresh overview independently
+    let ov: VaultOverview | null = null;
+    try {
+      ov = await refreshOverview();
+      setOpenTabs((prev) => prev.filter((t) => ov!.notes.some((n) => n.id === t.id)));
+    } catch (err) {
+      errors.push(`总览刷新失败：${err instanceof Error ? err.message : '未知错误'}`);
+    }
+
+    // 2. Refresh settings independently (503 on settings must NOT hide committed restore or block editor reload!)
+    try {
+      const st = await api.getSettings();
+      if (myEpoch === vaultEpochRef.current) setSettings(st);
+    } catch (err) {
+      errors.push(`设置刷新失败：${err instanceof Error ? err.message : '未知错误'}`);
+    }
+
+    // 3. Reload currently open note fresh from disk (NEVER keep stale A or B+C marked as "已保存"!)
+    if (prevNoteId) {
+      if (ov && !ov.notes.some((n) => n.id === prevNoteId)) {
+        lastRestoreNoteIdRef.current = null;
+        setActiveNote(null);
+        setNoteReloadError(null);
+        setActiveView('dashboard');
+      } else {
+        try {
+          const fresh = await api.getNote(prevNoteId);
+          if (myEpoch === vaultEpochRef.current) {
+            setActiveNote(fresh);
+            setNoteReloadError(null);
+          }
+        } catch (err) {
+          if (myEpoch === vaultEpochRef.current) {
+            const msg = err instanceof Error ? err.message : '重新加载笔记失败';
+            setActiveNote(null);
+            setNoteReloadError({ noteId: prevNoteId, message: msg });
+            errors.push(`当前笔记重载失败：${msg}`);
+          }
+        }
+      }
+    }
+
+    // 4. Reload currently open work file metadata (disable stale editor if overview refresh failed!)
+    if (prevFileId) {
+      if (!ov) {
+        setActiveFile(null);
+        setFileReloadError({ fileId: prevFileId, message: '总览刷新失败，无法确认文件当前内容' });
+      } else {
+        const nextFile = (ov.files || []).find((f) => f.id === prevFileId);
+        if (!nextFile) {
+          lastRestoreFileIdRef.current = null;
+          setActiveFile(null);
+          setFileReloadError(null);
+          if (activeView === 'file') setActiveView('dashboard');
+        } else {
+          setActiveFile(nextFile);
+          setFileReloadError(null);
+        }
+      }
+    }
+
+    return { ok: errors.length === 0, error: errors.join('；') || undefined };
+  }, [activeView, fileReloadError?.fileId, noteReloadError?.noteId, refreshOverview]);
+
+  const handleBeforeRestore = useCallback(() => {
+    restoreBusyRef.current = true;
+    openSeqRef.current += 1;
+    lastRestoreNoteIdRef.current = activeNoteRef.current?.id || null;
+    lastRestoreFileIdRef.current = activeFileRef.current?.id || null;
+    setRestoreBusy(true);
+  }, []);
+
+  const handleRestoreAborted = useCallback(() => {
+    restoreBusyRef.current = false;
+    lastRestoreNoteIdRef.current = null;
+    lastRestoreFileIdRef.current = null;
+    setRestoreBusy(false);
+  }, []);
+
+  const handleRestoreCommitted = useCallback(async () => {
+    const prevNoteId = lastRestoreNoteIdRef.current || activeNoteRef.current?.id;
+    // Invalidate all in-flight edits/fetches from pre-restore session
+    vaultEpochRef.current += 1;
+    openSeqRef.current += 1;
+    setVaultEpoch(vaultEpochRef.current);
+    setNoteDirty(false);
+    setActiveNote(null); // Prevent flashing stale A / B+C while fresh B is loading
+    if (prevNoteId) {
+      forceClearPersistedDraft(vaultKeyRef.current, prevNoteId);
+    }
+    const res = await reloadAfterRestore();
+    restoreBusyRef.current = false;
+    setRestoreBusy(false);
+    return res;
+  }, [reloadAfterRestore]);
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
@@ -1029,10 +1166,44 @@ export default function App() {
           />
         )}
 
+        {activeView === 'note' && noteReloadError && !activeNote && (
+          <div className="h-full flex items-center justify-center p-6">
+            <div className="max-w-md w-full rounded-2xl border border-rose-500/35 bg-[var(--bg-elevated)] p-5 shadow-sm space-y-3 text-xs">
+              <div className="font-bold text-rose-700 dark:text-rose-300 text-sm">当前笔记重载失败，已停用旧编辑区</div>
+              <p className="text-[var(--text-muted)] leading-relaxed break-all">
+                路径：{noteReloadError.noteId}
+                <br />
+                原因：{noteReloadError.message}
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNoteReloadError(null);
+                    setActiveView('dashboard');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  返回首页
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void reloadAfterRestore()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[var(--ocean)] text-white font-semibold cursor-pointer"
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {activeView === 'note' && activeNote && (
           <NoteWorkspace
+            key={`${activeNote.id}:${vaultEpoch}`}
             note={activeNote}
             vaultKey={vaultKey}
+            restoreBusy={restoreBusy}
             notes={overview?.notes || []}
             openTabs={openTabs}
             canGoBack={canGoBack}
@@ -1075,13 +1246,47 @@ export default function App() {
             onDuplicateNote={(id) => void handleDuplicateNote(id)}
             onDeleteNote={(id) => void handleDeleteNote(id)}
             onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
+            onDirtyChange={setNoteDirty}
             projectsList={overview?.stats.workStats?.projectsList || []}
             onToast={showToast}
           />
         )}
 
+        {activeView === 'file' && fileReloadError && !activeFile && (
+          <div className="h-full flex items-center justify-center p-6">
+            <div className="max-w-md w-full rounded-2xl border border-rose-500/35 bg-[var(--bg-elevated)] p-5 shadow-sm space-y-3 text-xs">
+              <div className="font-bold text-rose-700 dark:text-rose-300 text-sm">当前工作文件重载失败，已停用旧预览</div>
+              <p className="text-[var(--text-muted)] leading-relaxed break-all">
+                路径：{fileReloadError.fileId}
+                <br />
+                原因：{fileReloadError.message}
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileReloadError(null);
+                    setActiveView('dashboard');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  返回首页
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void reloadAfterRestore()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[var(--ocean)] text-white font-semibold cursor-pointer"
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {activeView === 'file' && activeFile && (
           <WorkFileViewer
+            key={`${activeFile.id}:${vaultEpoch}`}
             file={activeFile}
             onFileUpdated={(updated) => {
               setActiveFile(updated);
@@ -1271,15 +1476,12 @@ export default function App() {
 
       <BackupModal
         open={backupOpen}
+        hasUnsavedChanges={noteDirty}
         onClose={() => setBackupOpen(false)}
-        onRestored={async () => {
-          const [ov, st] = await Promise.all([refreshOverview(), api.getSettings()]);
-          setSettings(st);
-          if (activeNote && !ov.notes.some((n) => n.id === activeNote.id)) {
-            setActiveNote(null);
-            setActiveView('dashboard');
-          }
-        }}
+        onBeforeRestore={handleBeforeRestore}
+        onRestoreAborted={handleRestoreAborted}
+        onRestoreCommitted={handleRestoreCommitted}
+        onReloadAfterRestore={reloadAfterRestore}
         onToast={showToast}
       />
 

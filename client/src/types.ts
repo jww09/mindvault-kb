@@ -52,6 +52,7 @@ export interface NoteSummary {
   verifiedAt?: string | null;
   sourceIssue?: string | null;
   rawHash?: string;
+  docToken?: string;
   rawFields?: {
     type: unknown;
     status: unknown;
@@ -66,6 +67,7 @@ export interface ClassificationConflict {
   folder: string;
   currentType: string;
   rawType?: unknown;
+  docToken?: string;
   folderType: string;
   reason: string;
 }

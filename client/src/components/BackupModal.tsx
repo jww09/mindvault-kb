@@ -26,32 +26,58 @@ interface BackupInspectResult {
 
 interface BackupModalProps {
   open: boolean;
+  hasUnsavedChanges?: boolean;
   onClose: () => void;
-  onRestored: () => Promise<void>;
+  onBeforeRestore?: () => void;
+  onRestoreAborted?: () => void;
+  onRestoreCommitted: () => Promise<{ ok: boolean; error?: string }>;
+  onReloadAfterRestore: () => Promise<{ ok: boolean; error?: string }>;
   onToast: (msg: string) => void;
 }
 
-export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onRestored, onToast }) => {
+interface CommittedState {
+  summary: string;
+  cleanupWarning: string | null;
+  safetyBackupDir: string | null;
+  tempDir: string | null;
+  refreshError: string | null;
+  reloading: boolean;
+}
+
+export const BackupModal: React.FC<BackupModalProps> = ({
+  open,
+  hasUnsavedChanges = false,
+  onClose,
+  onBeforeRestore,
+  onRestoreAborted,
+  onRestoreCommitted,
+  onReloadAfterRestore,
+  onToast,
+}) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [inspectResult, setInspectResult] = useState<BackupInspectResult | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
-  const [cleanupNotice, setCleanupNotice] = useState<{
-    summary: string;
-    warning: string;
-    safetyBackupDir: string | null;
-    tempDir: string | null;
-  } | null>(null);
+  const [committedState, setCommittedState] = useState<CommittedState | null>(null);
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
 
   if (!open) return null;
 
+  const handleClose = () => {
+    setCommittedState(null);
+    setSelectedFile(null);
+    setInspectResult(null);
+    setInspectError(null);
+    setOverwrite(false);
+    onClose();
+  };
+
   const handlePickFile = async (file: File) => {
+    if (committedState) return;
     setSelectedFile(file);
     setInspectResult(null);
     setInspectError(null);
-    setCleanupNotice(null);
     setOverwrite(false);
     setBusy(true);
     try {
@@ -64,42 +90,84 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
     }
   };
 
+  const handleReload = async () => {
+    if (!committedState || committedState.reloading) return;
+    setCommittedState((prev) => (prev ? { ...prev, reloading: true } : prev));
+    const refreshRes = await onReloadAfterRestore();
+    if (refreshRes.ok) {
+      setCommittedState((prev) => (prev ? { ...prev, reloading: false, refreshError: null } : prev));
+      onToast('已重新加载最新内容');
+    } else {
+      setCommittedState((prev) =>
+        prev ? { ...prev, reloading: false, refreshError: refreshRes.error || '页面刷新失败，请稍后重试' } : prev
+      );
+    }
+  };
+
   const handleRestore = async () => {
-    if (!selectedFile || !inspectResult?.valid || busy) return;
+    if (!selectedFile || !inspectResult?.valid || busy || committedState) return;
     setBusy(true);
     setInspectError(null);
-    setCleanupNotice(null);
+    onBeforeRestore?.();
+
+    let res;
     try {
-      const res = await api.restoreBackup(selectedFile, overwrite);
-      await onRestored();
-      const summary =
-        `已恢复 ${res.noteCount} 篇笔记、${res.fileCount} 个附件、${res.historyCount} 项历史记录` +
-        (res.safetyBackupDir ? '（覆盖前已自动留存原库安全备份）' : '');
-      setSelectedFile(null);
-      setInspectResult(null);
-      if (res.cleanupWarning) {
-        setCleanupNotice({
-          summary,
-          warning: res.cleanupWarning,
-          safetyBackupDir: res.safetyBackupDir,
-          tempDir: res.tempDir ?? null,
-        });
-        onToast('已恢复，临时文件清理失败（无需重试恢复）');
-        return;
-      }
-      onToast(summary);
-      onClose();
+      res = await api.restoreBackup(selectedFile, overwrite);
     } catch (err) {
+      onRestoreAborted?.();
       setInspectError(err instanceof Error ? err.message : '恢复失败，原库未变更');
-    } finally {
       setBusy(false);
+      return;
     }
+
+    // Commit succeeded! Immediately lock UI so duplicate restore submission is IMPOSSIBLE, even if refresh fails!
+    const summary =
+      `已恢复 ${res.noteCount} 篇笔记、${res.fileCount} 个附件、${res.historyCount} 项历史记录` +
+      (res.safetyBackupDir ? '（已自动留存原库安全快照）' : '');
+    const cleanupWarning = res.cleanupWarning || null;
+    setSelectedFile(null);
+    setInspectResult(null);
+    setOverwrite(false);
+    setInspectError(null);
+    setCommittedState({
+      summary,
+      cleanupWarning,
+      safetyBackupDir: res.safetyBackupDir || null,
+      tempDir: res.tempDir ?? null,
+      refreshError: null,
+      reloading: true,
+    });
+    setBusy(false);
+
+    // Refresh overview / settings / active note in an isolated step (never masks commit result!)
+    const refreshRes = await onRestoreCommitted();
+    if (!refreshRes.ok) {
+      setCommittedState((prev) =>
+        prev
+          ? {
+              ...prev,
+              reloading: false,
+              refreshError: refreshRes.error || '页面状态刷新失败，请点击下方「重新加载」',
+            }
+          : prev
+      );
+      onToast('恢复已完成，但页面刷新失败（请勿重试恢复）');
+      return;
+    }
+
+    setCommittedState((prev) => (prev ? { ...prev, reloading: false, refreshError: null } : prev));
+    if (cleanupWarning) {
+      onToast('已恢复，临时文件清理失败（无需重试恢复）');
+      return;
+    }
+    onToast(summary);
+    handleClose();
   };
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -115,7 +183,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
               </p>
             </div>
           </div>
-          <button type="button" onClick={onClose} className="p-1 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer">
+          <button type="button" onClick={handleClose} className="p-1 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -168,73 +236,128 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
             <div>
               <div className="font-bold text-[var(--text-primary)]">从完整备份恢复</div>
               <p className="text-[11px] text-[var(--text-muted)]">
-                先校验版本与全部文件 SHA-256 哈希；存在同名文件时默认拒绝覆盖，勾选覆盖前会自动备份当前库
+                先校验版本与全部文件 SHA-256 哈希；存在同名或非空库时默认拒绝写入
               </p>
             </div>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".zip"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handlePickFile(f);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => fileRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] font-medium cursor-pointer shrink-0"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>选择备份包</span>
-            </button>
+            {!committedState && (
+              <>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".zip"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handlePickFile(f);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => fileRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] font-medium cursor-pointer shrink-0 disabled:opacity-40"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>选择备份包</span>
+                </button>
+              </>
+            )}
           </div>
 
-          {inspectError && (
+          {inspectError && !committedState && (
             <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{inspectError}</span>
             </div>
           )}
 
-          {cleanupNotice && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-amber-900 dark:text-amber-200 space-y-1">
-              <div className="font-semibold flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>已恢复，临时文件清理失败（无需重试恢复）</span>
+          {committedState && (
+            <div className="space-y-2.5">
+              <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 text-emerald-900 dark:text-emerald-200 space-y-1">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>{committedState.cleanupWarning ? '已恢复，临时文件清理失败（无需重试恢复）' : '备份恢复已完成'}</span>
+                </div>
+                <div className="text-[11px] leading-relaxed">{committedState.summary}</div>
+                {committedState.safetyBackupDir && (
+                  <div className="text-[11px] leading-relaxed break-all">
+                    <strong>安全快照位置：</strong>{committedState.safetyBackupDir}
+                  </div>
+                )}
               </div>
-              <div className="text-[11px] leading-relaxed">{cleanupNotice.summary}</div>
-              <div className="text-[11px] leading-relaxed break-all">{cleanupNotice.warning}</div>
-              {cleanupNotice.safetyBackupDir && (
-                <div className="text-[11px] leading-relaxed break-all">
-                  <strong>安全快照位置：</strong>{cleanupNotice.safetyBackupDir}
+
+              {committedState.cleanupWarning && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200 space-y-1 text-[11px]">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>临时目录清理警告</span>
+                  </div>
+                  <div className="leading-relaxed break-all">{committedState.cleanupWarning}</div>
+                  {committedState.tempDir && (
+                    <div className="break-all">
+                      <strong>临时目录：</strong>{committedState.tempDir}
+                    </div>
+                  )}
+                  <div className="opacity-85">切勿再次点击恢复，确认内容正常后可手动删除上述临时目录。</div>
                 </div>
               )}
-              <div className="text-[11px] opacity-85">
-                建议：确认知识库内容正常后，可手动删除上述临时目录；切勿再次点击恢复以免重复写入。
+
+              {committedState.refreshError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-rose-800 dark:text-rose-200 space-y-1.5 text-[11px]">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>恢复已完成，页面刷新失败</span>
+                  </div>
+                  <div className="leading-relaxed break-all">{committedState.refreshError}</div>
+                  <div className="opacity-85">数据已写入磁盘，无需重新恢复备份；点击「重新加载」仅读取最新状态。</div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                {committedState.refreshError && (
+                  <button
+                    type="button"
+                    disabled={committedState.reloading}
+                    onClick={() => void handleReload()}
+                    className="px-3.5 py-1.5 rounded-lg bg-[var(--ocean)] text-white font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    {committedState.reloading ? '加载中...' : '重新加载'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="px-3.5 py-1.5 rounded-lg border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] font-medium cursor-pointer"
+                >
+                  关闭
+                </button>
               </div>
             </div>
           )}
 
-          {inspectResult && (
+          {inspectResult && !committedState && (
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>{inspectResult.valid ? '校验通过，可以安全恢复' : '校验失败'}</span>
+                  <span>{inspectResult.valid ? '备份包校验通过' : '备份包校验失败'}</span>
                 </span>
                 <span className="text-[11px] text-[var(--text-muted)]">
                   格式 v{inspectResult.formatVersion} · {inspectResult.createdAt?.slice(0, 19).replace('T', ' ')}
                 </span>
               </div>
               <div className="text-[11.5px] text-[var(--text-secondary)]">
-                笔记 {inspectResult.noteCount} 篇 · 附件 {inspectResult.fileCount} 个 · 历史记录文件 {inspectResult.historyCount} 个 · 可迁移设置：{inspectResult.hasSettings ? '包含' : '无'}
+                备份内容：笔记 {inspectResult.noteCount} 篇 · 附件 {inspectResult.fileCount} 个 · 历史记录文件 {inspectResult.historyCount} 个 · 可迁移设置：{inspectResult.hasSettings ? '包含' : '无'}
               </div>
               {inspectResult.checksumErrors.length > 0 && (
                 <div className="text-[11px] text-rose-600 dark:text-rose-400">
                   校验失败文件：{inspectResult.checksumErrors.join('、')}
+                </div>
+              )}
+              {hasUnsavedChanges && (
+                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                  当前编辑器有未保存草稿，确认恢复将放弃当前编辑会话并重新加载最新磁盘内容。
                 </div>
               )}
               {inspectResult.targetNonEmpty && (
@@ -246,10 +369,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onResto
                     className="mt-0.5 accent-amber-600"
                   />
                   <span>
-                    <strong>当前目标库非空</strong>（已有 {inspectResult.targetSummary?.existingNotes ?? 0} 篇笔记、{inspectResult.targetSummary?.existingFiles ?? 0} 个附件、{inspectResult.targetSummary?.existingHistoryFiles ?? 0} 项历史记录
-                    {inspectResult.conflictsCount > 0 ? `，其中 ${inspectResult.conflictsCount} 个路径同名` : '；即便没有同名文件，普通恢复也会拒绝写入以防覆盖现有历史索引'}）。
-                    <br />
-                    推荐恢复到新的空库。若确需<strong>清空并完整替换当前库</strong>（系统会先自动备份原库 vault / history / settings），请勾选此项。
+                    <strong>将完整替换当前库</strong>（当前已有 {inspectResult.targetSummary?.existingNotes ?? 0} 篇笔记、{inspectResult.targetSummary?.existingFiles ?? 0} 个附件、{inspectResult.targetSummary?.existingHistoryFiles ?? 0} 项历史记录
+                    {inspectResult.conflictsCount > 0 ? `，重名路径 ${inspectResult.conflictsCount} 个` : '，无重名路径但仍会替换整个库'}；执行前会自动保存原库快照到 <code>data/backup-before-restore-*</code>）。
                   </span>
                 </label>
               )}

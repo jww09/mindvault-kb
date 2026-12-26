@@ -113,21 +113,22 @@ export const api = {
     patch: Record<string, unknown>;
     expectedHash?: string;
     expectedFields?: Record<string, unknown>;
+    expectedDocToken?: string;
   }) =>
     requestJson<NoteDetail>('/api/notes/metadata', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
-  renameNote: (payload: { id: string; newTitle?: string; newFolder?: string }) =>
+  renameNote: (payload: { id: string; newTitle?: string; newFolder?: string; expectedHash?: string }) =>
     requestJson<{ note: NoteDetail; updatedLinksCount: number }>('/api/notes/rename', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  deleteNote: (id: string, permanent = false) =>
+  deleteNote: (id: string, permanent = false, expectedHash?: string) =>
     requestJson<{ deletedId: string; trashed: boolean; trashId?: string }>(
-      `/api/notes?id=${encodeURIComponent(id)}${permanent ? '&permanent=true' : ''}`,
+      `/api/notes?id=${encodeURIComponent(id)}${permanent ? '&permanent=true' : ''}${expectedHash ? `&expectedHash=${encodeURIComponent(expectedHash)}` : ''}`,
       { method: 'DELETE' }
     ),
 

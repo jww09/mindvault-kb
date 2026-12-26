@@ -1,16 +1,35 @@
 import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import chokidar from 'chokidar';
 import {
   parseNoteDocument,
+  patchFrontmatterText,
   serializeNoteDocument,
   tokenizeQuery,
   stripCodeForExtraction,
 } from './markdownParser.js';
 
-const IGNORED_DIRS = new Set(['_assets', '.trash', '.git', 'node_modules']);
-const TEMPLATE_DIR = '_templates';
+export const IGNORED_DIRS = new Set(['_assets', '.trash', '.git', 'node_modules']);
+export const TEMPLATE_DIR = '_templates';
+
+/** Check parent-directory traversal by path segment so filenames like `任务..终版.md` remain valid. */
+export function hasParentTraversalSegment(relPath) {
+  const normalized = String(relPath || '').replace(/\\/g, '/');
+  return normalized.split('/').some((seg) => seg === '..');
+}
+
+/** Shared rule matching VaultService.rebuildIndex(): skips dotfiles, ignored dirs at any depth, and ONLY root `_templates/`. */
+export function isIndexedNoteRelPath(relPath) {
+  const normalized = toPosix(relPath);
+  if (!normalized || !normalized.toLowerCase().endsWith('.md')) return false;
+  const parts = normalized.split('/');
+  if (parts.some((p) => p.startsWith('.') && p !== '.gitkeep')) return false;
+  if (parts.some((p) => IGNORED_DIRS.has(p))) return false;
+  if (parts[0] === TEMPLATE_DIR) return false;
+  return true;
+}
 
 const TEXT_SCRIPT_EXTS = new Set([
   '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.js', '.mjs', '.cjs',
@@ -110,9 +129,45 @@ export class VaultService {
     this.internalWriteLockUntil = 0;
     this.noteLocks = new Map();
     this.historyIndexLock = Promise.resolve();
+    this.structuralLock = Promise.resolve();
+    this.pathIdentities = new Map();
+    this.restoreGeneration = 0;
     this.restoreInProgress = false;
     this.restoreFailedLock = false;
     this.__testHooks = options.__testHooks || null;
+  }
+
+  newDocToken() {
+    return `dt-g${this.restoreGeneration}-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+
+  getDocToken(noteId) {
+    const cleanId = toPosix(noteId);
+    let token = this.pathIdentities.get(cleanId);
+    if (!token) {
+      token = this.newDocToken();
+      this.pathIdentities.set(cleanId, token);
+    }
+    return token;
+  }
+
+  resetPathIdentities() {
+    this.restoreGeneration += 1;
+    this.pathIdentities.clear();
+  }
+
+  async withStructuralLock(fn) {
+    const prev = this.structuralLock;
+    let release;
+    this.structuralLock = new Promise((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   /** Serializes all read-check-snapshot-write-index steps for the same document ID (single process). */
@@ -560,7 +615,7 @@ export class VaultService {
       if (allowRoot) return this.vaultDir;
       throw new Error('路径不能为空');
     }
-    if (cleaned.includes('..') || path.isAbsolute(cleaned)) {
+    if (cleaned.includes('\0') || hasParentTraversalSegment(cleaned) || /^[a-zA-Z]:/.test(cleaned) || path.isAbsolute(cleaned)) {
       throw new Error('非法路径');
     }
     const resolved = path.resolve(this.vaultDir, cleaned);
@@ -732,6 +787,20 @@ export class VaultService {
     this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
     this.backlinks = nextBacklinks;
     this.tags = nextTags;
+    // Prune identities for paths that disappeared; align with persistent history `_index.json` docId so tokens survive restart!
+    const historyIndex = await this.readHistoryIndex();
+    const byPath = historyIndex.byPath || {};
+    for (const knownId of Array.from(this.pathIdentities.keys())) {
+      if (!nextNotes.has(knownId)) this.pathIdentities.delete(knownId);
+    }
+    for (const id of nextNotes.keys()) {
+      const persistedDocId = byPath[id];
+      if (persistedDocId) {
+        this.pathIdentities.set(id, `dt-g${this.restoreGeneration}-${persistedDocId}`);
+      } else if (!this.pathIdentities.has(id)) {
+        this.pathIdentities.set(id, this.newDocToken());
+      }
+    }
     const trashManifest = await this.readTrashManifest();
     this.trashCount = trashManifest.length;
   }
@@ -787,6 +856,7 @@ export class VaultService {
       verifiedAt: note.verifiedAt,
       sourceIssue: note.sourceIssue,
       rawHash: this.computeRawHash(note.rawContent),
+      docToken: this.getDocToken(note.id),
       rawFields: {
         type: rawFieldBasis('type'),
         status: rawFieldBasis('status'),
@@ -913,6 +983,7 @@ export class VaultService {
           folder: n.folder,
           currentType: eff,
           rawType: n.rawFields?.type ?? '__MISSING__',
+          docToken: n.docToken,
           folderType: folderExpected,
           reason: `位于「${n.topCategory}」目录下，但显式类型设为「${eff}」；统计已按显式类型处理`,
         });
@@ -1136,20 +1207,26 @@ export class VaultService {
       );
     }
 
-    // Deduplicate filename if it already exists
+    // Deduplicate filename atomically on disk using exclusive creation (never clobber unindexed files!)
     let fileBase = cleanTitle;
     let relPath = cleanFolder ? `${cleanFolder}/${fileBase}.md` : `${fileBase}.md`;
     let counter = 2;
-    while (this.notes.has(relPath)) {
-      fileBase = `${cleanTitle}-${counter}`;
-      relPath = cleanFolder ? `${cleanFolder}/${fileBase}.md` : `${fileBase}.md`;
-      counter += 1;
-    }
-
-    const absFile = this.resolveSafePath(relPath);
+    let absFile;
     this.markInternalWrite();
-    await fs.writeFile(absFile, initialRaw, 'utf8');
-    await this.registerNewNoteHistoryIdentity(relPath);
+    while (true) {
+      absFile = this.resolveSafePath(relPath);
+      try {
+        await fs.writeFile(absFile, initialRaw, { encoding: 'utf8', flag: 'wx' });
+        break;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        fileBase = `${cleanTitle}-${counter}`;
+        relPath = cleanFolder ? `${cleanFolder}/${fileBase}.md` : `${fileBase}.md`;
+        counter += 1;
+      }
+    }
+    const createdHistoryDocId = await this.registerNewNoteHistoryIdentity(relPath);
+    this.pathIdentities.set(relPath, `dt-g${this.restoreGeneration}-${createdHistoryDocId}`);
     await this.rebuildIndex();
     return this.getNote(relPath);
   }
@@ -1297,8 +1374,8 @@ export class VaultService {
     });
   }
 
-  /** Field-only metadata merge: requires full expectedHash OR expectedFields covering every patched key. */
-  async patchNoteMetadata(id, { patch = {}, expectedHash, expectedFields } = {}) {
+  /** Field-only metadata merge: requires full expectedHash OR expectedFields covering every patched key, plus optional docToken identity check. */
+  async patchNoteMetadata(id, { patch = {}, expectedHash, expectedFields, expectedDocToken } = {}) {
     const cleanId = toPosix(id);
     if (this.restoreFailedLock || this.restoreInProgress) {
       const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再试');
@@ -1371,6 +1448,19 @@ export class VaultService {
         throw err;
       }
       const diskHash = this.computeRawHash(diskRaw);
+      if (typeof expectedDocToken === 'string' && expectedDocToken.trim()) {
+        const liveDocToken = this.pathIdentities.get(cleanId);
+        if (!liveDocToken || liveDocToken !== expectedDocToken) {
+          const idErr = this.buildConflictError(
+            cleanId,
+            diskRaw,
+            diskHash,
+            '原路径上的文档已更换为另一篇文档，已拒绝修改，请刷新后重试'
+          );
+          idErr.errorCode = 'doc_identity_changed';
+          throw idErr;
+        }
+      }
       if (hasHash && expectedHash !== diskHash) {
         throw this.buildConflictError(cleanId, diskRaw, diskHash);
       }
@@ -1392,102 +1482,314 @@ export class VaultService {
           }
         }
       }
-      const nextFm = { ...liveParsed.frontmatter };
+      const fmPatchEntries = {};
       for (const [k, v] of Object.entries(safePatch)) {
-        if (v === undefined || v === null) delete nextFm[k];
-        else nextFm[k] = v;
+        fmPatchEntries[k] = v === undefined || v === null ? null : v;
       }
-      nextFm.updated = formatLocalDate();
-      const nextRaw = serializeNoteDocument(nextFm, liveParsed.body);
+      fmPatchEntries.updated = formatLocalDate();
+      const nextRaw = patchFrontmatterText(diskRaw, fmPatchEntries);
       await this.commitWithPreRenameCheck(cleanId, absFile, diskHash, nextRaw);
       await this.rebuildIndex();
       return this.getNote(cleanId);
     });
   }
 
-  async renameOrMoveNote(id, { newTitle, newFolder }) {
-    const oldId = toPosix(id);
-    const existing = this.notes.get(oldId);
-    if (!existing) {
-      throw new Error(`笔记不存在: ${oldId}`);
-    }
-
-    const targetFolder = newFolder !== undefined ? toPosix(newFolder) : existing.folder;
-    const sanitizedTitle = newTitle ? sanitizeFilename(newTitle) : existing.baseName;
-    if (!sanitizedTitle) {
-      throw new Error('新名称不能为空');
-    }
-
-    const nextId = targetFolder ? `${targetFolder}/${sanitizedTitle}.md` : `${sanitizedTitle}.md`;
-
-    if (nextId !== oldId && this.notes.has(nextId)) {
-      throw new Error(`目标位置已存在同名笔记: ${nextId}`);
-    }
-
-    if (targetFolder) {
-      const absTargetFolder = this.resolveSafePath(targetFolder);
-      await fs.mkdir(absTargetFolder, { recursive: true });
-    }
-
-    const absOld = this.resolveSafePath(oldId);
-    const absNew = this.resolveSafePath(nextId);
-
-    // Update frontmatter title if note was renamed
-    let updatedRaw = existing.rawContent;
-    if (newTitle && newTitle.trim()) {
-      const nextFm = {
-        ...existing.frontmatter,
-        title: newTitle.trim(),
-        updated: formatLocalDate(),
-      };
-      updatedRaw = serializeNoteDocument(nextFm, existing.body);
-    }
-
-    this.markInternalWrite();
-    if (nextId !== oldId) {
-      await fs.writeFile(absNew, updatedRaw, 'utf8');
-      await fs.unlink(absOld);
-      await this.moveHistoryIdentity(oldId, nextId);
-    } else {
-      await fs.writeFile(absOld, updatedRaw, 'utf8');
-    }
-
-    // Rewrite [[wikilinks]] in all other notes pointing to old note
-    const oldIdNoExt = oldId.replace(/\.md$/i, '');
-    const newTargetName = newTitle?.trim() || sanitizedTitle;
-    const oldCandidates = new Set(
-      [oldId, oldIdNoExt, existing.baseName, existing.title]
-        .filter(Boolean)
-        .map((s) => s.toLowerCase())
-    );
-
-    let updatedLinksCount = 0;
-    if (sanitizedTitle !== existing.baseName || newTargetName !== existing.title) {
-      for (const other of this.notes.values()) {
-        if (other.id === oldId) continue;
-        let changed = false;
-        const rewritten = rewriteWikiLinksOutsideCode(other.rawContent, (target, alias) => {
-          const cleanTarget = toPosix(target).replace(/\.md$/i, '').toLowerCase();
-          if (oldCandidates.has(cleanTarget)) {
-            changed = true;
-            updatedLinksCount += 1;
-            return alias ? `[[${newTargetName}|${alias}]]` : `[[${newTargetName}]]`;
-          }
-          return null;
-        });
-
-        if (changed) {
-          const absOther = this.resolveSafePath(other.id);
-          await fs.writeFile(absOther, rewritten, 'utf8');
+  async listMarkdownRelPathsOnDisk() {
+    const out = [];
+    const walk = async (absDir, relDir) => {
+      let entries;
+      try {
+        entries = await fs.readdir(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.name.startsWith('.') && ent.name !== '.gitkeep') continue;
+        const absChild = path.join(absDir, ent.name);
+        const relChild = relDir ? `${relDir}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          if (IGNORED_DIRS.has(ent.name)) continue;
+          if (relChild === TEMPLATE_DIR) continue;
+          await walk(absChild, relChild);
+        } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
+          out.push(relChild);
         }
       }
+    };
+    await walk(this.vaultDir, '');
+    return out;
+  }
+
+  async renameOrMoveNote(id, { newTitle, newFolder, expectedHash }) {
+    const oldId = toPosix(id);
+    if (this.restoreFailedLock || this.restoreInProgress) {
+      const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再试');
+      err.status = this.restoreFailedLock ? 503 : 423;
+      err.errorCode = this.restoreFailedLock ? 'restore_failed_lock' : 'restore_locked';
+      throw err;
     }
 
-    await this.rebuildIndex();
-    return {
-      note: this.getNote(nextId),
-      updatedLinksCount,
-    };
+    return this.withStructuralLock(() =>
+      this.withNoteLock(oldId, async () => {
+        const absOld = this.resolveSafePath(oldId);
+        let liveOldRaw;
+        try {
+          liveOldRaw = await fs.readFile(absOld, 'utf8');
+        } catch (err) {
+          if (err.code === 'ENOENT') {
+            const notFound = new Error(`笔记不存在: ${oldId}`);
+            notFound.status = 404;
+            throw notFound;
+          }
+          throw err;
+        }
+        const liveOldHash = this.computeRawHash(liveOldRaw);
+        if (typeof expectedHash === 'string' && expectedHash.trim() && expectedHash !== liveOldHash) {
+          throw this.buildConflictError(oldId, liveOldRaw, liveOldHash, '源笔记已被外部修改，请刷新后重试重命名/移动');
+        }
+
+        const oldBaseName = path.posix.basename(oldId, '.md');
+        const oldFolder = path.posix.dirname(oldId) === '.' ? '' : path.posix.dirname(oldId);
+        const liveParsed = parseNoteDocument(liveOldRaw, oldBaseName);
+        const cachedTitle = this.notes.get(oldId)?.title || liveParsed.title;
+
+        const targetFolder = newFolder !== undefined ? toPosix(newFolder) : oldFolder;
+        const sanitizedTitle = newTitle ? sanitizeFilename(newTitle) : oldBaseName;
+        if (!sanitizedTitle) {
+          const err = new Error('新名称不能为空');
+          err.status = 400;
+          throw err;
+        }
+
+        const nextId = targetFolder ? `${targetFolder}/${sanitizedTitle}.md` : `${sanitizedTitle}.md`;
+        const absNew = this.resolveSafePath(nextId);
+        const isSamePath = nextId === oldId;
+        const isCaseOnlyRename =
+          !isSamePath && process.platform === 'win32' && absOld.toLowerCase() === absNew.toLowerCase();
+
+        // Update frontmatter title surgically ONLY when newTitle is explicitly provided; move-only preserves raw bytes verbatim!
+        let updatedRaw = liveOldRaw;
+        if (newTitle && newTitle.trim()) {
+          updatedRaw = patchFrontmatterText(liveOldRaw, {
+            title: newTitle.trim(),
+            updated: formatLocalDate(),
+          });
+        }
+        const updatedRawHash = this.computeRawHash(updatedRaw);
+
+        if (targetFolder) {
+          await fs.mkdir(this.resolveSafePath(targetFolder), { recursive: true });
+        }
+
+        // Build wikilink rewrite plan from LIVE disk files (never stale memory cache!)
+        const oldIdNoExt = oldId.replace(/\.md$/i, '');
+        const newTargetName = newTitle?.trim() || sanitizedTitle;
+        const oldCandidates = new Set(
+          [oldId, oldIdNoExt, oldBaseName, liveParsed.title, cachedTitle]
+            .filter(Boolean)
+            .map((s) => s.toLowerCase())
+        );
+        const shouldRewriteLinks = sanitizedTitle !== oldBaseName || newTargetName !== liveParsed.title;
+        const refPlan = [];
+        let updatedLinksCount = 0;
+
+        if (shouldRewriteLinks) {
+          const diskMdPaths = await this.listMarkdownRelPathsOnDisk();
+          for (const relRef of diskMdPaths) {
+            if (relRef === oldId || relRef === nextId) continue;
+            const absRef = this.resolveSafePath(relRef);
+            if (process.platform === 'win32' && absRef.toLowerCase() === absOld.toLowerCase()) continue;
+            let liveRefRaw;
+            try {
+              liveRefRaw = await fs.readFile(absRef, 'utf8');
+            } catch {
+              continue;
+            }
+            let fileLinksChanged = 0;
+            const rewritten = rewriteWikiLinksOutsideCode(liveRefRaw, (target, alias) => {
+              const cleanTarget = toPosix(target).replace(/\.md$/i, '').toLowerCase();
+              if (oldCandidates.has(cleanTarget)) {
+                fileLinksChanged += 1;
+                return alias ? `[[${newTargetName}|${alias}]]` : `[[${newTargetName}]]`;
+              }
+              return null;
+            });
+            if (fileLinksChanged > 0) {
+              updatedLinksCount += fileLinksChanged;
+              refPlan.push({
+                id: relRef,
+                abs: absRef,
+                oldRaw: liveRefRaw,
+                oldHash: this.computeRawHash(liveRefRaw),
+                newRaw: rewritten,
+                newHash: this.computeRawHash(rewritten),
+              });
+            }
+          }
+        }
+
+        // Helper: safely revert already-rewritten referrer files WITHOUT overwriting any newer external edits!
+        const revertAppliedRefs = async (appliedRefs) => {
+          const revertWarnings = [];
+          for (let i = appliedRefs.length - 1; i >= 0; i -= 1) {
+            const ref = appliedRefs[i];
+            try {
+              const curRefRaw = await fs.readFile(ref.abs, 'utf8');
+              if (this.computeRawHash(curRefRaw) !== ref.newHash) {
+                revertWarnings.push(`${ref.id}（期间被外部修改，已保留外部内容未覆盖）`);
+                continue;
+              }
+              await this.writeFileAtomic(ref.abs, ref.oldRaw);
+            } catch (rvErr) {
+              revertWarnings.push(`${ref.id}（回滚失败：${rvErr.message}）`);
+            }
+          }
+          return revertWarnings;
+        };
+
+        const applyRefs = async () => {
+          const appliedRefs = [];
+          try {
+            for (let i = 0; i < refPlan.length; i += 1) {
+              const ref = refPlan[i];
+              if (this.__testHooks?.beforeRefWrite) {
+                await this.__testHooks.beforeRefWrite({ refId: ref.id, index: i, total: refPlan.length });
+              }
+              const curRefRaw = await fs.readFile(ref.abs, 'utf8');
+              if (this.computeRawHash(curRefRaw) !== ref.oldHash) {
+                throw this.buildConflictError(
+                  ref.id,
+                  curRefRaw,
+                  this.computeRawHash(curRefRaw),
+                  `引用笔记「${ref.id}」在提交前被外部修改，已取消重命名`
+                );
+              }
+              await this.writeFileAtomic(ref.abs, ref.newRaw);
+              appliedRefs.push(ref);
+            }
+            return appliedRefs;
+          } catch (refErr) {
+            const warnings = await revertAppliedRefs(appliedRefs);
+            if (warnings.length > 0) {
+              refErr.message = `${refErr.message}（回滚提醒：${warnings.join('；')}）`;
+            }
+            throw refErr;
+          }
+        };
+
+        const safeRemoveCreatedTarget = async () => {
+          try {
+            const curNewRaw = await fs.readFile(absNew, 'utf8');
+            if (this.computeRawHash(curNewRaw) !== updatedRawHash) {
+              return `新目标 ${nextId} 期间被外部修改，未删除`;
+            }
+            await fs.unlink(absNew);
+            return null;
+          } catch (rmErr) {
+            if (rmErr.code === 'ENOENT') return null;
+            return `清理新目标 ${nextId} 失败：${rmErr.message}`;
+          }
+        };
+
+        this.markInternalWrite();
+        const prevDocToken = this.pathIdentities.get(oldId) || this.newDocToken();
+
+        if (isSamePath) {
+          const appliedRefs = await applyRefs();
+          try {
+            await this.commitWithPreRenameCheck(oldId, absOld, liveOldHash, updatedRaw);
+          } catch (err) {
+            const warnings = await revertAppliedRefs(appliedRefs);
+            if (warnings.length > 0) err.message = `${err.message}（回滚提醒：${warnings.join('；')}）`;
+            throw err;
+          }
+        } else if (isCaseOnlyRename) {
+          const appliedRefs = await applyRefs();
+          const tmpName = `.case-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.tmp`;
+          const stagedName = `.caseold-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.tmp`;
+          const absTmp = path.join(path.dirname(absOld), tmpName);
+          const absStaged = path.join(path.dirname(absOld), stagedName);
+          let stagedOld = false;
+          try {
+            await fs.writeFile(absTmp, updatedRaw, { encoding: 'utf8', flag: 'wx' });
+            const checkRaw = await fs.readFile(absOld, 'utf8');
+            if (this.computeRawHash(checkRaw) !== liveOldHash) {
+              throw this.buildConflictError(oldId, checkRaw, this.computeRawHash(checkRaw), '源笔记在提交前被外部修改，已取消大小写重命名');
+            }
+            await fs.rename(absOld, absStaged);
+            stagedOld = true;
+            await fs.rename(absTmp, absNew);
+            await fs.unlink(absStaged).catch(() => {});
+            await this.moveHistoryIdentity(oldId, nextId);
+            this.pathIdentities.delete(oldId);
+            this.pathIdentities.set(nextId, prevDocToken);
+          } catch (err) {
+            await fs.unlink(absTmp).catch(() => {});
+            if (stagedOld) {
+              await fs.rename(absStaged, absOld).catch(() => {});
+            }
+            const warnings = await revertAppliedRefs(appliedRefs);
+            if (warnings.length > 0) err.message = `${err.message}（回滚提醒：${warnings.join('；')}）`;
+            throw err;
+          }
+        } else {
+          // Exclusive target creation (atomic O_CREAT|O_EXCL prevents overwriting unindexed or case-equivalent targets on Windows!)
+          try {
+            await fs.writeFile(absNew, updatedRaw, { encoding: 'utf8', flag: 'wx' });
+          } catch (err) {
+            if (err.code === 'EEXIST') {
+              const existErr = new Error(`目标位置已存在同名文件（不区分大小写）: ${nextId}`);
+              existErr.status = 409;
+              existErr.conflict = true;
+              existErr.errorCode = 'target_exists';
+              throw existErr;
+            }
+            throw err;
+          }
+
+          let appliedRefs = [];
+          try {
+            appliedRefs = await applyRefs();
+            const curOldRaw = await fs.readFile(absOld, 'utf8');
+            if (this.computeRawHash(curOldRaw) !== liveOldHash) {
+              throw this.buildConflictError(oldId, curOldRaw, this.computeRawHash(curOldRaw), '源笔记在提交前被外部修改，已取消移动/重命名');
+            }
+            await fs.unlink(absOld);
+          } catch (err) {
+            const refWarnings = await revertAppliedRefs(appliedRefs);
+            const targetWarning = await safeRemoveCreatedTarget();
+            const allWarnings = [...refWarnings, ...(targetWarning ? [targetWarning] : [])];
+            if (allWarnings.length > 0) {
+              err.message = `${err.message}（回滚提醒：${allWarnings.join('；')}）`;
+            }
+            throw err;
+          }
+
+          try {
+            await this.moveHistoryIdentity(oldId, nextId);
+          } catch (histErr) {
+            // Roll back unlink + target + refs safely without clobbering external writes
+            await fs.writeFile(absOld, liveOldRaw, { encoding: 'utf8', flag: 'wx' }).catch(() => {});
+            const targetWarning = await safeRemoveCreatedTarget();
+            const refWarnings = await revertAppliedRefs(appliedRefs);
+            const allWarnings = [...refWarnings, ...(targetWarning ? [targetWarning] : [])];
+            if (allWarnings.length > 0) {
+              histErr.message = `${histErr.message}（回滚提醒：${allWarnings.join('；')}）`;
+            }
+            throw histErr;
+          }
+
+          this.pathIdentities.delete(oldId);
+          this.pathIdentities.set(nextId, prevDocToken);
+        }
+
+        await this.rebuildIndex();
+        return {
+          note: this.getNote(nextId),
+          updatedLinksCount,
+        };
+      })
+    );
   }
 
   async duplicateNote(id) {
@@ -1515,37 +1817,42 @@ export class VaultService {
 
   async linkMention({ sourceId, targetTitle }) {
     const cleanSource = toPosix(sourceId);
-    const source = this.notes.get(cleanSource);
-    if (!source) {
-      throw new Error(`源笔记不存在: ${cleanSource}`);
-    }
     const cleanTarget = String(targetTitle || '').trim();
     if (!cleanTarget) {
       throw new Error('目标标题不能为空');
     }
 
-    let replaced = false;
-    const segments = source.rawContent.split(/(```[\s\S]*?```|`[^`\n]+`|\[\[[^\]]+\]\])/g);
-    const lowerTarget = cleanTarget.toLowerCase();
-    const updatedRaw = segments
-      .map((seg, idx) => {
-        if (idx % 2 === 1 || replaced) return seg;
-        const pos = seg.toLowerCase().indexOf(lowerTarget);
-        if (pos === -1) return seg;
-        replaced = true;
-        return `${seg.slice(0, pos)}[[${cleanTarget}]]${seg.slice(pos + cleanTarget.length)}`;
-      })
-      .join('');
+    return this.withNoteLock(cleanSource, async () => {
+      const absSource = this.resolveSafePath(cleanSource);
+      let liveRaw;
+      try {
+        liveRaw = await fs.readFile(absSource, 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT') throw new Error(`源笔记不存在: ${cleanSource}`);
+        throw err;
+      }
+      const liveHash = this.computeRawHash(liveRaw);
+      let replaced = false;
+      const segments = liveRaw.split(/(```[\s\S]*?```|`[^`\n]+`|\[\[[^\]]+\]\])/g);
+      const lowerTarget = cleanTarget.toLowerCase();
+      const updatedRaw = segments
+        .map((seg, idx) => {
+          if (idx % 2 === 1 || replaced) return seg;
+          const pos = seg.toLowerCase().indexOf(lowerTarget);
+          if (pos === -1) return seg;
+          replaced = true;
+          return `${seg.slice(0, pos)}[[${cleanTarget}]]${seg.slice(pos + cleanTarget.length)}`;
+        })
+        .join('');
 
-    if (!replaced) {
-      throw new Error(`在笔记中未找到可转换的「${cleanTarget}」文本`);
-    }
+      if (!replaced) {
+        throw new Error(`在笔记中未找到可转换的「${cleanTarget}」文本`);
+      }
 
-    const absSource = this.resolveSafePath(cleanSource);
-    this.markInternalWrite();
-    await fs.writeFile(absSource, updatedRaw, 'utf8');
-    await this.rebuildIndex();
-    return { updated: true, sourceId: cleanSource };
+      await this.commitWithPreRenameCheck(cleanSource, absSource, liveHash, updatedRaw);
+      await this.rebuildIndex();
+      return { updated: true, sourceId: cleanSource };
+    });
   }
 
   async promoteIssueToSkill(issueId) {
@@ -1730,44 +2037,118 @@ export class VaultService {
     };
   }
 
-  async deleteNote(id, { permanent = false } = {}) {
+  async moveFileExclusiveToTrash(absSrc, absTrash, expectedHash = null) {
+    let usedLink = false;
+    try {
+      await fs.link(absSrc, absTrash);
+      usedLink = true;
+    } catch (linkErr) {
+      if (linkErr.code === 'EEXIST') throw linkErr;
+      await fs.copyFile(absSrc, absTrash, fsConstants.COPYFILE_EXCL);
+    }
+    const trashBuf = await fs.readFile(absTrash);
+    const trashRawHash = this.computeRawHash(trashBuf.toString('utf8'));
+    if (expectedHash && trashRawHash !== expectedHash) {
+      await fs.unlink(absTrash).catch(() => {});
+      throw this.buildConflictError(absSrc, trashBuf.toString('utf8'), trashRawHash, '磁盘文件已被外部修改，已取消删除，请刷新后重试');
+    }
+    if (!usedLink) {
+      const srcBuf = await fs.readFile(absSrc);
+      const srcSha = crypto.createHash('sha256').update(srcBuf).digest('hex');
+      const dstSha = crypto.createHash('sha256').update(trashBuf).digest('hex');
+      if (srcSha !== dstSha) {
+        await fs.unlink(absTrash).catch(() => {});
+        throw new Error('移入回收站校验不一致，已取消删除以保护原文件');
+      }
+    }
+    await fs.unlink(absSrc);
+    return trashBuf;
+  }
+
+  async deleteNote(id, { permanent = false, expectedHash } = {}) {
     const cleanId = toPosix(id);
-    const existing = this.notes.get(cleanId);
-    if (!existing) {
-      throw new Error(`笔记不存在: ${cleanId}`);
-    }
-    const absFile = this.resolveSafePath(cleanId);
-    this.markInternalWrite();
-
-    if (permanent) {
-      await this.detachHistoryIdentity(cleanId, 'permanent-delete');
-      await fs.unlink(absFile);
-      await this.rebuildIndex();
-      return { deletedId: cleanId, trashed: false };
+    if (this.restoreFailedLock || this.restoreInProgress) {
+      const err = new Error('正在执行完整备份恢复，写入已暂时锁定，请稍后再试');
+      err.status = this.restoreFailedLock ? 503 : 423;
+      err.errorCode = this.restoreFailedLock ? 'restore_failed_lock' : 'restore_locked';
+      throw err;
     }
 
-    const historyDocId = await this.detachHistoryIdentity(cleanId, 'moved-to-trash');
-    await fs.mkdir(this.getTrashDir(), { recursive: true });
-    const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const trashFileName = `${trashId}--${existing.fileName}`;
-    const absTrashFile = path.join(this.getTrashDir(), trashFileName);
-    await fs.writeFile(absTrashFile, existing.rawContent, 'utf8');
-    await fs.unlink(absFile);
+    return this.withStructuralLock(() =>
+      this.withNoteLock(cleanId, async () => {
+        const absFile = this.resolveSafePath(cleanId);
+        let liveBuf;
+        try {
+          liveBuf = await fs.readFile(absFile);
+        } catch (err) {
+          if (err.code === 'ENOENT') {
+            const notFound = new Error(`笔记不存在: ${cleanId}`);
+            notFound.status = 404;
+            throw notFound;
+          }
+          throw err;
+        }
+        const liveRaw = liveBuf.toString('utf8');
+        const liveHash = this.computeRawHash(liveRaw);
+        if (typeof expectedHash === 'string' && expectedHash.trim() && expectedHash !== liveHash) {
+          throw this.buildConflictError(cleanId, liveRaw, liveHash, '笔记已被外部修改，请刷新后再删除');
+        }
+        const baseName = path.posix.basename(cleanId, '.md');
+        const folder = path.posix.dirname(cleanId) === '.' ? '' : path.posix.dirname(cleanId);
+        const fileName = path.posix.basename(cleanId);
+        const liveParsed = parseNoteDocument(liveRaw, baseName);
 
-    const manifest = await this.readTrashManifest();
-    manifest.unshift({
-      trashId,
-      trashFileName,
-      originalId: cleanId,
-      historyDocId,
-      title: existing.title,
-      folder: existing.folder,
-      excerpt: existing.excerpt,
-      deletedAt: new Date().toISOString(),
-    });
-    await this.writeTrashManifest(manifest);
-    await this.rebuildIndex();
-    return { deletedId: cleanId, trashed: true, trashId };
+        this.markInternalWrite();
+
+        if (permanent) {
+          await fs.unlink(absFile);
+          await this.detachHistoryIdentity(cleanId, 'permanent-delete');
+          this.pathIdentities.delete(cleanId);
+          await this.rebuildIndex();
+          return { deletedId: cleanId, trashed: false };
+        }
+
+        await fs.mkdir(this.getTrashDir(), { recursive: true });
+        const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const trashFileName = `${trashId}--${fileName}`;
+        const absTrashFile = path.join(this.getTrashDir(), trashFileName);
+
+        await this.moveFileExclusiveToTrash(absFile, absTrashFile, expectedHash || null);
+
+        let historyDocId = null;
+        try {
+          historyDocId = await this.detachHistoryIdentity(cleanId, 'moved-to-trash');
+          const manifest = await this.readTrashManifest();
+          manifest.unshift({
+            trashId,
+            trashFileName,
+            originalId: cleanId,
+            historyDocId,
+            title: liveParsed.title,
+            folder,
+            excerpt: liveParsed.excerpt,
+            deletedAt: new Date().toISOString(),
+          });
+          await this.writeTrashManifest(manifest);
+        } catch (err) {
+          // Restore moved file back to original path if manifest/history step fails and origin is free
+          try {
+            await fs.link(absTrashFile, absFile);
+            await fs.unlink(absTrashFile).catch(() => {});
+          } catch {
+            // fallback leave file safely in trash
+          }
+          if (historyDocId) {
+            await this.restoreHistoryIdentity(cleanId, historyDocId).catch(() => {});
+          }
+          throw err;
+        }
+
+        this.pathIdentities.delete(cleanId);
+        await this.rebuildIndex();
+        return { deletedId: cleanId, trashed: true, trashId };
+      })
+    );
   }
 
   async listTrash() {
@@ -1790,60 +2171,68 @@ export class VaultService {
   }
 
   async restoreFromTrash(trashId) {
-    const manifest = await this.readTrashManifest();
-    const idx = manifest.findIndex((m) => m.trashId === trashId);
-    if (idx === -1) {
-      throw new Error('回收站中找不到该笔记');
-    }
-    const entry = manifest[idx];
-    const absTrashFile = path.join(this.getTrashDir(), entry.trashFileName);
+    return this.withStructuralLock(async () => {
+      const manifest = await this.readTrashManifest();
+      const idx = manifest.findIndex((m) => m.trashId === trashId);
+      if (idx === -1) {
+        throw new Error('回收站中找不到该笔记');
+      }
+      const entry = manifest[idx];
+      const absTrashFile = path.join(this.getTrashDir(), entry.trashFileName);
+      const rawBuf = await fs.readFile(absTrashFile);
+      const srcSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
 
-    let targetId = entry.originalId;
-    if (entry.itemType === 'file') {
-      if (this.files.has(targetId)) {
-        const dir = path.posix.dirname(targetId);
-        const ext = path.posix.extname(targetId);
-        const base = path.posix.basename(targetId, ext);
-        targetId = dir === '.' ? `${base}-恢复${ext}` : `${dir}/${base}-恢复${ext}`;
-      }
-      const parentRel = path.posix.dirname(targetId);
-      if (parentRel && parentRel !== '.') {
-        await fs.mkdir(this.resolveSafePath(parentRel), { recursive: true });
-      }
-      const absTarget = this.resolveSafePath(targetId);
+      const writeExclusiveCandidate = async (initialId, ext) => {
+        let candidate = initialId;
+        const dir = path.posix.dirname(initialId);
+        const base = path.posix.basename(initialId, ext);
+        let counter = 1;
+        while (true) {
+          const parentRel = path.posix.dirname(candidate);
+          if (parentRel && parentRel !== '.') {
+            await fs.mkdir(this.resolveSafePath(parentRel), { recursive: true });
+          }
+          const absCandidate = this.resolveSafePath(candidate);
+          try {
+            await fs.writeFile(absCandidate, rawBuf, { flag: 'wx' });
+            const verifyBuf = await fs.readFile(absCandidate);
+            const dstSha = crypto.createHash('sha256').update(verifyBuf).digest('hex');
+            if (dstSha !== srcSha) {
+              await fs.unlink(absCandidate).catch(() => {});
+              throw new Error('还原文件校验不一致，已保留回收站原件');
+            }
+            return candidate;
+          } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            const suffix = counter === 1 ? '-恢复' : `-恢复-${counter}`;
+            candidate = dir === '.' ? `${base}${suffix}${ext}` : `${dir}/${base}${suffix}${ext}`;
+            counter += 1;
+          }
+        }
+      };
+
       this.markInternalWrite();
-      await fs.copyFile(absTrashFile, absTarget);
+      if (entry.itemType === 'file') {
+        const ext = path.posix.extname(entry.originalId);
+        const targetId = await writeExclusiveCandidate(entry.originalId, ext);
+        await fs.unlink(absTrashFile).catch(() => {});
+        manifest.splice(idx, 1);
+        await this.writeTrashManifest(manifest);
+        await this.rebuildIndex();
+        return { restoredType: 'file', file: this.files.get(targetId) };
+      }
+
+      const targetId = await writeExclusiveCandidate(entry.originalId, '.md');
       await fs.unlink(absTrashFile).catch(() => {});
+      if (entry.historyDocId) {
+        await this.restoreHistoryIdentity(targetId, entry.historyDocId);
+      }
+      this.pathIdentities.set(targetId, this.newDocToken());
       manifest.splice(idx, 1);
       await this.writeTrashManifest(manifest);
       await this.rebuildIndex();
-      return { restoredType: 'file', file: this.files.get(targetId) };
-    }
-
-    const rawContent = await fs.readFile(absTrashFile, 'utf8');
-    if (this.notes.has(targetId)) {
-      const dir = path.posix.dirname(targetId);
-      const base = path.posix.basename(targetId, '.md');
-      targetId = dir === '.' ? `${base}-恢复.md` : `${dir}/${base}-恢复.md`;
-    }
-
-    const parentRel = path.posix.dirname(targetId);
-    if (parentRel && parentRel !== '.') {
-      await fs.mkdir(this.resolveSafePath(parentRel), { recursive: true });
-    }
-
-    const absTarget = this.resolveSafePath(targetId);
-    this.markInternalWrite();
-    await fs.writeFile(absTarget, rawContent, 'utf8');
-    await fs.unlink(absTrashFile).catch(() => {});
-    if (entry.historyDocId) {
-      await this.restoreHistoryIdentity(targetId, entry.historyDocId);
-    }
-
-    manifest.splice(idx, 1);
-    await this.writeTrashManifest(manifest);
-    await this.rebuildIndex();
-    return this.getNote(targetId);
+      return this.getNote(targetId);
+    });
   }
 
   async deleteTrashItem(trashId) {
@@ -2078,16 +2467,19 @@ export class VaultService {
     const relId = cleanFolder ? `${cleanFolder}/${finalName}` : finalName;
     const absPath = this.resolveSafePath(relId);
 
-    try {
-      await fs.access(absPath);
-      throw new Error(`文件「${finalName}」已存在`);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-
     await fs.mkdir(path.dirname(absPath), { recursive: true });
     this.markInternalWrite();
-    await fs.writeFile(absPath, String(content ?? ''), 'utf8');
+    try {
+      await fs.writeFile(absPath, String(content ?? ''), { encoding: 'utf8', flag: 'wx' });
+    } catch (err) {
+      if (err.code === 'EEXIST') {
+        const existErr = new Error(`文件「${finalName}」已存在`);
+        existErr.status = 409;
+        existErr.errorCode = 'target_exists';
+        throw existErr;
+      }
+      throw err;
+    }
     await this.rebuildIndex();
     return this.getFile(relId);
   }
@@ -2114,69 +2506,130 @@ export class VaultService {
   }
 
   async renameOrMoveFile(id, { newName, newFolder }) {
-    const entry = this.getFile(id);
-    if (!entry) throw new Error('文件不存在');
-    const targetFolder = newFolder !== undefined ? toPosix(newFolder) : entry.folder;
-    const desiredName = newName ? String(newName).trim() : entry.fileName;
-    const ext = path.extname(desiredName) || entry.ext;
-    const base = sanitizeFilename(path.extname(desiredName) ? desiredName.slice(0, -ext.length) : desiredName);
-    if (!base) throw new Error('文件名不能为空');
-    const safeExt = ext.replace(/[^a-zA-Z0-9._-]/g, '').toLowerCase();
-    const finalName = `${base}${safeExt}`;
-    const newId = targetFolder ? `${targetFolder}/${finalName}` : finalName;
-    if (newId === entry.id) return entry;
+    return this.withStructuralLock(async () => {
+      const cleanId = toPosix(id);
+      const absOld = this.resolveSafePath(cleanId);
+      try {
+        await fs.access(absOld);
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          const nf = new Error('文件不存在');
+          nf.status = 404;
+          throw nf;
+        }
+        throw err;
+      }
+      const oldFolder = path.posix.dirname(cleanId) === '.' ? '' : path.posix.dirname(cleanId);
+      const oldFileName = path.posix.basename(cleanId);
+      const oldExt = path.extname(oldFileName);
+      const targetFolder = newFolder !== undefined ? toPosix(newFolder) : oldFolder;
+      const desiredName = newName ? String(newName).trim() : oldFileName;
+      const ext = path.extname(desiredName) || oldExt;
+      const base = sanitizeFilename(path.extname(desiredName) ? desiredName.slice(0, -ext.length) : desiredName);
+      if (!base) throw new Error('文件名不能为空');
+      const safeExt = ext.replace(/[^a-zA-Z0-9._-]/g, '').toLowerCase();
+      const finalName = `${base}${safeExt}`;
+      const newId = targetFolder ? `${targetFolder}/${finalName}` : finalName;
+      if (newId === cleanId) return this.getFile(cleanId);
 
-    const absOld = this.resolveSafePath(entry.id);
-    const absNew = this.resolveSafePath(newId);
-    try {
-      await fs.access(absNew);
-      throw new Error(`目标位置已存在「${finalName}」`);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-    await fs.mkdir(path.dirname(absNew), { recursive: true });
-    this.markInternalWrite();
-    await fs.rename(absOld, absNew);
-    await this.rebuildIndex();
-    return this.getFile(newId);
+      const absNew = this.resolveSafePath(newId);
+      await fs.mkdir(path.dirname(absNew), { recursive: true });
+      this.markInternalWrite();
+
+      const isCaseOnlyRename = process.platform === 'win32' && absOld.toLowerCase() === absNew.toLowerCase();
+      if (isCaseOnlyRename) {
+        const absStaged = path.join(
+          path.dirname(absOld),
+          `.fcase-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.tmp`
+        );
+        await fs.rename(absOld, absStaged);
+        try {
+          await fs.rename(absStaged, absNew);
+        } catch (err) {
+          await fs.rename(absStaged, absOld).catch(() => {});
+          throw err;
+        }
+      } else {
+        try {
+          await fs.link(absOld, absNew);
+          await fs.unlink(absOld);
+        } catch (err) {
+          if (err.code === 'EEXIST') {
+            const existErr = new Error(`目标位置已存在「${finalName}」`);
+            existErr.status = 409;
+            existErr.conflict = true;
+            existErr.errorCode = 'target_exists';
+            throw existErr;
+          }
+          if (err.code === 'EXDEV') {
+            await fs.copyFile(absOld, absNew, fsConstants.COPYFILE_EXCL);
+            await fs.unlink(absOld);
+          } else {
+            throw err;
+          }
+        }
+      }
+      await this.rebuildIndex();
+      return this.getFile(newId);
+    });
   }
 
   async deleteFile(id, permanent = false) {
-    const entry = this.getFile(id);
-    if (!entry) throw new Error('文件不存在');
-    const absPath = this.resolveSafePath(entry.id);
+    return this.withStructuralLock(async () => {
+      const cleanId = toPosix(id);
+      const absPath = this.resolveSafePath(cleanId);
+      let stat;
+      try {
+        stat = await fs.stat(absPath);
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          const nf = new Error('文件不存在');
+          nf.status = 404;
+          throw nf;
+        }
+        throw err;
+      }
+      const fileName = path.posix.basename(cleanId);
+      const folder = path.posix.dirname(cleanId) === '.' ? '' : path.posix.dirname(cleanId);
+      const { kind } = classifyWorkFile(fileName);
 
-    if (permanent) {
+      if (permanent) {
+        this.markInternalWrite();
+        await fs.unlink(absPath);
+        await this.rebuildIndex();
+        return { deletedId: cleanId, trashed: false };
+      }
+
+      const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const trashFileName = `${trashId}-${sanitizeFilename(fileName) || 'file'}`;
+      await fs.mkdir(this.getTrashDir(), { recursive: true });
+      const absTrash = path.join(this.getTrashDir(), trashFileName);
       this.markInternalWrite();
-      await fs.unlink(absPath);
+      await this.moveFileExclusiveToTrash(absPath, absTrash);
+
+      try {
+        const manifest = await this.readTrashManifest();
+        manifest.unshift({
+          trashId,
+          trashFileName,
+          originalId: cleanId,
+          itemType: 'file',
+          fileKind: kind,
+          title: fileName,
+          folder,
+          excerpt: `${kind.toUpperCase()} 文件 · ${(stat.size / 1024).toFixed(1)} KB`,
+          deletedAt: new Date().toISOString(),
+        });
+        await this.writeTrashManifest(manifest);
+      } catch (err) {
+        await fs.link(absTrash, absPath).catch(() => {});
+        await fs.unlink(absTrash).catch(() => {});
+        throw err;
+      }
+
       await this.rebuildIndex();
-      return { deletedId: entry.id, trashed: false };
-    }
-
-    const trashId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const trashFileName = `${trashId}-${sanitizeFilename(entry.fileName) || 'file'}`;
-    await fs.mkdir(this.getTrashDir(), { recursive: true });
-    const absTrash = path.join(this.getTrashDir(), trashFileName);
-    await fs.copyFile(absPath, absTrash);
-
-    const manifest = await this.readTrashManifest();
-    manifest.unshift({
-      trashId,
-      trashFileName,
-      originalId: entry.id,
-      itemType: 'file',
-      fileKind: entry.kind,
-      title: entry.fileName,
-      folder: entry.folder,
-      excerpt: `${entry.kind.toUpperCase()} 文件 · ${(entry.size / 1024).toFixed(1)} KB`,
-      deletedAt: new Date().toISOString(),
+      return { deletedId: cleanId, trashed: true, trashId };
     });
-    await this.writeTrashManifest(manifest);
-
-    this.markInternalWrite();
-    await fs.unlink(absPath);
-    await this.rebuildIndex();
-    return { deletedId: entry.id, trashed: true, trashId };
   }
 
   async createFolder(folderPath) {

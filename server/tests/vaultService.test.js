@@ -1518,3 +1518,513 @@ test('Round-7 P1-2: summary exposes rawFields so missing YAML pinned/status/issu
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-8 P0: rename, move, link rewrite, and trash never lose unindexed disk writes or overwrite target', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const alpha = await vaultService.createNote({
+      folder: 'R8',
+      title: 'Alpha',
+      content: '---\ntitle: Alpha\n---\n# Alpha\n\nBASE_ALPHA\n',
+    });
+    const ref = await vaultService.createNote({
+      folder: 'R8',
+      title: 'Ref',
+      content: '---\ntitle: Ref\n---\n# Ref\n\nSee [[Alpha]].\n',
+    });
+    const source = await vaultService.createNote({
+      folder: 'R8',
+      title: 'Source',
+      content: '---\ntitle: Source\n---\n# Source\n\nSRC_BODY\n',
+    });
+    const moveMe = await vaultService.createNote({
+      folder: 'R8',
+      title: 'MoveMe',
+      content: '---\ntitle: MoveMe\n---\n# MoveMe\n\nMOVE_BASE\n',
+    });
+    const trashMe = await vaultService.createNote({
+      folder: 'R8',
+      title: 'TrashMe',
+      content: '---\ntitle: TrashMe\n---\n# TrashMe\n\nTRASH_BASE\n',
+    });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+
+      // Case A: external edit on Alpha + Ref while index is stale, then rename Alpha -> Beta
+      await fs.appendFile(path.join(dir, 'R8', 'Alpha.md'), '\nEXTERNAL V2 ALPHA\n', 'utf8');
+      await fs.appendFile(path.join(dir, 'R8', 'Ref.md'), '\nEXTERNAL V2 REF\n', 'utf8');
+      const rRename = await fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: alpha.id, newTitle: 'Beta' }),
+      });
+      assert.equal(rRename.status, 200);
+      const betaDisk = await fs.readFile(path.join(dir, 'R8', 'Beta.md'), 'utf8');
+      const refDisk = await fs.readFile(path.join(dir, 'R8', 'Ref.md'), 'utf8');
+      assert.match(betaDisk, /EXTERNAL V2 ALPHA/, 'Renamed Beta.md must preserve external edit on Alpha');
+      assert.match(refDisk, /EXTERNAL V2 REF/, 'Ref.md must preserve external edit after wikilink rewrite');
+      assert.match(refDisk, /\[\[Beta\]\]/, 'Ref.md wikilink must be rewritten to [[Beta]]');
+
+      // Case B: external unindexed Target.md exists before renaming Source -> Target -> must return 409!
+      const absTarget = path.join(dir, 'R8', 'Target.md');
+      await fs.writeFile(absTarget, '---\ntitle: Target\n---\nEXTERNAL NEW\n', 'utf8');
+      const rCollide = await fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: source.id, newTitle: 'Target' }),
+      });
+      assert.equal(rCollide.status, 409, 'Renaming onto unindexed existing file must return 409');
+      assert.match(await fs.readFile(absTarget, 'utf8'), /EXTERNAL NEW/, 'Target.md must NOT be overwritten');
+      assert.match(await fs.readFile(path.join(dir, 'R8', 'Source.md'), 'utf8'), /SRC_BODY/, 'Source.md must remain intact');
+
+      // Case C: move-only (newFolder) after external write
+      await fs.appendFile(path.join(dir, 'R8', 'MoveMe.md'), '\nEXTERNAL V2 MOVE\n', 'utf8');
+      const rMove = await fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: moveMe.id, newFolder: 'R8_MOVED' }),
+      });
+      assert.equal(rMove.status, 200);
+      assert.match(await fs.readFile(path.join(dir, 'R8_MOVED', 'MoveMe.md'), 'utf8'), /EXTERNAL V2 MOVE/, 'Moved file must preserve external edit');
+
+      // Case D: soft-delete then restore after external write
+      await fs.appendFile(path.join(dir, 'R8', 'TrashMe.md'), '\nEXTERNAL V2 TRASH\n', 'utf8');
+      const rDel = await fetch(`${base}/api/notes?id=${encodeURIComponent(trashMe.id)}`, { method: 'DELETE' });
+      assert.equal(rDel.status, 200);
+      const delBody = await rDel.json();
+      const trashList = await vaultService.listTrash();
+      const trashEntry = trashList.find((t) => t.trashId === delBody.trashId);
+      assert.ok(trashEntry);
+      assert.match(
+        await fs.readFile(path.join(dir, '.trash', trashEntry.trashFileName), 'utf8'),
+        /EXTERNAL V2 TRASH/,
+        'Trash copy must preserve external edit byte-for-byte'
+      );
+      const rRest = await fetch(`${base}/api/trash/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashId: delBody.trashId }),
+      });
+      assert.equal(rRest.status, 200);
+      assert.match(await fs.readFile(path.join(dir, 'R8', 'TrashMe.md'), 'utf8'), /EXTERNAL V2 TRASH/, 'Restored file must preserve external edit');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P1 (sec 4): restore baseline preserves empty user dirs and nested _templates indexing', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  try {
+    const srcVault = new VaultService(srcDir, { dataDir: srcData });
+    await srcVault.createNote({ folder: 'SRC', title: 'Incoming', content: '---\ntitle: Incoming\n---\nINCOMING\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    // 4A: Only empty nested user directories
+    {
+      const dstDir = await makeTempDir();
+      const dstData = await makeTempDir();
+      try {
+        await fs.mkdir(path.join(dstDir, '空目录', '二级'), { recursive: true });
+        const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+        const origRb = vaultService.rebuildIndex.bind(vaultService);
+        let failOnce = true;
+        vaultService.rebuildIndex = async () => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated rebuild fail');
+          }
+          return origRb();
+        };
+        const s = await new Promise((r) => { const x = app.listen(0, '127.0.0.1', () => r(x)); });
+        try {
+          const f = new FormData();
+          f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          f.append('replaceAll', 'true');
+          const res = await fetch(`http://127.0.0.1:${s.address().port}/api/backup/restore`, { method: 'POST', body: f });
+          const body = await res.json();
+          assert.equal(res.status, 500);
+          assert.equal(body.rolledBack, true);
+          const dirOk = await fs.access(path.join(dstDir, '空目录', '二级')).then(() => true, () => false);
+          assert.equal(dirOk, true, 'Empty user directory 空目录/二级 must be preserved after rollback');
+        } finally {
+          vaultService.rebuildIndex = origRb;
+          await new Promise((r) => s.close(r));
+        }
+      } finally {
+        await fs.rm(dstDir, { recursive: true, force: true });
+        await fs.rm(dstData, { recursive: true, force: true });
+      }
+    }
+
+    // 4B: Nested 项目/_templates/Test.md must NOT trigger false 503 restore_failed_lock
+    {
+      const dstDir = await makeTempDir();
+      const dstData = await makeTempDir();
+      try {
+        await fs.mkdir(path.join(dstDir, '项目', '_templates'), { recursive: true });
+        await fs.writeFile(path.join(dstDir, '项目', '_templates', 'Test.md'), '---\ntitle: Test\n---\nNESTED_TPL\n', 'utf8');
+        await fs.mkdir(path.join(dstDir, '_templates'), { recursive: true });
+        await fs.writeFile(path.join(dstDir, '_templates', 'RootTpl.md'), '---\ntitle: RootTpl\n---\nROOT_TPL\n', 'utf8');
+        const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+        assert.equal(vaultService.notes.size, 1, 'Nested 项目/_templates/Test.md counts as 1 indexed note');
+        const origRb = vaultService.rebuildIndex.bind(vaultService);
+        let failOnce = true;
+        vaultService.rebuildIndex = async () => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated rebuild fail');
+          }
+          return origRb();
+        };
+        const s = await new Promise((r) => { const x = app.listen(0, '127.0.0.1', () => r(x)); });
+        try {
+          const f = new FormData();
+          f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          f.append('replaceAll', 'true');
+          const res = await fetch(`http://127.0.0.1:${s.address().port}/api/backup/restore`, { method: 'POST', body: f });
+          const body = await res.json();
+          assert.equal(res.status, 500, `Expected 500 restore_rolled_back, got ${res.status}: ${body.error}`);
+          assert.equal(body.rolledBack, true);
+          assert.equal(vaultService.restoreFailedLock, false, 'Must NOT falsely lock vault on nested _templates');
+          assert.equal(vaultService.notes.size, 1);
+          assert.ok(vaultService.getNote('项目/_templates/Test.md'));
+        } finally {
+          vaultService.rebuildIndex = origRb;
+          await new Promise((r) => s.close(r));
+        }
+      } finally {
+        await fs.rm(dstDir, { recursive: true, force: true });
+        await fs.rm(dstData, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P1 (sec 5.1): reused path with new document rejects stale PATCH via docToken', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const projA = await vaultService.createNote({
+      folder: '01-Projects-当前项目',
+      title: 'A',
+      content: '---\ntitle: A\ntype: project\n---\n# A\n\nOLD_PROJECT\n',
+    });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const ovBefore = await (await fetch(`${base}/api/vault/overview`)).json();
+      const staleSummary = ovBefore.notes.find((n) => n.id === projA.id);
+      assert.ok(staleSummary.docToken, 'NoteSummary must expose docToken');
+
+      // Rename A -> B, then create brand-new note at A.md (also missing status)
+      const rRen = await fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: projA.id, newTitle: 'B' }),
+      });
+      assert.equal(rRen.status, 200);
+      await vaultService.createNote({
+        folder: '01-Projects-当前项目',
+        title: 'A',
+        content: '---\ntitle: A\ntype: note\n---\n# A\n\nBRAND_NEW_DOC\n',
+      });
+
+      const rStale = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: projA.id,
+          patch: { status: 'evergreen' },
+          expectedFields: { status: staleSummary.rawFields.status },
+          expectedDocToken: staleSummary.docToken,
+        }),
+      });
+      assert.equal(rStale.status, 409, 'Stale PATCH targeting reused path must return 409');
+      const newADisk = await fs.readFile(path.join(dir, '01-Projects-当前项目', 'A.md'), 'utf8');
+      assert.doesNotMatch(newADisk, /status:\s*evergreen/, 'New document at A.md must NOT be modified');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P1 (sec 5.2): filenames containing double dots round-trip through full backup', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  try {
+    const srcVault = new VaultService(srcDir, { dataDir: srcData });
+    await srcVault.createNote({
+      folder: 'R8DD',
+      title: '任务..终版',
+      content: '---\ntitle: 任务..终版\n---\n# 任务..终版\n\nDOTDOT_OK\n',
+    });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+    const s = await new Promise((r) => { const x = app.listen(0, '127.0.0.1', () => r(x)); });
+    try {
+      const f = new FormData();
+      f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      const res = await fetch(`http://127.0.0.1:${s.address().port}/api/backup/restore`, { method: 'POST', body: f });
+      const body = await res.json();
+      assert.equal(res.status, 200, `Double-dot filename restore must succeed, got ${res.status}: ${body.error}`);
+      assert.ok(vaultService.getNote('R8DD/任务..终版.md'));
+      assert.match(await fs.readFile(path.join(dstDir, 'R8DD', '任务..终版.md'), 'utf8'), /DOTDOT_OK/);
+    } finally {
+      await new Promise((r) => s.close(r));
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P2 (sec 5.3): metadata PATCH preserves YAML comments, date literals, and CRLF', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const raw =
+      '---\r\n' +
+      '# 独立注释\r\n' +
+      'title: 测试\r\n' +
+      'due: 2026-12-31 # 行尾注释\r\n' +
+      '---\r\n' +
+      '# 测试\r\n\r\n正文第一行\r\n';
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const note = await vaultService.createNote({ folder: 'R8YAML', title: '测试', content: raw });
+    const s = await new Promise((r) => { const x = app.listen(0, '127.0.0.1', () => r(x)); });
+    try {
+      const res = await fetch(`http://127.0.0.1:${s.address().port}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: note.id,
+          patch: { pinned: true },
+          expectedFields: { pinned: '__MISSING__' },
+        }),
+      });
+      assert.equal(res.status, 200);
+      const after = await fs.readFile(path.join(dir, 'R8YAML', '测试.md'), 'utf8');
+      assert.match(after, /# 独立注释/, 'Standalone YAML comment must be preserved');
+      assert.match(after, /due: 2026-12-31 # 行尾注释/, 'Date literal and inline comment must be preserved');
+      assert.match(after, /pinned: true/);
+      assert.equal(after.includes('\r\n'), true, 'CRLF must be preserved');
+      assert.doesNotMatch(after.replace(/\r\n/g, ''), /\n/, 'No stray bare LF should be mixed into a CRLF file');
+    } finally {
+      await new Promise((r) => s.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P0 extra: mid-rename referrer failure rolls back safely without clobbering concurrent edits', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  let modifyRef1 = false;
+  try {
+    const { vaultService } = await createApp({
+      vaultDir: dir,
+      dataDir,
+      clientDistDir: null,
+      enableWatcher: false,
+      __testHooks: {
+        beforeRefWrite: async ({ index, refId }) => {
+          if (index === 1) {
+            if (modifyRef1) {
+              await fs.appendFile(path.join(dir, 'R8RB', 'Ref1.md'), '\nCONCURRENT_EXT\n', 'utf8');
+            }
+            throw new Error(`simulated failure writing ${refId}`);
+          }
+        },
+      },
+    });
+    const a = await vaultService.createNote({ folder: 'R8RB', title: 'Alpha', content: '---\ntitle: Alpha\n---\nV1\n' });
+    await vaultService.updateNote(a.id, { body: 'V2\n', expectedHash: a.rawHash });
+    await vaultService.createNote({ folder: 'R8RB', title: 'Ref1', content: '---\ntitle: Ref1\n---\n[[Alpha]]\n' });
+    await vaultService.createNote({ folder: 'R8RB', title: 'Ref2', content: '---\ntitle: Ref2\n---\n[[Alpha]]\n' });
+
+    await assert.rejects(() => vaultService.renameOrMoveNote(a.id, { newTitle: 'Beta' }), /simulated failure/);
+    assert.equal(await fs.access(path.join(dir, 'R8RB', 'Alpha.md')).then(() => true, () => false), true);
+    assert.equal(await fs.access(path.join(dir, 'R8RB', 'Beta.md')).then(() => false, () => true), true);
+    assert.match(await fs.readFile(path.join(dir, 'R8RB', 'Ref1.md'), 'utf8'), /\[\[Alpha\]\]/);
+    assert.match(await fs.readFile(path.join(dir, 'R8RB', 'Ref2.md'), 'utf8'), /\[\[Alpha\]\]/);
+    assert.equal((await vaultService.listNoteHistory(a.id)).length, 1);
+
+    modifyRef1 = true;
+    await assert.rejects(() => vaultService.renameOrMoveNote(a.id, { newTitle: 'Beta' }), /已保留外部内容/);
+    assert.match(await fs.readFile(path.join(dir, 'R8RB', 'Ref1.md'), 'utf8'), /CONCURRENT_EXT/);
+    assert.equal(await fs.access(path.join(dir, 'R8RB', 'Alpha.md')).then(() => true, () => false), true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P0 extra: case-only rename, trash collision auto-suffix, and file rename 409', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const n = await vaultService.createNote({ folder: 'CASE', title: 'alpha', content: '---\ntitle: alpha\n---\nC1\n' });
+      await vaultService.updateNote(n.id, { body: 'C2\n', expectedHash: n.rawHash });
+      const renamed = await vaultService.renameOrMoveNote(n.id, { newTitle: 'Alpha' });
+      assert.equal(renamed.note.id, 'CASE/Alpha.md');
+      assert.deepEqual(await fs.readdir(path.join(dir, 'CASE')), ['Alpha.md']);
+      assert.equal((await vaultService.listNoteHistory('CASE/Alpha.md')).length, 1);
+
+      const doc = await vaultService.createNote({ folder: 'TR', title: 'Doc', content: '---\ntitle: Doc\n---\nTRASH_ORIG\n' });
+      const del = await vaultService.deleteNote(doc.id);
+      await fs.writeFile(path.join(dir, 'TR', 'Doc.md'), '---\ntitle: Doc\n---\nOCCUPIED\n', 'utf8');
+      const restored = await vaultService.restoreFromTrash(del.trashId);
+      assert.equal(restored.id, 'TR/Doc-恢复.md');
+      assert.match(await fs.readFile(path.join(dir, 'TR', 'Doc.md'), 'utf8'), /OCCUPIED/);
+      assert.match(await fs.readFile(path.join(dir, 'TR', 'Doc-恢复.md'), 'utf8'), /TRASH_ORIG/);
+
+      const f1 = await vaultService.createTextFile({ folder: 'TR', fileName: 'a.txt', content: 'FILE_A' });
+      await fs.writeFile(path.join(dir, 'TR', 'b.txt'), 'FILE_B', 'utf8');
+      const rCol = await fetch(`${base}/api/files/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: f1.id, newName: 'b.txt' }),
+      });
+      assert.equal(rCol.status, 409);
+      assert.equal(await fs.readFile(path.join(dir, 'TR', 'b.txt'), 'utf8'), 'FILE_B');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P0 extra: real chokidar watcher preserves external writes 50ms before HTTP rename', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: true });
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const n = await vaultService.createNote({ folder: 'W', title: 'Live', content: '---\ntitle: Live\n---\nINIT\n' });
+    await vaultService.createNote({ folder: 'W', title: 'LiveRef', content: '---\ntitle: LiveRef\n---\n[[Live]]\n' });
+    await new Promise((r) => setTimeout(r, 1100));
+    await fs.appendFile(path.join(dir, 'W', 'Live.md'), '\nWATCHER_EXT_LIVE\n', 'utf8');
+    await fs.appendFile(path.join(dir, 'W', 'LiveRef.md'), '\nWATCHER_EXT_REF\n', 'utf8');
+    await new Promise((r) => setTimeout(r, 50));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/notes/rename`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: n.id, newTitle: 'LiveRenamed' }),
+    });
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.match(await fs.readFile(path.join(dir, 'W', 'LiveRenamed.md'), 'utf8'), /WATCHER_EXT_LIVE/);
+    assert.match(await fs.readFile(path.join(dir, 'W', 'LiveRef.md'), 'utf8'), /WATCHER_EXT_REF/);
+    assert.match(await fs.readFile(path.join(dir, 'W', 'LiveRef.md'), 'utf8'), /\[\[LiveRenamed\]\]/);
+  } finally {
+    await vaultService.stopWatcher();
+    await new Promise((r) => server.close(r));
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-8 P1 extra: docToken survives restart to block reused path PATCH, and raw ZIP traversal stays rejected', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const { extractZipBufferCrossPlatform } = await import('../zipExtractor.js');
+  const buildRawZip = (entryName) => {
+    const name = Buffer.from(entryName, 'utf8');
+    const data = Buffer.from('EVIL', 'utf8');
+    const lfh = Buffer.alloc(30 + name.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt32LE(data.length, 18);
+    lfh.writeUInt32LE(data.length, 22);
+    lfh.writeUInt16LE(name.length, 26);
+    name.copy(lfh, 30);
+    const cd = Buffer.alloc(46 + name.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt32LE(data.length, 20);
+    cd.writeUInt32LE(data.length, 24);
+    cd.writeUInt16LE(name.length, 28);
+    name.copy(cd, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cd.length, 12);
+    eocd.writeUInt32LE(lfh.length + data.length, 16);
+    return Buffer.concat([lfh, data, cd, eocd]);
+  };
+  try {
+    const v1 = new VaultService(dir, { dataDir });
+    await v1.rebuildIndex();
+    const projA = await v1.createNote({
+      folder: '01-Projects-当前项目',
+      title: 'A',
+      content: '---\ntitle: A\ntype: project\n---\nOLD_A\n',
+    });
+    const oldToken = projA.docToken;
+    await v1.renameOrMoveNote(projA.id, { newTitle: 'B' });
+    await v1.createNote({
+      folder: '01-Projects-当前项目',
+      title: 'A',
+      content: '---\ntitle: A\ntype: note\n---\nNEW_A\n',
+    });
+
+    // Simulate full server restart with fresh VaultService instance
+    const { app } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: projA.id,
+          patch: { status: 'evergreen' },
+          expectedFields: { status: '__MISSING__' },
+          expectedDocToken: oldToken,
+        }),
+      });
+      assert.equal(res.status, 409, 'Pre-restart docToken must still reject reused path after restart');
+      const outDir = await makeTempDir();
+      try {
+        await assert.rejects(() => extractZipBufferCrossPlatform(buildRawZip('../evil.md'), outDir), /zip_corrupt|非法路径/);
+        await assert.rejects(() => extractZipBufferCrossPlatform(buildRawZip('dir/../../evil.md'), outDir), /zip_corrupt|非法路径/);
+      } finally {
+        await fs.rm(outDir, { recursive: true, force: true });
+      }
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

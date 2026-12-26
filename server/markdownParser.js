@@ -266,6 +266,158 @@ export function serializeNoteDocument(frontmatter, body) {
   return matter.stringify(body ?? '', cleanFm);
 }
 
+const YAML_RESERVED_RE = /^(?:true|false|null|yes|no|on|off|~)$/i;
+
+function formatYamlScalar(val) {
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val);
+  const s = String(val);
+  if (s === '') return '""';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (YAML_RESERVED_RE.test(s)) return JSON.stringify(s);
+  if (/^[a-zA-Z0-9._\-\u4e00-\u9fff/]+$/.test(s)) return s;
+  return JSON.stringify(s);
+}
+
+function splitInlineYamlComment(valueText) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < valueText.length; i += 1) {
+    const ch = valueText[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle && valueText[i - 1] !== '\\') {
+      inDouble = !inDouble;
+    } else if (ch === '#' && !inSingle && !inDouble && i > 0 && /\s/.test(valueText[i - 1])) {
+      // Include whitespace immediately before `#` so original alignment/comment stays verbatim
+      let start = i;
+      while (start > 0 && /[ \t]/.test(valueText[start - 1])) start -= 1;
+      return { value: valueText.slice(0, start), comment: valueText.slice(start) };
+    }
+  }
+  return { value: valueText, comment: '' };
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Surgically patch top-level YAML frontmatter keys while preserving comments,
+ * bare date literals (e.g. `due: 2026-12-31`), untouched keys, and CRLF/LF line endings.
+ * Falls back to full serializeNoteDocument only when encountering complex nested objects or block scalars.
+ */
+export function patchFrontmatterText(rawContent, patchEntries = {}) {
+  const entries = Object.entries(patchEntries).filter(([, v]) => v !== undefined);
+  const raw = String(rawContent ?? '');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+
+  // Match non-empty frontmatter or empty frontmatter strictly preserving original delimiter EOL
+  const nonEmptyMatch = raw.match(/^(---(\r?\n))([\s\S]*?)(\r?\n)(---(\r?\n|$))/);
+  const emptyMatch = !nonEmptyMatch ? raw.match(/^(---(\r?\n))(---(\r?\n|$))/) : null;
+
+  if (!nonEmptyMatch && !emptyMatch) {
+    const parsed = matter(raw);
+    const nextFm = { ...(parsed.data || {}) };
+    for (const [k, v] of entries) {
+      if (v === null) delete nextFm[k];
+      else nextFm[k] = v;
+    }
+    const serialized = serializeNoteDocument(nextFm, parsed.content);
+    return eol === '\r\n' ? serialized.replace(/\r?\n/g, '\r\n') : serialized;
+  }
+
+  const headerOpen = nonEmptyMatch ? nonEmptyMatch[1] : emptyMatch[1];
+  const headerEol = nonEmptyMatch ? nonEmptyMatch[2] : emptyMatch[2];
+  const fmText = nonEmptyMatch ? nonEmptyMatch[3] : '';
+  const closingPrefix = nonEmptyMatch ? nonEmptyMatch[4] : '';
+  const closingFence = nonEmptyMatch ? nonEmptyMatch[5] : emptyMatch[3];
+  const matchLen = (nonEmptyMatch || emptyMatch)[0].length;
+  const restBody = raw.slice(matchLen);
+
+  // Check if any patched value requires complex YAML serialization
+  const needsFallback = entries.some(
+    ([, v]) =>
+      v !== null &&
+      typeof v === 'object' &&
+      !(Array.isArray(v) && v.every((item) => item === null || ['string', 'number', 'boolean'].includes(typeof item)))
+  );
+
+  if (needsFallback) {
+    const parsed = matter(raw);
+    const nextFm = { ...(parsed.data || {}) };
+    for (const [k, v] of entries) {
+      if (v === null) delete nextFm[k];
+      else nextFm[k] = v;
+    }
+    const serialized = serializeNoteDocument(nextFm, parsed.content);
+    return headerEol === '\r\n' ? serialized.replace(/\r?\n/g, '\r\n') : serialized;
+  }
+
+  const lines = fmText ? fmText.split(/\r?\n/) : [];
+
+  for (const [key, val] of entries) {
+    const keyRe = new RegExp(`^${escapeRegExp(key)}:(?:[ \\t]+(.*)|[ \\t]*)$`);
+    let foundIdx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (keyRe.test(lines[i])) {
+        foundIdx = i;
+        break;
+      }
+    }
+
+    if (foundIdx !== -1) {
+      const m = lines[foundIdx].match(keyRe);
+      const existingValPart = m[1] || '';
+      const trimmedVal = existingValPart.trim();
+      // If existing value is a block scalar (| or >), fall back safely
+      if (/^[|>][+-]?\d*$/.test(trimmedVal)) {
+        const parsed = matter(raw);
+        const nextFm = { ...(parsed.data || {}) };
+        for (const [k, v] of entries) {
+          if (v === null) delete nextFm[k];
+          else nextFm[k] = v;
+        }
+        const serialized = serializeNoteDocument(nextFm, parsed.content);
+        return headerEol === '\r\n' ? serialized.replace(/\r?\n/g, '\r\n') : serialized;
+      }
+      // Count indented continuation lines belonging to this key (e.g. YAML block arrays)
+      let contEnd = foundIdx + 1;
+      while (contEnd < lines.length && /^[ \t]+\S/.test(lines[contEnd])) {
+        contEnd += 1;
+      }
+      const { comment } = splitInlineYamlComment(existingValPart);
+      if (val === null) {
+        lines.splice(foundIdx, contEnd - foundIdx);
+      } else if (Array.isArray(val)) {
+        if (val.length === 0) {
+          lines.splice(foundIdx, contEnd - foundIdx, `${key}: []${comment}`);
+        } else {
+          const replacement = [`${key}:${comment}`, ...val.map((item) => `  - ${formatYamlScalar(item)}`)];
+          lines.splice(foundIdx, contEnd - foundIdx, ...replacement);
+        }
+      } else {
+        lines.splice(foundIdx, contEnd - foundIdx, `${key}: ${formatYamlScalar(val)}${comment}`);
+      }
+    } else if (val !== null) {
+      if (Array.isArray(val)) {
+        if (val.length === 0) {
+          lines.push(`${key}: []`);
+        } else {
+          lines.push(`${key}:`, ...val.map((item) => `  - ${formatYamlScalar(item)}`));
+        }
+      } else {
+        lines.push(`${key}: ${formatYamlScalar(val)}`);
+      }
+    }
+  }
+
+  if (lines.length === 0) {
+    return `---${headerEol}---${closingFence.slice(3)}${restBody}`;
+  }
+  const nextFmBody = lines.join(headerEol);
+  return `${headerOpen}${nextFmBody}${closingPrefix || headerEol}${closingFence}${restBody}`;
+}
+
 /**
  * Tokenize Chinese and English query text into searchable terms.
  */

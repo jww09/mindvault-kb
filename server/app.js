@@ -17,7 +17,13 @@ import {
   createSettingsStore,
   toPortableSettings,
 } from './config.js';
-import { VaultService, sanitizeFilename, toPosix } from './vaultService.js';
+import {
+  VaultService,
+  hasParentTraversalSegment,
+  isIndexedNoteRelPath,
+  sanitizeFilename,
+  toPosix,
+} from './vaultService.js';
 import {
   callChatCompletion,
   chatWithVault,
@@ -338,13 +344,14 @@ export async function createApp(options = {}) {
   // Field-only metadata merge: updates stage/status/type/tags/pin WITHOUT overwriting external body edits
   app.patch('/api/notes/metadata', async (req, res, next) => {
     try {
-      const { id, patch, expectedHash, expectedFields } = req.body || {};
+      const { id, patch, expectedHash, expectedFields, expectedDocToken } = req.body || {};
       if (!id) return res.status(400).json({ error: '缺少笔记 ID' });
       const note = await res.locals.runWrite(() =>
         vaultService.patchNoteMetadata(id, {
           patch,
           expectedHash,
           expectedFields,
+          expectedDocToken,
         })
       );
       res.json(note);
@@ -363,26 +370,27 @@ export async function createApp(options = {}) {
     }
   });
 
-  // Rename or move note (auto-updates wikilinks!)
+  // Rename or move note (auto-updates wikilinks from LIVE disk!)
   app.post('/api/notes/rename', runWriteRoute(async (req, res) => {
-    const { id, newTitle, newFolder } = req.body || {};
+    const { id, newTitle, newFolder, expectedHash } = req.body || {};
     if (!id) {
       if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少笔记 ID' });
       return;
     }
-    const result = await vaultService.renameOrMoveNote(id, { newTitle, newFolder });
+    const result = await vaultService.renameOrMoveNote(id, { newTitle, newFolder, expectedHash });
     if (!res.headersSent && !res.destroyed) res.json(result);
   }));
 
-  // Delete note (moves to .trash by default; pass ?permanent=true to delete permanently)
+  // Delete note (moves actual disk file to .trash by default; pass ?permanent=true to delete permanently)
   app.delete('/api/notes', runWriteRoute(async (req, res) => {
     const id = String(req.query.id || req.body?.id || '');
     const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
+    const expectedHash = req.body?.expectedHash || (req.query.expectedHash ? String(req.query.expectedHash) : undefined);
     if (!id) {
       if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少笔记 ID' });
       return;
     }
-    const result = await vaultService.deleteNote(id, { permanent });
+    const result = await vaultService.deleteNote(id, { permanent, expectedHash });
     if (!res.headersSent && !res.destroyed) res.json(result);
   }));
 
@@ -995,6 +1003,17 @@ export async function createApp(options = {}) {
     return { exists: true, files, dirs };
   }
 
+  const DEFAULT_STRUCT_DIRS = new Set(['_assets', '_templates']);
+  const filterUserDirs = (dirSet) => new Set(Array.from(dirSet).filter((d) => !DEFAULT_STRUCT_DIRS.has(d)));
+
+  function setsEqual(a, b) {
+    if (a.size !== b.size) return false;
+    for (const item of a) {
+      if (!b.has(item)) return false;
+    }
+    return true;
+  }
+
   async function captureRestoreBaseline() {
     const vaultSnap = await captureDirStateForBackup(vaultDir, new Set(['node_modules']));
     const historyDir = path.join(dataDir, 'history');
@@ -1007,24 +1026,28 @@ export async function createApp(options = {}) {
       const buf = await fs.readFile(settingsPath);
       settingsSha256 = crypto.createHash('sha256').update(buf).digest('hex');
     }
-    // Count indexed notes expected for this baseline (matches VaultService.rebuildIndex rules)
-    let baselineIndexedNoteCount = 0;
+    // Use the exact shared indexing rule from VaultService (skips ONLY root `_templates/`, preserves nested `项目/_templates/`!)
+    const indexedNotePaths = new Set();
     for (const rel of vaultSnap.files.keys()) {
-      const parts = rel.split('/');
-      if (parts.some((p) => p.startsWith('.') && p !== '.gitkeep')) continue;
-      if (parts.some((p) => p === '_assets' || p === '.trash' || p === '.git' || p === 'node_modules' || p === '_templates')) continue;
-      if (rel.toLowerCase().endsWith('.md')) baselineIndexedNoteCount += 1;
+      if (isIndexedNoteRelPath(rel)) indexedNotePaths.add(rel);
     }
+    const userVaultDirs = filterUserDirs(vaultSnap.dirs);
     return {
       vaultFiles: vaultSnap.files,
       vaultDirs: vaultSnap.dirs,
+      userVaultDirs,
       historyFiles: historySnap.files,
       historyDirs: historySnap.dirs,
       hadHistoryDir: historySnap.exists,
       hadSettings,
       settingsSha256,
-      baselineIndexedNoteCount,
-      hasAnyContent: vaultSnap.files.size > 0 || historySnap.files.size > 0 || hadSettings,
+      indexedNotePaths,
+      hasAnyContent:
+        vaultSnap.files.size > 0 ||
+        userVaultDirs.size > 0 ||
+        historySnap.files.size > 0 ||
+        historySnap.dirs.size > 0 ||
+        hadSettings,
     };
   }
 
@@ -1042,8 +1065,14 @@ export async function createApp(options = {}) {
     if (!fileMapsEqual(baseline.vaultFiles, after.vaultFiles)) {
       mismatches.push(`vault 文件不一致（期望 ${baseline.vaultFiles.size}，实际 ${after.vaultFiles.size}）`);
     }
+    if (!setsEqual(baseline.userVaultDirs, after.userVaultDirs)) {
+      mismatches.push(`vault 用户目录集合不一致（期望 ${baseline.userVaultDirs.size}，实际 ${after.userVaultDirs.size}）`);
+    }
     if (!fileMapsEqual(baseline.historyFiles, after.historyFiles)) {
       mismatches.push(`history 文件不一致（期望 ${baseline.historyFiles.size}，实际 ${after.historyFiles.size}）`);
+    }
+    if (!setsEqual(baseline.historyDirs, after.historyDirs)) {
+      mismatches.push(`history 目录集合不一致（期望 ${baseline.historyDirs.size}，实际 ${after.historyDirs.size}）`);
     }
     if (baseline.hadHistoryDir !== after.hadHistoryDir) {
       mismatches.push(`history 目录存在性不一致（期望 ${baseline.hadHistoryDir}，实际 ${after.hadHistoryDir}）`);
@@ -1051,8 +1080,9 @@ export async function createApp(options = {}) {
     if (baseline.hadSettings !== after.hadSettings || baseline.settingsSha256 !== after.settingsSha256) {
       mismatches.push('settings.json 状态或内容不一致');
     }
-    if (vaultService.notes.size !== baseline.baselineIndexedNoteCount) {
-      mismatches.push(`内存索引笔记数不一致（期望 ${baseline.baselineIndexedNoteCount}，实际 ${vaultService.notes.size}）`);
+    const liveNotePaths = new Set(vaultService.notes.keys());
+    if (!setsEqual(baseline.indexedNotePaths, liveNotePaths)) {
+      mismatches.push(`内存索引笔记路径集合不一致（期望 ${baseline.indexedNotePaths.size}，实际 ${liveNotePaths.size}）`);
     }
     return { ok: mismatches.length === 0, mismatches };
   }
@@ -1111,7 +1141,7 @@ export async function createApp(options = {}) {
 
     for (const [zipRel, expectedSha] of Object.entries(fileHashes)) {
       const normalized = toPosix(zipRel);
-      if (normalized.includes('..') || path.isAbsolute(normalized)) {
+      if (normalized.includes('\0') || hasParentTraversalSegment(normalized) || /^[a-zA-Z]:/.test(normalized) || path.isAbsolute(normalized)) {
         throw makeInputError(`备份包包含非法路径: ${zipRel}`);
       }
       const absExtracted = path.resolve(extractDir, normalized);
@@ -1427,6 +1457,7 @@ export async function createApp(options = {}) {
         }
         await testHooks?.onRestoreStage?.('after_settings_save');
 
+        vaultService.resetPathIdentities();
         await vaultService.rebuildIndex();
         await testHooks?.onRestoreStage?.('after_reindex');
         committed = true;
@@ -1443,6 +1474,10 @@ export async function createApp(options = {}) {
               if (existsSync(snapVault)) {
                 await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
               }
+              // Recreate ALL baseline directories (including empty user dirs like 空目录/二级!)
+              for (const relDir of Array.from(baseline.vaultDirs).sort((a, b) => a.length - b.length)) {
+                await fs.mkdir(path.join(vaultDir, relDir), { recursive: true });
+              }
             } else {
               // Non-replace rollback: only remove newly added files and restore pre-existing ones (never delete unrelated files!)
               for (const rel of plannedNewVaultRels) {
@@ -1451,7 +1486,7 @@ export async function createApp(options = {}) {
               if (existsSync(snapVault)) {
                 await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
               }
-              await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules']));
+              await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules', '_assets', '_templates']));
             }
 
             if (baseline.hadHistoryDir) {
@@ -1462,6 +1497,9 @@ export async function createApp(options = {}) {
                   await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
                 } else {
                   await fs.mkdir(targetHistDir, { recursive: true });
+                }
+                for (const relDir of Array.from(baseline.historyDirs).sort((a, b) => a.length - b.length)) {
+                  await fs.mkdir(path.join(targetHistDir, relDir), { recursive: true });
                 }
               } else {
                 for (const rel of plannedNewHistoryRels) {
@@ -1487,7 +1525,7 @@ export async function createApp(options = {}) {
             for (const rel of plannedNewVaultRels) {
               await fs.rm(path.join(vaultDir, rel), { force: true });
             }
-            await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules']));
+            await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules', '_assets', '_templates']));
             if (!baseline.hadHistoryDir) {
               await fs.rm(targetHistDir, { recursive: true, force: true });
             } else {
@@ -1686,6 +1724,10 @@ export async function createApp(options = {}) {
     res.status(status).json({
       error: err.message || '服务器处理失败',
       ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+      ...(err.conflict ? { conflict: true } : {}),
+      ...(err.deletedExternally ? { deletedExternally: true } : {}),
+      ...(err.diskHash ? { diskHash: err.diskHash } : {}),
+      ...(err.diskNote ? { diskNote: err.diskNote } : {}),
     });
   });
 

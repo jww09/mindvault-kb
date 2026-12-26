@@ -243,6 +243,7 @@ export const RenameMoveModal: React.FC<{
         id: note.id,
         newTitle: newTitle.trim(),
         newFolder,
+        expectedHash: note.rawHash,
       });
       onRenamed(res.note, res.updatedLinksCount);
       onClose();
