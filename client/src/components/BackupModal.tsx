@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Archive, CheckCircle2, Download, ShieldCheck, Upload, X } from 'lucide-react';
 import { api } from '../api';
 
@@ -70,9 +70,41 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [savingDraft, setSavingDraft] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  // P0-1: Cancellation token & live refs guarantee stale save callbacks NEVER trigger restore after cancel/close/uncheck/re-pick!
+  const taskTokenRef = useRef(0);
+  const busyRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const selectedFileRef = useRef<File | null>(selectedFile);
+  selectedFileRef.current = selectedFile;
+  const inspectResultRef = useRef<BackupInspectResult | null>(inspectResult);
+  inspectResultRef.current = inspectResult;
+  const overwriteRef = useRef(overwrite);
+  overwriteRef.current = overwrite;
+  const committedRef = useRef<CommittedState | null>(committedState);
+  committedRef.current = committedState;
+
+  const invalidatePendingAction = () => {
+    taskTokenRef.current += 1;
+    setSavingDraft(false);
+  };
+
+  useEffect(() => {
+    if (!open) {
+      taskTokenRef.current += 1;
+      busyRef.current = false;
+    }
+    return () => {
+      taskTokenRef.current += 1;
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const handleClose = () => {
+    invalidatePendingAction();
+    busyRef.current = false;
+    setBusy(false);
     setCommittedState(null);
     setSelectedFile(null);
     setInspectResult(null);
@@ -83,7 +115,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   };
 
   const handlePickFile = async (file: File) => {
-    if (committedState) return;
+    if (committedRef.current) return;
+    invalidatePendingAction();
+    const pickToken = taskTokenRef.current;
     setSelectedFile(file);
     setInspectResult(null);
     setInspectError(null);
@@ -92,26 +126,43 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     setBusy(true);
     try {
       const report = await api.inspectBackup(file);
+      if (taskTokenRef.current !== pickToken || !openRef.current) return;
       setInspectResult(report);
     } catch (err) {
+      if (taskTokenRef.current !== pickToken || !openRef.current) return;
       setInspectError(err instanceof Error ? err.message : '校验备份包失败');
     } finally {
-      setBusy(false);
+      if (taskTokenRef.current === pickToken) setBusy(false);
     }
   };
 
   const handleSaveThenRestore = async () => {
-    if (!onSaveBeforeRestore || savingDraft || busy || committedState) return;
+    if (!onSaveBeforeRestore || savingDraft || busyRef.current || committedRef.current) return;
+    const myToken = ++taskTokenRef.current;
+    const myFile = selectedFileRef.current;
+    const myInspect = inspectResultRef.current;
+    const myNeedsOverwrite = Boolean(myInspect?.targetNonEmpty || myInspect?.conflictsCount);
+    if (!myFile || !myInspect?.valid || (myNeedsOverwrite && !overwriteRef.current)) return;
+
     setSavingDraft(true);
     setInspectError(null);
     const saveRes = await onSaveBeforeRestore();
+
+    // P0-1: Re-verify cancellation token, modal open state, selected file, and overwrite confirmation AFTER save resolves!
+    if (taskTokenRef.current !== myToken || !openRef.current || committedRef.current) return;
+    if (selectedFileRef.current !== myFile) return;
+    if (myNeedsOverwrite && !overwriteRef.current) {
+      setSavingDraft(false);
+      return;
+    }
+
     setSavingDraft(false);
     if (!saveRes.ok) {
       setInspectError(`保存当前草稿失败，已阻止恢复：${saveRes.error || '未知错误'}`);
       return;
     }
     setDiscardDraftConfirmed(false);
-    await handleRestore(true);
+    await handleRestore(true, myToken);
   };
 
   const handleReload = async () => {
@@ -128,9 +179,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     }
   };
 
-  const handleRestore = async (skipDraftCheck = false) => {
-    if (!selectedFile || !inspectResult?.valid || busy || committedState || savingDraft) return;
-    if (hasSavingInFlight) {
+  const handleRestore = async (skipDraftCheck = false, expectedToken?: number) => {
+    if (expectedToken !== undefined && taskTokenRef.current !== expectedToken) return;
+    const curFile = selectedFileRef.current;
+    const curInspect = inspectResultRef.current;
+    const needsOverwrite = Boolean(curInspect?.targetNonEmpty || curInspect?.conflictsCount);
+    if (!openRef.current || !curFile || !curInspect?.valid || busyRef.current || committedRef.current) return;
+    if (needsOverwrite && !overwriteRef.current) return;
+    if (hasSavingInFlight && !skipDraftCheck) {
       setInspectError('当前仍有保存请求正在进行，请等待完成后再恢复');
       return;
     }
@@ -138,19 +194,22 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       setInspectError('请先选择「保存后继续」或勾选「放弃未保存草稿并继续」');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setInspectError(null);
     onBeforeRestore?.();
 
     let res;
     try {
-      res = await api.restoreBackup(selectedFile, overwrite);
+      res = await api.restoreBackup(curFile, overwriteRef.current);
     } catch (err) {
       onRestoreAborted?.();
+      busyRef.current = false;
       setInspectError(err instanceof Error ? err.message : '恢复失败，原库未变更');
       setBusy(false);
       return;
     }
+    busyRef.current = false;
 
     // Commit succeeded! Immediately lock UI so duplicate restore submission is IMPOSSIBLE, even if refresh fails!
     const summary =
@@ -426,12 +485,16 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   <input
                     type="checkbox"
                     checked={overwrite}
-                    onChange={(e) => setOverwrite(e.target.checked)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      if (!next) invalidatePendingAction();
+                      setOverwrite(next);
+                    }}
                     className="mt-0.5 accent-amber-600"
                   />
                   <span>
                     <strong>将完整替换当前库</strong>（当前已有 {inspectResult.targetSummary?.existingNotes ?? 0} 篇笔记、{inspectResult.targetSummary?.existingFiles ?? 0} 个附件、{inspectResult.targetSummary?.existingHistoryFiles ?? 0} 项历史记录
-                    {inspectResult.conflictsCount > 0 ? `，重名路径 ${inspectResult.conflictsCount} 个` : '，无重名路径但仍会替换整个库'}；执行前会自动保存原库快照到 <code>data/backup-before-restore-*</code>）。
+                    {inspectResult.conflictsCount > 0 ? `，重名路径 ${inspectResult.conflictsCount} 个` : '，无重名路径但仍会替换整个库'}；执行前会自动保存原库快照到 <code>data/backup-before-restore-*</code>，<strong>恢复期间请暂停外部编辑器和网盘同步工具</strong>）。
                   </span>
                 </label>
               )}
@@ -439,6 +502,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    invalidatePendingAction();
                     setSelectedFile(null);
                     setInspectResult(null);
                     setDiscardDraftConfirmed(false);

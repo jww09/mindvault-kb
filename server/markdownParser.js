@@ -388,18 +388,28 @@ export function patchFrontmatterText(rawContent, patchEntries = {}) {
   const lines = fmText ? fmText.split(/\r?\n/) : [];
 
   for (const [key, val] of entries) {
-    const keyRe = new RegExp(`^${escapeRegExp(key)}:(?:[ \\t]+(.*)|[ \\t]*)$`);
-    let foundIdx = -1;
+    // Match unquoted, double-quoted, or single-quoted top-level YAML keys semantically!
+    const ek = escapeRegExp(key);
+    const keyRe = new RegExp(`^((?:"${ek}"|'${ek}'|${ek})):(?:[ \\t]+(.*)|[ \\t]*)$`);
+    const matchIndices = [];
     for (let i = 0; i < lines.length; i += 1) {
       if (keyRe.test(lines[i])) {
-        foundIdx = i;
-        break;
+        matchIndices.push(i);
       }
     }
+    if (matchIndices.length > 1) {
+      const dupErr = new Error(`YAML 头部存在重复字段「${key}」（含引号等价键），为避免误改已保持原文`);
+      dupErr.status = 409;
+      dupErr.conflict = true;
+      dupErr.errorCode = 'yaml_duplicate_key';
+      throw dupErr;
+    }
+    const foundIdx = matchIndices.length === 1 ? matchIndices[0] : -1;
 
     if (foundIdx !== -1) {
       const m = lines[foundIdx].match(keyRe);
-      const existingValPart = m[1] || '';
+      const rawKeyToken = m[1]; // Preserve original quoting style (e.g. `"pinned"` or `'pinned'` or `pinned`)
+      const existingValPart = m[2] || '';
       const trimmedVal = existingValPart.trim();
       // If existing value is a block scalar (| or >), fall back safely
       if (/^[|>][+-]?\d*$/.test(trimmedVal)) {
@@ -422,13 +432,13 @@ export function patchFrontmatterText(rawContent, patchEntries = {}) {
         lines.splice(foundIdx, contEnd - foundIdx);
       } else if (Array.isArray(val)) {
         if (val.length === 0) {
-          lines.splice(foundIdx, contEnd - foundIdx, `${key}: []${comment}`);
+          lines.splice(foundIdx, contEnd - foundIdx, `${rawKeyToken}: []${comment}`);
         } else {
-          const replacement = [`${key}:${comment}`, ...val.map((item) => `  - ${formatYamlScalar(item)}`)];
+          const replacement = [`${rawKeyToken}:${comment}`, ...val.map((item) => `  - ${formatYamlScalar(item)}`)];
           lines.splice(foundIdx, contEnd - foundIdx, ...replacement);
         }
       } else {
-        lines.splice(foundIdx, contEnd - foundIdx, `${key}: ${formatYamlScalar(val)}${comment}`);
+        lines.splice(foundIdx, contEnd - foundIdx, `${rawKeyToken}: ${formatYamlScalar(val)}${comment}`);
       }
     } else if (val !== null) {
       if (Array.isArray(val)) {

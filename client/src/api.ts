@@ -18,6 +18,8 @@ export class ApiError extends Error {
   conflict?: boolean;
   deletedExternally?: boolean;
   diskHash?: string;
+  diskContent?: string;
+  diskFileToken?: string;
   diskNote?: NoteDetail;
   constructor(
     message: string,
@@ -27,6 +29,8 @@ export class ApiError extends Error {
       conflict?: boolean;
       deletedExternally?: boolean;
       diskHash?: string;
+      diskContent?: string;
+      diskFileToken?: string;
       diskNote?: NoteDetail;
     }
   ) {
@@ -36,6 +40,8 @@ export class ApiError extends Error {
     this.conflict = extra?.conflict;
     this.deletedExternally = extra?.deletedExternally;
     this.diskHash = extra?.diskHash;
+    this.diskContent = extra?.diskContent;
+    this.diskFileToken = extra?.diskFileToken;
     this.diskNote = extra?.diskNote;
   }
 }
@@ -65,6 +71,8 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
       conflict: data.conflict,
       deletedExternally: data.deletedExternally,
       diskHash: data.diskHash,
+      diskContent: data.diskContent,
+      diskFileToken: data.diskFileToken,
       diskNote: data.diskNote,
     });
   }
@@ -248,12 +256,14 @@ export const api = {
     }),
 
   readTextFile: (id: string) =>
-    requestJson<WorkFileItem & { content: string }>(`/api/files/text?id=${encodeURIComponent(id)}`),
+    requestJson<WorkFileItem & { content: string; rawHash?: string; fileToken?: string }>(
+      `/api/files/text?id=${encodeURIComponent(id)}`
+    ),
 
-  saveTextFile: (id: string, content: string) =>
-    requestJson<WorkFileItem & { content: string }>('/api/files/text', {
+  saveTextFile: (id: string, content: string, expectedHash?: string, expectedFileToken?: string) =>
+    requestJson<WorkFileItem & { content: string; rawHash?: string; fileToken?: string }>('/api/files/text', {
       method: 'PUT',
-      body: JSON.stringify({ id, content }),
+      body: JSON.stringify({ id, content, expectedHash, expectedFileToken }),
     }),
 
   getDocxHtml: (id: string) =>

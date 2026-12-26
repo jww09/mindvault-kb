@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { WorkFileItem, WorkFileKind } from '../types';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { formatFolderDisplayName } from '../spaces';
 
 export function formatFileSize(bytes: number): string {
@@ -75,9 +75,18 @@ export const WorkFileViewer: React.FC<{
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [docxHtml, setDocxHtml] = useState<string | null>(null);
+  const [conflictState, setConflictState] = useState<{
+    message: string;
+    deletedExternally?: boolean;
+    diskContent?: string;
+    diskHash?: string;
+    diskFileToken?: string;
+  } | null>(null);
 
   const isDirty = file.editable && textDraft !== savedText;
   const sessionInvalidatedRef = useRef(false);
+  const loadedHashRef = useRef<string>('');
+  const loadedTokenRef = useRef<string>('');
   const textDraftRef = useRef(textDraft);
   textDraftRef.current = textDraft;
   const fileRef = useRef(file);
@@ -112,9 +121,12 @@ export const WorkFileViewer: React.FC<{
   useEffect(() => {
     let active = true;
     setError(null);
+    setConflictState(null);
     setDocxHtml(null);
     setTextDraft('');
     setSavedText('');
+    loadedHashRef.current = '';
+    loadedTokenRef.current = '';
 
     if (file.editable) {
       setLoading(true);
@@ -122,6 +134,8 @@ export const WorkFileViewer: React.FC<{
         .readTextFile(file.id)
         .then((res) => {
           if (!active || sessionInvalidatedRef.current) return;
+          loadedHashRef.current = res.rawHash || '';
+          loadedTokenRef.current = res.fileToken || '';
           setTextDraft(res.content);
           setSavedText(res.content);
         })
@@ -157,11 +171,19 @@ export const WorkFileViewer: React.FC<{
     if (sessionInvalidatedRef.current) return { ok: false, error: '当前编辑会话已失效' };
     setSaving(true);
     try {
-      const updated = await api.saveTextFile(curFile.id, textDraftRef.current);
+      const updated = await api.saveTextFile(
+        curFile.id,
+        textDraftRef.current,
+        loadedHashRef.current || undefined,
+        loadedTokenRef.current || undefined
+      );
       // Late-returning save after restore started/committed must NEVER pollute the new session!
       if (sessionInvalidatedRef.current) {
         return { ok: false, error: '保存返回时编辑会话已失效' };
       }
+      loadedHashRef.current = updated.rawHash || loadedHashRef.current;
+      loadedTokenRef.current = updated.fileToken || loadedTokenRef.current;
+      setConflictState(null);
       setSavedText(updated.content);
       onFileUpdated(updated);
       onToast(`已保存 ${curFile.fileName}`);
@@ -169,6 +191,15 @@ export const WorkFileViewer: React.FC<{
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存失败';
       if (!sessionInvalidatedRef.current) {
+        if (err instanceof ApiError && (err.conflict || err.status === 409)) {
+          setConflictState({
+            message: msg,
+            deletedExternally: err.deletedExternally,
+            diskContent: err.diskContent,
+            diskHash: err.diskHash,
+            diskFileToken: err.diskFileToken,
+          });
+        }
         onToast(msg);
       }
       return { ok: false, error: msg };
@@ -339,6 +370,36 @@ export const WorkFileViewer: React.FC<{
           </div>
         ) : file.editable ? (
           <div className="h-full flex flex-col">
+            {conflictState && (
+              <div className="px-4 py-2.5 bg-rose-500/12 border-b border-rose-500/35 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <span className="font-medium">{conflictState.message}（已保留你的草稿）</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    className="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    复制我的草稿
+                  </button>
+                  {conflictState.diskContent !== undefined && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (conflictState.diskHash) loadedHashRef.current = conflictState.diskHash;
+                        if (conflictState.diskFileToken) loadedTokenRef.current = conflictState.diskFileToken;
+                        setTextDraft(conflictState.diskContent!);
+                        setSavedText(conflictState.diskContent!);
+                        setConflictState(null);
+                        onToast('已加载外部最新版本');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+                    >
+                      加载外部最新内容
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             <textarea
               value={textDraft}
               onChange={(e) => setTextDraft(e.target.value)}

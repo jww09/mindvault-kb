@@ -665,12 +665,16 @@ export async function createApp(options = {}) {
   });
 
   app.put('/api/files/text', runWriteRoute(async (req, res) => {
-    const { id, content } = req.body || {};
+    const { id, content, expectedHash, expectedFileToken } = req.body || {};
     if (!id) {
       if (!res.headersSent && !res.destroyed) res.status(400).json({ error: '缺少文件 ID' });
       return;
     }
-    const data = await vaultService.saveTextFile(id, content);
+    const data = await vaultService.saveTextFile(id, content, {
+      expectedHash,
+      expectedFileToken,
+      requireExpectedHash: true,
+    });
     if (!res.headersSent && !res.destroyed) res.json(data);
   }));
 
@@ -1432,6 +1436,26 @@ export async function createApp(options = {}) {
         await testHooks.afterRestoreSnapshot({ safetyBackupDir, emptyBaseline: !baseline.hasAnyContent });
       }
 
+      // P0-5: Re-verify disk state immediately BEFORE destructive replace/copy so post-snapshot external writes are NEVER lost!
+      const preSwapDrift = await verifyRestoreBaseline(baseline);
+      if (!preSwapDrift.ok) {
+        const driftErr = new Error(
+          `恢复前检测到外部变更（${preSwapDrift.mismatches.join('；')}），已中止替换以保护新写入内容` +
+            (safetyBackupDir ? `（原安全快照：${safetyBackupDir}）` : '')
+        );
+        driftErr.status = 409;
+        driftErr.conflict = true;
+        driftErr.errorCode = 'external_drift_detected';
+        throw driftErr;
+      }
+
+      // Record SHA-256 of extracted backup files so rollback can distinguish mid-restore EXTERNAL writes!
+      const extractedVaultHashMap = new Map();
+      for (const vf of extractedVaultFiles) {
+        const buf = await fs.readFile(vf.abs);
+        extractedVaultHashMap.set(vf.rel, crypto.createHash('sha256').update(buf).digest('hex'));
+      }
+
       // Apply restore with verifiable rollback on ANY mid-operation failure (even on empty targets!)
       vaultService.markInternalWrite();
       try {
@@ -1466,7 +1490,24 @@ export async function createApp(options = {}) {
         await testHooks?.onRestoreStage?.('after_reindex');
         committed = true;
       } catch (applyErr) {
+        const rescuedExternalPaths = [];
         try {
+          // P0-5: Before wiping vaultDir during rollback, rescue ANY file written externally mid-restore!
+          const curDuringRb = await captureDirStateForBackup(vaultDir, new Set(['node_modules']));
+          for (const [rel, sha] of curDuringRb.files.entries()) {
+            const matchesBase = baseline.vaultFiles.get(rel) === sha;
+            const matchesExtracted = extractedVaultHashMap.get(rel) === sha;
+            if (!matchesBase && !matchesExtracted) {
+              if (!safetyBackupDir) {
+                safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
+              }
+              const rescueAbs = path.join(safetyBackupDir, 'external-changes', rel);
+              await fs.mkdir(path.dirname(rescueAbs), { recursive: true });
+              await fs.copyFile(path.join(vaultDir, rel), rescueAbs);
+              rescuedExternalPaths.push(rel);
+            }
+          }
+
           if (safetyBackupDir && existsSync(safetyBackupDir)) {
             const snapVault = path.join(safetyBackupDir, 'vault');
             if (replaceAll) {
@@ -1548,6 +1589,15 @@ export async function createApp(options = {}) {
           if (!verified.ok) {
             throw new Error(`回滚后状态核对不一致：${verified.mismatches.join('；')}`);
           }
+          if (rescuedExternalPaths.length > 0) {
+            vaultService.restoreFailedLock = true;
+            const rescueErr = new Error(
+              `恢复失败且检测到恢复期间外部写入（${rescuedExternalPaths.join('、')}），已将其保全至 ${path.join(safetyBackupDir, 'external-changes')}，知识库已锁定待人工核对`
+            );
+            rescueErr.status = 503;
+            rescueErr.errorCode = 'restore_external_conflict';
+            throw rescueErr;
+          }
           rolledBack = true;
         } catch (rbErr) {
           vaultService.restoreFailedLock = true;
@@ -1555,7 +1605,7 @@ export async function createApp(options = {}) {
             `恢复失败且自动回滚或状态核对未通过，知识库已进入故障保护锁定（请人工检查${safetyBackupDir ? `安全快照 ${safetyBackupDir}` : '空库目标目录'}，核对后再重启服务）: ${rbErr.message}`
           );
           lockErr.status = 503;
-          lockErr.errorCode = 'restore_failed_lock';
+          lockErr.errorCode = rbErr.errorCode || 'restore_failed_lock';
           throw lockErr;
         }
         const rbOkErr = new Error(
@@ -1731,6 +1781,8 @@ export async function createApp(options = {}) {
       ...(err.conflict ? { conflict: true } : {}),
       ...(err.deletedExternally ? { deletedExternally: true } : {}),
       ...(err.diskHash ? { diskHash: err.diskHash } : {}),
+      ...(err.diskContent !== undefined ? { diskContent: err.diskContent } : {}),
+      ...(err.diskFileToken ? { diskFileToken: err.diskFileToken } : {}),
       ...(err.diskNote ? { diskNote: err.diskNote } : {}),
     });
   });
