@@ -1,6 +1,8 @@
 import type {
   AiSourceRef,
   AppSettings,
+  CodexSourcePreference,
+  CodexStatusResponse,
   GraphData,
   NoteDetail,
   NoteHistoryItem,
@@ -21,6 +23,8 @@ export class ApiError extends Error {
   diskContent?: string;
   diskFileToken?: string;
   diskNote?: NoteDetail;
+  rescuePath?: string;
+  stagedPath?: string;
   constructor(
     message: string,
     status: number,
@@ -32,6 +36,8 @@ export class ApiError extends Error {
       diskContent?: string;
       diskFileToken?: string;
       diskNote?: NoteDetail;
+      rescuePath?: string;
+      stagedPath?: string;
     }
   ) {
     super(message);
@@ -43,6 +49,8 @@ export class ApiError extends Error {
     this.diskContent = extra?.diskContent;
     this.diskFileToken = extra?.diskFileToken;
     this.diskNote = extra?.diskNote;
+    this.rescuePath = extra?.rescuePath;
+    this.stagedPath = extra?.stagedPath;
   }
 }
 
@@ -74,6 +82,8 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
       diskContent: data.diskContent,
       diskFileToken: data.diskFileToken,
       diskNote: data.diskNote,
+      rescuePath: data.rescuePath,
+      stagedPath: data.stagedPath,
     });
   }
   return data as T;
@@ -345,6 +355,7 @@ export const api = {
       targetSummary?: {
         existingNotes: number;
         existingFiles: number;
+        existingStagedOriginals?: number;
         existingHistoryFiles: number;
         hasUserSettings: boolean;
       };
@@ -402,6 +413,56 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
+  getCodexStatus: (source?: CodexSourcePreference, signal?: AbortSignal) => {
+    const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+    return requestJson<CodexStatusResponse>(`/api/ai/codex/status${qs}`, {
+      headers: { 'X-Grandline-Client': '1' },
+      signal,
+    });
+  },
+
+  probeCodexTurn: async (
+    payload: { source?: CodexSourcePreference; model?: string; effort?: string },
+    signal?: AbortSignal
+  ): Promise<{
+    ok: boolean;
+    reply?: string;
+    sourcePreference?: CodexSourcePreference;
+    source?: 'desktop' | 'npm' | null;
+    sourceLabel?: string | null;
+    version?: string | null;
+    fallbackNote?: string | null;
+    requestedModel?: string | null;
+    reportedModel?: string | null;
+    requestedEffort?: string | null;
+    reportedEffort?: string | null;
+    model?: string | null;
+    effort?: string | null;
+    interrupted?: boolean;
+    replyVerified?: boolean;
+    error?: string;
+    errorCode?: string;
+  }> => {
+    const res = await fetch('/api/ai/codex/probe-turn', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Grandline-Client': '1',
+      },
+      body: JSON.stringify({ ...payload, confirmConsume: true }),
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error || `试问失败 (${res.status})`,
+        errorCode: data.errorCode,
+      };
+    }
+    return data;
+  },
+
   testAiConnection: async (
     ai: Partial<AppSettings['ai']>,
     signal?: AbortSignal
@@ -419,7 +480,10 @@ export const api = {
     try {
       res = await fetch('/api/ai/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Grandline-Client': '1',
+        },
         body: JSON.stringify({ ai }),
         signal,
       });
@@ -448,18 +512,32 @@ export const api = {
   aiChat: (payload: {
     messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     currentNoteId?: string | null;
-    scope?: 'vault' | 'note';
+    scope?: 'vault' | 'note' | 'selected' | 'none';
+    selectedNoteIds?: string[];
+    codexConsent?: boolean;
   }) =>
     requestJson<{
       reply: string;
-      sources: Array<{ id: string; title: string; folder: string; tags: string[]; excerpt: string }>;
+      sources: AiSourceRef[];
       mode: string;
+      sourcePreference?: CodexSourcePreference;
+      source?: 'desktop' | 'npm' | null;
+      sourceLabel?: string | null;
+      version?: string | null;
+      fallbackNote?: string | null;
       model?: string;
-      requestedModel?: string;
+      effort?: string;
+      interrupted?: boolean;
+      replyVerified?: boolean;
+      requestedModel?: string | null;
+      reportedModel?: string | null;
+      requestedEffort?: string | null;
+      reportedEffort?: string | null;
       fallbackUsed?: boolean;
       fallbackReason?: string;
     }>('/api/ai/chat', {
       method: 'POST',
+      headers: { 'X-Grandline-Client': '1' },
       body: JSON.stringify(payload),
     }),
 
@@ -467,7 +545,9 @@ export const api = {
     payload: {
       messages: Array<{ role: 'user' | 'assistant'; content: string }>;
       currentNoteId?: string | null;
-      scope?: 'vault' | 'note';
+      scope?: 'vault' | 'note' | 'selected' | 'none';
+      selectedNoteIds?: string[];
+      codexConsent?: boolean;
     },
     handlers: {
       onSources?: (sources: AiSourceRef[], mode: string, model?: string) => void;
@@ -476,9 +556,24 @@ export const api = {
       onDone?: (
         mode: string,
         model?: string,
-        meta?: { requestedModel?: string; fallbackUsed?: boolean; fallbackReason?: string }
+        meta?: {
+          sourcePreference?: CodexSourcePreference;
+          source?: 'desktop' | 'npm' | null;
+          sourceLabel?: string | null;
+          version?: string | null;
+          fallbackNote?: string | null;
+          requestedModel?: string | null;
+          reportedModel?: string | null;
+          requestedEffort?: string | null;
+          reportedEffort?: string | null;
+          replyVerified?: boolean;
+          fallbackUsed?: boolean;
+          fallbackReason?: string;
+          interrupted?: boolean;
+          effort?: string;
+        }
       ) => void;
-      onError?: (error: string) => void;
+      onError?: (error: string, extra?: { errorCode?: string; partialText?: string }) => void;
     },
     options?: { signal?: AbortSignal }
   ) => {
@@ -486,7 +581,10 @@ export const api = {
     try {
       res = await fetch('/api/ai/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Grandline-Client': '1',
+        },
         body: JSON.stringify(payload),
         signal: options?.signal,
       });
@@ -499,7 +597,8 @@ export const api = {
       throw err;
     }
     if (!res.ok || !res.body) {
-      throw new Error(`流式请求失败 (${res.status})`);
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `流式请求失败 (${res.status})`);
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -525,11 +624,26 @@ export const api = {
           else if (evt.type === 'delta') handlers.onDelta?.(evt.text || '');
           else if (evt.type === 'done')
             handlers.onDone?.(evt.mode, evt.model, {
-              requestedModel: evt.requestedModel,
+              sourcePreference: evt.sourcePreference,
+              source: evt.source ?? null,
+              sourceLabel: evt.sourceLabel ?? null,
+              version: evt.version ?? null,
+              fallbackNote: evt.fallbackNote ?? null,
+              requestedModel: evt.requestedModel ?? undefined,
+              reportedModel: evt.reportedModel !== undefined ? evt.reportedModel : undefined,
+              requestedEffort: evt.requestedEffort ?? undefined,
+              reportedEffort: evt.reportedEffort !== undefined ? evt.reportedEffort : undefined,
+              replyVerified: evt.replyVerified !== undefined ? Boolean(evt.replyVerified) : undefined,
               fallbackUsed: Boolean(evt.fallbackUsed),
               fallbackReason: evt.fallbackReason || undefined,
+              interrupted: Boolean(evt.interrupted),
+              effort: evt.effort || undefined,
             });
-          else if (evt.type === 'error') handlers.onError?.(evt.error || '请求失败');
+          else if (evt.type === 'error')
+            handlers.onError?.(evt.error || '请求失败', {
+              errorCode: evt.errorCode,
+              partialText: evt.partialText,
+            });
         } catch {
           // ignore malformed chunks
         }
@@ -542,17 +656,31 @@ export const api = {
       noteId: string;
       action: 'summarize' | 'suggest' | 'polish' | 'flashcards' | 'rewrite_selection' | 'expand_selection';
       selectedText?: string;
+      codexConsent?: boolean;
     },
     options?: { signal?: AbortSignal }
   ) =>
     requestJson<{
       reply: string;
+      mode?: string;
+      sourcePreference?: CodexSourcePreference;
+      source?: 'desktop' | 'npm' | null;
+      sourceLabel?: string | null;
+      version?: string | null;
+      fallbackNote?: string | null;
       model?: string;
-      requestedModel?: string;
+      effort?: string;
+      interrupted?: boolean;
+      replyVerified?: boolean;
+      requestedModel?: string | null;
+      reportedModel?: string | null;
+      requestedEffort?: string | null;
+      reportedEffort?: string | null;
       fallbackUsed?: boolean;
       fallbackReason?: string;
     }>('/api/ai/note-action', {
       method: 'POST',
+      headers: { 'X-Grandline-Client': '1' },
       body: JSON.stringify(payload),
       signal: options?.signal,
     }),

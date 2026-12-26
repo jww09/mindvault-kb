@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, Loader2, Send, Settings, Trash2 } from 'lucide-react';
+import { BookOpen, Loader2, Send, Settings, Square, Trash2 } from 'lucide-react';
 import type { AiChatMessage, AiSourceRef, AppSettings, NoteSummary } from '../types';
 import { api } from '../api';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -43,6 +43,9 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
   });
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [codexScope, setCodexScope] = useState<'none' | 'selected'>('none');
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const streamTokenRef = useRef(0);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -64,12 +67,30 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
   }, [messages]);
 
   const aiChar = getCharacterById(settings?.aiAvatar || 'robin');
+  const isCodex = settings?.ai?.transport === 'codex-app-server';
   const hasRemoteKey = Boolean(settings?.ai?.hasApiKey);
   const isLocalUrl = Boolean(
     settings?.ai?.baseUrl &&
       (settings.ai.baseUrl.includes('localhost') || settings.ai.baseUrl.includes('127.0.0.1'))
   );
-  const aiConfigured = hasRemoteKey || isLocalUrl;
+  const aiConfigured = isCodex || hasRemoteKey || isLocalUrl;
+
+  const stopGeneration = () => {
+    if (!loading) return;
+    streamTokenRef.current += 1;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setLoading(false);
+    setMessages((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      if (last.role !== 'assistant') return prev;
+      return [
+        ...prev.slice(0, -1),
+        { ...last, interrupted: true, content: last.content || '（已手动停止生成）' },
+      ];
+    });
+  };
 
   const sendQuestion = async (questionText: string) => {
     const q = questionText.trim();
@@ -119,7 +140,10 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
       await api.aiChatStream(
         {
           messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-          scope: 'vault',
+          scope: isCodex ? (codexScope === 'selected' && selectedNoteIds.length > 0 ? 'selected' : 'none') : 'vault',
+          ...(isCodex && codexScope === 'selected' && selectedNoteIds.length > 0
+            ? { selectedNoteIds }
+            : {}),
         },
         {
           onSources: (sources, mode, model) => {
@@ -151,17 +175,30 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
               content: streamedContent,
               sources: streamedSources,
               mode: mode || streamedMode,
+              sourcePreference: meta?.sourcePreference,
+              source: meta?.source ?? null,
+              sourceLabel: meta?.sourceLabel ?? null,
+              version: meta?.version ?? null,
+              fallbackNote: meta?.fallbackNote ?? null,
               model: model || streamedModel,
-              requestedModel: meta?.requestedModel || streamedRequestedModel,
+              requestedModel: meta?.requestedModel ?? streamedRequestedModel ?? null,
+              reportedModel: meta?.reportedModel !== undefined ? meta.reportedModel : undefined,
+              requestedEffort: meta?.requestedEffort ?? null,
+              reportedEffort: meta?.reportedEffort !== undefined ? meta.reportedEffort : undefined,
+              replyVerified: meta?.replyVerified,
               fallbackUsed: meta?.fallbackUsed ?? streamedFallbackUsed,
               fallbackReason: meta?.fallbackReason || streamedFallbackReason,
+              interrupted: Boolean(meta?.interrupted),
+              effort: meta?.effort,
             });
           },
-          onError: (errMsg) => {
+          onError: (errMsg, extra) => {
+            const partial = extra?.partialText || streamedContent;
             updateAssistant({
-              content: streamedContent
-                ? `${streamedContent}\n\n> ⚠️ ${errMsg}`
+              content: partial
+                ? `${partial}\n\n> ⚠️ ${errMsg}`
                 : `请求失败：${errMsg}`,
+              interrupted: Boolean(partial),
             });
           },
         },
@@ -197,9 +234,11 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                 : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
             }`}
           >
-            {aiConfigured
-              ? `已连接 · ${settings?.ai.model || 'LLM'}`
-              : '本地检索模式（未配置远程 API Key）'}
+            {isCodex
+              ? `ChatGPT 会员（${settings?.ai.codex?.source === 'desktop' ? '桌面版' : settings?.ai.codex?.source === 'npm' ? 'npm 版' : '自动'}） · ${settings?.ai.codex?.model || '默认模型'}`
+              : aiConfigured
+                ? `已连接 · ${settings?.ai.model || 'LLM'}`
+                : '本地检索模式（未配置远程 API Key）'}
           </span>
         </div>
 
@@ -293,6 +332,21 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
                         {msg.fallbackReason ? `（${msg.fallbackReason}）` : ''}
                       </div>
                     )}
+                    {msg.interrupted && (
+                      <div className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-[10.5px] text-amber-800 dark:text-amber-300">
+                        已中断（保留已生成内容）
+                      </div>
+                    )}
+                    {msg.mode === 'codex-app-server' && (msg.sourceLabel || msg.requestedModel || msg.reportedModel !== undefined) && (
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[var(--text-muted)]">
+                        {msg.sourceLabel && (
+                          <span>来源：{msg.sourceLabel}{msg.version ? ` (${msg.version})` : ''}</span>
+                        )}
+                        <span>请求模型：{msg.requestedModel || msg.model || '默认'}</span>
+                        <span>协议返回模型：{msg.reportedModel || '服务端未单独返回'}</span>
+                        {msg.fallbackNote && <span className="text-amber-700 dark:text-amber-300">{msg.fallbackNote}</span>}
+                      </div>
+                    )}
                     {msg.content ? (
                       <MarkdownPreview
                         content={msg.content}
@@ -337,7 +391,80 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
         </div>
       </div>
 
-      <div className="p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] shrink-0">
+      <div className="p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] shrink-0 space-y-2">
+        {isCodex && (
+          <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[var(--text-muted)]">发送范围：</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCodexScope('none');
+                  setPickerOpen(false);
+                }}
+                className={`px-2 py-0.5 rounded-md border cursor-pointer ${
+                  codexScope === 'none'
+                    ? 'border-emerald-600 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium'
+                    : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                }`}
+              >
+                不附笔记（默认）
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCodexScope('selected');
+                  setPickerOpen((v) => !v);
+                }}
+                className={`px-2 py-0.5 rounded-md border cursor-pointer ${
+                  codexScope === 'selected'
+                    ? 'border-emerald-600 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium'
+                    : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                }`}
+              >
+                指定笔记（已选 {selectedNoteIds.length}/5）
+              </button>
+            </div>
+            {codexScope === 'selected' && !settings?.ai?.codex?.consentAcknowledged && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="text-amber-700 dark:text-amber-300 underline cursor-pointer"
+              >
+                请先在设置中确认数据范围说明
+              </button>
+            )}
+          </div>
+        )}
+        {isCodex && pickerOpen && (
+          <div className="max-w-3xl mx-auto max-h-36 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 flex flex-wrap gap-1.5 text-[11px]">
+            {notes.length === 0 ? (
+              <span className="text-[var(--text-muted)] px-1">当前暂无可选笔记</span>
+            ) : (
+              notes.slice(0, 60).map((n) => {
+                const picked = selectedNoteIds.includes(n.id);
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedNoteIds((prev) =>
+                        picked ? prev.filter((id) => id !== n.id) : prev.length < 5 ? [...prev, n.id] : prev
+                      );
+                    }}
+                    className={`px-2 py-0.5 rounded-md border cursor-pointer ${
+                      picked
+                        ? 'border-emerald-600 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                        : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-emerald-500/50'
+                    }`}
+                  >
+                    {n.title}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -348,17 +475,34 @@ export const AiVaultView: React.FC<AiVaultViewProps> = ({
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="输入问题，基于你的本地笔记库进行流式提问与总结..."
+            placeholder={
+              isCodex
+                ? codexScope === 'selected' && selectedNoteIds.length > 0
+                  ? `向 ChatGPT 会员提问（仅附带已选 ${selectedNoteIds.length} 篇摘录）...`
+                  : '向 ChatGPT 会员提问（当前不附带任何本地笔记）...'
+                : '输入问题，基于你的本地笔记库进行流式提问与总结...'
+            }
             className="flex-1 bg-transparent text-sm focus:outline-none"
           />
-          <button
-            type="submit"
-            disabled={loading || !input.trim()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-violet-600 text-white text-xs font-medium disabled:opacity-40 hover:opacity-90 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>发送</span>
-          </button>
+          {loading ? (
+            <button
+              type="button"
+              onClick={stopGeneration}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-medium hover:opacity-90 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>停止生成</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-violet-600 text-white text-xs font-medium disabled:opacity-40 hover:opacity-90 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>发送</span>
+            </button>
+          )}
         </form>
       </div>
     </div>

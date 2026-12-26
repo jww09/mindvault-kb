@@ -81,6 +81,8 @@ export const WorkFileViewer: React.FC<{
     diskContent?: string;
     diskHash?: string;
     diskFileToken?: string;
+    rescuePath?: string;
+    stagedPath?: string;
   } | null>(null);
 
   const isDirty = file.editable && textDraft !== savedText;
@@ -198,6 +200,8 @@ export const WorkFileViewer: React.FC<{
             diskContent: err.diskContent,
             diskHash: err.diskHash,
             diskFileToken: err.diskFileToken,
+            rescuePath: err.rescuePath,
+            stagedPath: err.stagedPath,
           });
         }
         onToast(msg);
@@ -372,7 +376,14 @@ export const WorkFileViewer: React.FC<{
           <div className="h-full flex flex-col">
             {conflictState && (
               <div className="px-4 py-2.5 bg-rose-500/12 border-b border-rose-500/35 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-                <span className="font-medium">{conflictState.message}（已保留你的草稿）</span>
+                <div className="space-y-0.5 min-w-0">
+                  <span className="font-medium block">{conflictState.message}（已保留你的草稿）</span>
+                  {(conflictState.rescuePath || conflictState.stagedPath) && (
+                    <span className="text-[11px] opacity-90 block break-all">
+                      可恢复原件位置：{conflictState.rescuePath || conflictState.stagedPath}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"

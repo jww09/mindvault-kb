@@ -2127,11 +2127,15 @@ test('Round-9 P0 (sec 3.1): case-only rename never overwrites external file appe
     const curLower = await fs.readFile(absLower, 'utf8');
     assert.match(curLower, /EXTERNAL_INTRUDER/, 'External file created after staging must NOT be overwritten');
     const filesLeft = await fs.readdir(path.join(dir, 'R9C'));
-    const backupExists = await Promise.all(filesLeft.map(async (f) => {
-      const c = await fs.readFile(path.join(dir, 'R9C', f), 'utf8').catch(() => '');
-      return c.includes('ORIGINAL_V2');
-    }));
-    assert.ok(backupExists.some(Boolean), `Original content must still be recoverable on disk, files=${JSON.stringify(filesLeft)}`);
+    let origRecoverable = Boolean(caughtErr?.rescuePath && (await fs.readFile(caughtErr.rescuePath, 'utf8').catch(() => '')).includes('ORIGINAL_V2'));
+    if (!origRecoverable) {
+      const backupExists = await Promise.all(filesLeft.map(async (f) => {
+        const c = await fs.readFile(path.join(dir, 'R9C', f), 'utf8').catch(() => '');
+        return c.includes('ORIGINAL_V2');
+      }));
+      origRecoverable = backupExists.some(Boolean);
+    }
+    assert.ok(origRecoverable, `Original content must still be recoverable on disk or data/rescue, files=${JSON.stringify(filesLeft)}, rescuePath=${caughtErr?.rescuePath}`);
     // Clean staged files before history-failure check
     for (const f of filesLeft) {
       if (f.startsWith('.caseold-')) await fs.rm(path.join(dir, 'R9C', f), { force: true });
@@ -2478,11 +2482,16 @@ test('Round-10 P0-3: Windows work file case-only rename never overwrites externa
         body: JSON.stringify({ id: f.id, newName: 'case.txt' }),
       });
       fs.rename = origRename;
+      const body = await res.json();
       assert.equal(res.status, 409, `Case-only work file collision must return 409, got ${res.status}`);
       assert.equal(await fs.readFile(absLower, 'utf8'), 'EXTERNAL_TXT', 'External case.txt must NOT be overwritten');
+      let origRecoverable = Boolean(body.rescuePath && (await fs.readFile(body.rescuePath, 'utf8').catch(() => '')) === 'ORIGINAL');
       const left = await fs.readdir(path.join(dir, 'R10F'));
-      const foundOrig = await Promise.all(left.map(async (name) => (await fs.readFile(path.join(dir, 'R10F', name), 'utf8')) === 'ORIGINAL'));
-      assert.ok(foundOrig.some(Boolean), `Original content must remain recoverable, files=${JSON.stringify(left)}`);
+      if (!origRecoverable) {
+        const foundOrig = await Promise.all(left.map(async (name) => (await fs.readFile(path.join(dir, 'R10F', name), 'utf8')) === 'ORIGINAL'));
+        origRecoverable = foundOrig.some(Boolean);
+      }
+      assert.ok(origRecoverable, `Original content must remain recoverable in rescuePath or folder, files=${JSON.stringify(left)}, rescuePath=${body.rescuePath}`);
     } finally {
       fs.rename = origRename;
       await new Promise((r) => srv.close(r));
@@ -2858,6 +2867,586 @@ test('Round-10 self-audit: cross-folder unindexed work-file move-and-replace ret
       assert.equal(r2Retry.status, 200);
       assert.equal(await fs.readFile(path.join(dir, 'Docs', 'cross2.txt'), 'utf8'), 'RETRY_OK_2');
       assert.equal(await fs.readFile(path.join(dir, 'Other', 'cross2.txt'), 'utf8'), 'ORIG_CROSS2');
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-11 P0-1: backup restore catches drift after verifyRestoreBaseline via moved-out tree and COPYFILE_EXCL', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  try {
+    const sv = new VaultService(srcDir, { dataDir: srcData });
+    await sv.createNote({ folder: 'S', title: 'Probe', content: '---\ntitle: Probe\n---\nINCOMING\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    // 1A: External edit + new Extra.md right at markInternalWrite() (after verifyRestoreBaseline, before swap)
+    {
+      const dstDir = await makeTempDir();
+      const dstData = await makeTempDir();
+      try {
+        const { app, vaultService } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+        await vaultService.createNote({ folder: 'D', title: 'Old', content: '---\ntitle: Old\n---\nBASE\n' });
+        const origMark = vaultService.markInternalWrite.bind(vaultService);
+        const fsSync = await import('node:fs');
+        let injected = false;
+        vaultService.markInternalWrite = () => {
+          if (!injected) {
+            injected = true;
+            fsSync.writeFileSync(path.join(dstDir, 'D', 'Old.md'), '---\ntitle: Old\n---\nEXTERNAL_AT_SWAP\n', 'utf8');
+            fsSync.writeFileSync(path.join(dstDir, 'D', 'Extra.md'), '---\ntitle: Extra\n---\nEXTRA_AT_SWAP\n', 'utf8');
+          }
+          return origMark();
+        };
+        const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+        try {
+          const f = new FormData();
+          f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          f.append('replaceAll', 'true');
+          const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/backup/restore`, { method: 'POST', body: f });
+          const body = await res.json();
+          assert.equal(injected, true, 'Injection at markInternalWrite must fire');
+          assert.equal(res.status, 409, `Expected 409 drift abort, got ${res.status}: ${body.error}`);
+          assert.equal(body.errorCode, 'external_drift_detected');
+          assert.equal(body.committed, false);
+          assert.match(await fs.readFile(path.join(dstDir, 'D', 'Old.md'), 'utf8'), /EXTERNAL_AT_SWAP/);
+          assert.match(await fs.readFile(path.join(dstDir, 'D', 'Extra.md'), 'utf8'), /EXTRA_AT_SWAP/);
+          assert.ok(body.externalChangesDir);
+          assert.match(await fs.readFile(path.join(body.externalChangesDir, 'D', 'Old.md'), 'utf8'), /EXTERNAL_AT_SWAP/);
+          assert.match(await fs.readFile(path.join(body.externalChangesDir, 'D', 'Extra.md'), 'utf8'), /EXTRA_AT_SWAP/);
+        } finally {
+          await new Promise((r) => srv.close(r));
+        }
+      } finally {
+        await fs.rm(dstDir, { recursive: true, force: true });
+        await fs.rm(dstData, { recursive: true, force: true });
+      }
+    }
+
+    // 1B: External file recreated right AFTER move-out (before COPYFILE_EXCL) -> refuses overwrite, locks 503
+    {
+      const dstDir = await makeTempDir();
+      const dstData = await makeTempDir();
+      try {
+        let hitAfterMoveOut = false;
+        const { app, vaultService } = await createApp({
+          vaultDir: dstDir,
+          dataDir: dstData,
+          clientDistDir: null,
+          enableWatcher: false,
+          __testHooks: {
+            afterRestoreMoveOut: async () => {
+              hitAfterMoveOut = true;
+              await fs.mkdir(path.join(dstDir, 'S'), { recursive: true });
+              await fs.writeFile(path.join(dstDir, 'S', 'Probe.md'), '---\ntitle: Probe\n---\nCONCURRENT_NEW\n', 'utf8');
+            },
+          },
+        });
+        await vaultService.createNote({ folder: 'D', title: 'Old', content: '---\ntitle: Old\n---\nBASE\n' });
+        const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+        try {
+          const f = new FormData();
+          f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          f.append('replaceAll', 'true');
+          const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/backup/restore`, { method: 'POST', body: f });
+          const body = await res.json();
+          assert.equal(hitAfterMoveOut, true, 'afterRestoreMoveOut hook must fire');
+          assert.equal(res.status, 503);
+          assert.equal(body.errorCode, 'restore_external_conflict');
+          assert.match(await fs.readFile(path.join(dstDir, 'S', 'Probe.md'), 'utf8'), /CONCURRENT_NEW/);
+          assert.match(await fs.readFile(path.join(body.externalChangesDir, 'S', 'Probe.md'), 'utf8'), /CONCURRENT_NEW/);
+          assert.match(await fs.readFile(path.join(dstDir, 'D', 'Old.md'), 'utf8'), /BASE/);
+          const lockedWrite = await fetch(`http://127.0.0.1:${srv.address().port}/api/notes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Blocked', folder: 'D', content: 'X' }),
+          });
+          assert.equal(lockedWrite.status, 503);
+        } finally {
+          await new Promise((r) => srv.close(r));
+        }
+      } finally {
+        await fs.rm(dstDir, { recursive: true, force: true });
+        await fs.rm(dstData, { recursive: true, force: true });
+      }
+    }
+
+    // 1C: after_vault_copy modifies Probe.md + adds Extra.md without throwing -> 200 and both survive
+    {
+      const dstDir = await makeTempDir();
+      const dstData = await makeTempDir();
+      try {
+        let hitStage = false;
+        const { app, vaultService } = await createApp({
+          vaultDir: dstDir,
+          dataDir: dstData,
+          clientDistDir: null,
+          enableWatcher: false,
+          __testHooks: {
+            onRestoreStage: async (stage) => {
+              if (stage === 'after_vault_copy') {
+                hitStage = true;
+                await fs.writeFile(path.join(dstDir, 'S', 'Probe.md'), '---\ntitle: Probe\n---\nEDITED\n', 'utf8');
+                await fs.writeFile(path.join(dstDir, 'S', 'Extra.md'), '---\ntitle: Extra\n---\nEXTRA\n', 'utf8');
+              }
+            },
+          },
+        });
+        await vaultService.createNote({ folder: 'D', title: 'Old', content: '---\ntitle: Old\n---\nBASE\n' });
+        const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+        try {
+          const f = new FormData();
+          f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          f.append('replaceAll', 'true');
+          const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/backup/restore`, { method: 'POST', body: f });
+          assert.equal(hitStage, true);
+          assert.equal(res.status, 200);
+          assert.match(await fs.readFile(path.join(dstDir, 'S', 'Probe.md'), 'utf8'), /EDITED/);
+          assert.match(await fs.readFile(path.join(dstDir, 'S', 'Extra.md'), 'utf8'), /EXTRA/);
+        } finally {
+          await new Promise((r) => srv.close(r));
+        }
+      } finally {
+        await fs.rm(dstDir, { recursive: true, force: true });
+        await fs.rm(dstData, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+  }
+});
+
+test('Round-11 P0-2: work file save uses detach-verify-exclusive-publish and handles publish/compensation collisions', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const origLink = fs.link.bind(fs);
+  const origRename = fs.rename.bind(fs);
+  const atomicReplace = async (target, content) => {
+    const tmp = `${target}.ext-${Date.now()}-${Math.random().toString(36).slice(2, 5)}.tmp`;
+    await fs.writeFile(tmp, content, 'utf8');
+    await origRename(tmp, target);
+  };
+  try {
+    let hookMode = 'none';
+    let stageHit = 0;
+    let publishHit = 0;
+    const { app, vaultService } = await createApp({
+      vaultDir: dir,
+      dataDir,
+      clientDistDir: null,
+      enableWatcher: false,
+      __testHooks: {
+        beforeWorkFileStage: async ({ absPath }) => {
+          if (hookMode === 'pre-stage-replace' || hookMode === 'comp-collision') {
+            stageHit += 1;
+            await atomicReplace(absPath, 'EXTERNAL_BEFORE_STAGE');
+          }
+        },
+        beforeWorkFilePublish: async ({ absPath }) => {
+          if (hookMode === 'publish-occupied') {
+            publishHit += 1;
+            await fs.writeFile(absPath, 'EXTERNAL_AT_PUBLISH', 'utf8');
+          }
+        },
+      },
+    });
+    const w = await vaultService.createTextFile({ folder: 'Docs', fileName: 'W.txt', content: 'BASE' });
+    const absW = path.join(dir, 'Docs', 'W.txt');
+    const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${srv.address().port}`;
+
+      // 2A: External atomic replace right before staging W.txt -> 409, EXTERNAL preserved
+      let loaded = await (await fetch(`${base}/api/files/text?id=${encodeURIComponent(w.id)}`)).json();
+      hookMode = 'pre-stage-replace';
+      const r1 = await fetch(`${base}/api/files/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: w.id, content: 'DRAFT', expectedHash: loaded.rawHash, expectedFileToken: loaded.fileToken }),
+      });
+      hookMode = 'none';
+      const b1 = await r1.json();
+      assert.equal(stageHit, 1, 'beforeWorkFileStage must fire');
+      assert.equal(r1.status, 409);
+      assert.equal(b1.diskContent, 'EXTERNAL_BEFORE_STAGE');
+      assert.equal(await fs.readFile(absW, 'utf8'), 'EXTERNAL_BEFORE_STAGE');
+
+      // 2B: External new file created at W.txt right before exclusive publish fs.link -> 409, EXTERNAL untouched, BASE rescued
+      loaded = await (await fetch(`${base}/api/files/text?id=${encodeURIComponent(w.id)}`)).json();
+      hookMode = 'publish-occupied';
+      const r2 = await fetch(`${base}/api/files/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: w.id, content: 'DRAFT2', expectedHash: loaded.rawHash, expectedFileToken: loaded.fileToken }),
+      });
+      hookMode = 'none';
+      const b2 = await r2.json();
+      assert.equal(publishHit, 1, 'beforeWorkFilePublish must fire');
+      assert.equal(r2.status, 409);
+      assert.equal(await fs.readFile(absW, 'utf8'), 'EXTERNAL_AT_PUBLISH');
+      assert.ok(b2.rescuePath, 'Detached previous object must be rescued to data/rescue');
+      assert.equal(await fs.readFile(b2.rescuePath, 'utf8'), 'EXTERNAL_BEFORE_STAGE');
+
+      // 2C: Compensation collision: W.txt replaced with EXTERNAL_BEFORE_STAGE before stage, then THIRD created before restore link!
+      loaded = await (await fetch(`${base}/api/files/text?id=${encodeURIComponent(w.id)}`)).json();
+      hookMode = 'comp-collision';
+      let compHit = 0;
+      fs.link = async (src, dst) => {
+        if (compHit === 0 && typeof src === 'string' && /\.wsold-/.test(path.basename(src)) && dst === absW) {
+          compHit += 1;
+          await fs.writeFile(absW, 'THIRD_INTRUDER', 'utf8');
+        }
+        return origLink(src, dst);
+      };
+      const r3 = await fetch(`${base}/api/files/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: w.id, content: 'DRAFT3', expectedHash: loaded.rawHash, expectedFileToken: loaded.fileToken }),
+      });
+      fs.link = origLink;
+      hookMode = 'none';
+      const b3 = await r3.json();
+      assert.equal(stageHit, 2);
+      assert.equal(compHit, 1, 'Compensation collision injection must fire');
+      assert.equal(r3.status, 409);
+      assert.equal(await fs.readFile(absW, 'utf8'), 'THIRD_INTRUDER');
+      assert.ok(b3.rescuePath);
+      assert.equal(await fs.readFile(b3.rescuePath, 'utf8'), 'EXTERNAL_BEFORE_STAGE');
+
+      // 2D: Two concurrent saves with identical expectedHash -> exactly one 200 and one 409
+      loaded = await (await fetch(`${base}/api/files/text?id=${encodeURIComponent(w.id)}`)).json();
+      const [c1, c2] = await Promise.all([
+        fetch(`${base}/api/files/text`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: w.id, content: 'WIN_A', expectedHash: loaded.rawHash, expectedFileToken: loaded.fileToken }),
+        }),
+        fetch(`${base}/api/files/text`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: w.id, content: 'WIN_B', expectedHash: loaded.rawHash, expectedFileToken: loaded.fileToken }),
+        }),
+      ]);
+      assert.deepEqual([c1.status, c2.status].sort((a, b) => a - b), [200, 409]);
+    } finally {
+      fs.link = origLink;
+      fs.rename = origRename;
+      await new Promise((r) => srv.close(r));
+    }
+  } finally {
+    fs.link = origLink;
+    fs.rename = origRename;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-11 P0-3: staging read failure compensates or rescues; Draft.tmp and staged originals survive inspect/backup/restart', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const origReadFile = fs.readFile.bind(fs);
+  const origRename = fs.rename.bind(fs);
+  try {
+    const sv = new VaultService(srcDir, { dataDir: srcData });
+    await sv.createNote({ folder: 'S', title: 'Incoming', content: '---\ntitle: Incoming\n---\nINCOMING\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${srv.address().port}`;
+
+      // 3A: Err.txt rename staging read failure -> restored back to Err.txt!
+      const f1 = await vaultService.createTextFile({ folder: '', fileName: 'Err.txt', content: 'ORIGINAL' });
+      let hitTxt = 0;
+      fs.readFile = async (p, ...rest) => {
+        if (hitTxt === 0 && typeof p === 'string' && /\.fcase-/.test(path.basename(p))) {
+          hitTxt += 1;
+          throw new Error('simulated fcase read fail');
+        }
+        return origReadFile(p, ...rest);
+      };
+      const rTxt = await fetch(`${base}/api/files/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: f1.id, newName: 'Other.txt' }),
+      });
+      fs.readFile = origReadFile;
+      assert.equal(hitTxt, 1);
+      assert.equal(rTxt.status, 400);
+      assert.equal(await fs.readFile(path.join(dir, 'Err.txt'), 'utf8'), 'ORIGINAL');
+
+      // 3B: Err.txt rename staging read failure + occupied source + rescue rename failure (secondary failure!)
+      // -> staged .fcase-* stays intact, inspect sees targetNonEmpty=true, replaceAll creates safety snapshot containing .fcase-*!
+      let hitTxt2 = 0;
+      let hitRescueFail = 0;
+      fs.readFile = async (p, ...rest) => {
+        if (hitTxt2 === 0 && typeof p === 'string' && /\.fcase-/.test(path.basename(p))) {
+          hitTxt2 += 1;
+          await fs.writeFile(path.join(dir, 'Err.txt'), 'OCCUPIER', 'utf8');
+          throw new Error('simulated fcase read fail 2');
+        }
+        return origReadFile(p, ...rest);
+      };
+      fs.rename = async (src, dst) => {
+        if (hitRescueFail === 0 && typeof dst === 'string' && dst.includes(`${path.sep}rescue${path.sep}`)) {
+          hitRescueFail += 1;
+          throw new Error('simulated rescue rename fail');
+        }
+        return origRename(src, dst);
+      };
+      const rTxt2 = await fetch(`${base}/api/files/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: f1.id, newName: 'Other2.txt' }),
+      });
+      fs.readFile = origReadFile;
+      fs.rename = origRename;
+      const bTxt2 = await rTxt2.json();
+      assert.equal(hitTxt2, 1);
+      assert.equal(hitRescueFail, 1);
+      assert.ok(bTxt2.stagedPath);
+      assert.equal(await fs.readFile(bTxt2.stagedPath, 'utf8'), 'ORIGINAL');
+
+      // Remove OCCUPIER so ONLY the residual .fcase-* original remains in vault!
+      await fs.unlink(path.join(dir, 'Err.txt'));
+      await vaultService.rebuildIndex();
+      const inspForm = new FormData();
+      inspForm.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      const insp = await (await fetch(`${base}/api/backup/inspect`, { method: 'POST', body: inspForm })).json();
+      assert.equal(insp.targetNonEmpty, true, 'Residual staged original must make library non-empty');
+      assert.equal(insp.targetSummary.existingStagedOriginals, 1);
+
+      const rstForm = new FormData();
+      rstForm.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      rstForm.append('replaceAll', 'true');
+      const rstRes = await fetch(`${base}/api/backup/restore`, { method: 'POST', body: rstForm });
+      const rstBody = await rstRes.json();
+      assert.equal(rstRes.status, 200);
+      assert.ok(rstBody.safetyBackupDir, 'replaceAll with only residual .fcase-* MUST create safetyBackupDir');
+      const snapStaged = path.join(rstBody.safetyBackupDir, 'vault', path.basename(bTxt2.stagedPath));
+      assert.equal(await fs.readFile(snapStaged, 'utf8'), 'ORIGINAL');
+
+      // 3C: Err.md soft-delete staging read failure -> restored back to Err.md; when occupied, rescued to data/rescue!
+      const errNote = await vaultService.createNote({ folder: '', title: 'Err', content: '---\ntitle: Err\n---\nORIGINAL_MD\n' });
+      let hitMd = 0;
+      fs.readFile = async (p, ...rest) => {
+        if (hitMd === 0 && typeof p === 'string' && /\.tstage-/.test(path.basename(p))) {
+          hitMd += 1;
+          await fs.writeFile(path.join(dir, 'Err.md'), '---\ntitle: Err\n---\nEXTERNAL_OCCUPIER\n', 'utf8');
+          throw new Error('simulated tstage read fail');
+        }
+        return origReadFile(p, ...rest);
+      };
+      const delRes = await fetch(`${base}/api/notes?id=${encodeURIComponent(errNote.id)}`, { method: 'DELETE' });
+      fs.readFile = origReadFile;
+      const delBody = await delRes.json();
+      assert.equal(hitMd, 1);
+      assert.equal(delRes.status, 400);
+      assert.match(await fs.readFile(path.join(dir, 'Err.md'), 'utf8'), /EXTERNAL_OCCUPIER/);
+      assert.ok(delBody.rescuePath);
+      assert.match(await fs.readFile(delBody.rescuePath, 'utf8'), /ORIGINAL_MD/);
+      const meta = JSON.parse(await fs.readFile(`${delBody.rescuePath}.meta.json`, 'utf8'));
+      assert.equal(meta.originalRelPath, 'Err.md');
+
+      // 3D: User Draft.tmp survives inspect, export, rollback, and restart!
+      const tmpDir = await makeTempDir();
+      const tmpData = await makeTempDir();
+      try {
+        const { app: appT, vaultService: vsT } = await createApp({
+          vaultDir: tmpDir,
+          dataDir: tmpData,
+          clientDistDir: null,
+          enableWatcher: false,
+          __testHooks: {
+            onRestoreStage: async (stage) => {
+              if (stage === 'after_vault_copy') {
+                await fs.writeFile(path.join(tmpDir, 'MidDraft.tmp'), 'MID_USER_TMP', 'utf8');
+                throw new Error('simulated fail after Draft.tmp');
+              }
+            },
+          },
+        });
+        await fs.writeFile(path.join(tmpDir, 'Draft.tmp'), 'USER_DRAFT_TMP', 'utf8');
+        await vsT.rebuildIndex();
+        const srvT = await new Promise((r) => { const s = appT.listen(0, '127.0.0.1', () => r(s)); });
+        try {
+          const baseT = `http://127.0.0.1:${srvT.address().port}`;
+          const inspT = new FormData();
+          inspT.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          const inspBody = await (await fetch(`${baseT}/api/backup/inspect`, { method: 'POST', body: inspT })).json();
+          assert.equal(inspBody.targetNonEmpty, true);
+          assert.equal(inspBody.targetSummary.existingFiles, 1);
+
+          const expZip = await (await fetch(`${baseT}/api/export/full-backup`)).arrayBuffer();
+          assert.ok(Buffer.from(expZip).includes(Buffer.from('Draft.tmp')));
+
+          const rstT = new FormData();
+          rstT.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+          rstT.append('replaceAll', 'true');
+          const rstTRes = await fetch(`${baseT}/api/backup/restore`, { method: 'POST', body: rstT });
+          const rstTBody = await rstTRes.json();
+          assert.equal(rstTRes.status, 503);
+          assert.equal(await fs.readFile(path.join(tmpDir, 'Draft.tmp'), 'utf8'), 'USER_DRAFT_TMP');
+          assert.equal(await fs.readFile(path.join(rstTBody.externalChangesDir, 'MidDraft.tmp'), 'utf8'), 'MID_USER_TMP');
+        } finally {
+          await new Promise((r) => srvT.close(r));
+        }
+
+        // Restart check: Draft.tmp still indexed
+        const restarted = new VaultService(tmpDir, { dataDir: tmpData });
+        await restarted.rebuildIndex();
+        assert.ok(restarted.getFile('Draft.tmp'));
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+        await fs.rm(tmpData, { recursive: true, force: true });
+      }
+    } finally {
+      fs.readFile = origReadFile;
+      fs.rename = origRename;
+      await new Promise((r) => srv.close(r));
+    }
+  } finally {
+    fs.readFile = origReadFile;
+    fs.rename = origRename;
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-11 P1-2: swapped/rotated indexed paths reject stale docToken and fileToken (incl. restart), normal atomic save allowed', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const atomicReplace = async (target, content) => {
+    const tmp = `${target}.atom-${Date.now()}.tmp`;
+    await fs.writeFile(tmp, content, 'utf8');
+    await fs.rename(tmp, target);
+  };
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const z = await vaultService.createNote({ folder: 'R11', title: 'Z', content: '---\ntitle: Z\n---\nOLD_Z\n' });
+    const b = await vaultService.createNote({ folder: 'R11', title: 'B', content: '---\ntitle: B\n---\nOTHER_B\n' });
+    const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${srv.address().port}`;
+      const zPath = path.join(dir, 'R11', 'Z.md');
+      const bPath = path.join(dir, 'R11', 'B.md');
+      const mid = path.join(dir, 'R11', 'mid.swap.tmp');
+      await fs.rename(zPath, mid);
+      await fs.rename(bPath, zPath);
+      await fs.rename(mid, bPath);
+
+      // Both stale tokens (Z and B) rejected with 409 BEFORE rebuildIndex!
+      const rZ = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: z.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: z.docToken }),
+      });
+      assert.equal(rZ.status, 409);
+      assert.equal((await rZ.json()).errorCode, 'doc_identity_changed');
+
+      const rB = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: b.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: b.docToken }),
+      });
+      assert.equal(rB.status, 409);
+      assert.equal((await rB.json()).errorCode, 'doc_identity_changed');
+      assert.doesNotMatch(await fs.readFile(zPath, 'utf8'), /pinned/);
+      assert.doesNotMatch(await fs.readFile(bPath, 'utf8'), /pinned/);
+
+      // Normal atomic save on a third note keeps its docToken valid!
+      const n = await vaultService.createNote({ folder: 'R11', title: 'Norm', content: '---\ntitle: Norm\n---\nNORM_1\n' });
+      await atomicReplace(path.join(dir, 'R11', 'Norm.md'), '---\ntitle: Norm\n---\nNORM_2\n');
+      const rNorm = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: n.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: n.docToken }),
+      });
+      assert.equal(rNorm.status, 200);
+
+      // 3-way rotation A -> B -> C -> A
+      const a3 = await vaultService.createNote({ folder: 'R11Rot', title: 'A', content: '---\ntitle: A\n---\nBODY_A\n' });
+      const b3 = await vaultService.createNote({ folder: 'R11Rot', title: 'B', content: '---\ntitle: B\n---\nBODY_B\n' });
+      const c3 = await vaultService.createNote({ folder: 'R11Rot', title: 'C', content: '---\ntitle: C\n---\nBODY_C\n' });
+      const pA = path.join(dir, 'R11Rot', 'A.md');
+      const pB = path.join(dir, 'R11Rot', 'B.md');
+      const pC = path.join(dir, 'R11Rot', 'C.md');
+      const m3 = path.join(dir, 'R11Rot', 'mid3.tmp');
+      await fs.rename(pA, m3);
+      await fs.rename(pC, pA);
+      await fs.rename(pB, pC);
+      await fs.rename(m3, pB);
+      for (const item of [a3, b3, c3]) {
+        const rr = await fetch(`${base}/api/notes/metadata`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: item.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: item.docToken }),
+        });
+        assert.equal(rr.status, 409, `Rotated ${item.id} stale token must be 409`);
+      }
+
+      // Indexed work-file swap W1 <-> W2 rejected with 409
+      const w1 = await vaultService.createTextFile({ folder: 'R11W', fileName: 'W1.txt', content: 'CONT_W1' });
+      const w2 = await vaultService.createTextFile({ folder: 'R11W', fileName: 'W2.txt', content: 'CONT_W2' });
+      const lw1 = await (await fetch(`${base}/api/files/text?id=${encodeURIComponent(w1.id)}`)).json();
+      const pw1 = path.join(dir, 'R11W', 'W1.txt');
+      const pw2 = path.join(dir, 'R11W', 'W2.txt');
+      const mw = path.join(dir, 'R11W', 'midw.tmp');
+      await fs.rename(pw1, mw);
+      await fs.rename(pw2, pw1);
+      await fs.rename(mw, pw2);
+      const rw1 = await fetch(`${base}/api/files/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: w1.id, content: 'STALE', expectedHash: lw1.rawHash, expectedFileToken: lw1.fileToken }),
+      });
+      assert.equal(rw1.status, 409);
+      assert.equal((await rw1.json()).errorCode, 'file_identity_changed');
+      assert.equal(await fs.readFile(pw1, 'utf8'), 'CONT_W2');
+      assert.equal(await fs.readFile(pw2, 'utf8'), 'CONT_W1');
+
+      // Swap while server stopped -> restart detects swap via persisted metaByPath!
+      const s1 = await vaultService.createNote({ folder: 'R11S', title: 'S1', content: '---\ntitle: S1\n---\nSLEEP_1\n' });
+      const s2 = await vaultService.createNote({ folder: 'R11S', title: 'S2', content: '---\ntitle: S2\n---\nSLEEP_2\n' });
+      await vaultService.rebuildIndex();
+      const ps1 = path.join(dir, 'R11S', 'S1.md');
+      const ps2 = path.join(dir, 'R11S', 'S2.md');
+      const ms = path.join(dir, 'R11S', 'mids.tmp');
+      await fs.rename(ps1, ms);
+      await fs.rename(ps2, ps1);
+      await fs.rename(ms, ps2);
+
+      const { app: app2 } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+      const srv2 = await new Promise((r) => { const s = app2.listen(0, '127.0.0.1', () => r(s)); });
+      try {
+        const base2 = `http://127.0.0.1:${srv2.address().port}`;
+        const rRest = await fetch(`${base2}/api/notes/metadata`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: s1.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: s1.docToken }),
+        });
+        assert.equal(rRest.status, 409);
+        assert.equal((await rRest.json()).errorCode, 'doc_identity_changed');
+        const freshS1 = await (await fetch(`${base2}/api/notes/get?id=${encodeURIComponent(s1.id)}`)).json();
+        const rFresh = await fetch(`${base2}/api/notes/metadata`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: s1.id, patch: { pinned: true }, expectedFields: { pinned: '__MISSING__' }, expectedDocToken: freshS1.docToken }),
+        });
+        assert.equal(rFresh.status, 200);
+      } finally {
+        await new Promise((r) => srv2.close(r));
+      }
     } finally {
       await new Promise((r) => srv.close(r));
     }

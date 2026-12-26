@@ -10,7 +10,11 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiTransport,
   AppSettings,
+  CodexDefaultScope,
+  CodexSourcePreference,
+  CodexStatusResponse,
   CustomSpace,
   NoteDetail,
   TemplateItem,
@@ -516,6 +520,29 @@ const GEMINI_MODEL_CHIPS = [
   'gemini-4-carbon',
 ];
 
+const CODEX_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
+  ready: { label: '已连接（ChatGPT · 尚未试问）', tone: 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/30' },
+  not_installed: { label: '未安装可用 Codex', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  source_unavailable: { label: '所选来源不可用', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  permission_denied: { label: '无权限访问 Codex', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  not_logged_in: { label: '未登录 Codex', tone: 'text-amber-800 dark:text-amber-300 bg-amber-500/10 border-amber-500/30' },
+  api_key_login: { label: '非 ChatGPT 登录（API Key）', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  unsupported_account: { label: '不支持的登录类型', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  routing_blocked: { label: '检测到自定义路由（已阻止）', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  isolation_blocked: { label: '工具隔离未通过（已阻止）', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+  timeout: { label: '探测超时', tone: 'text-amber-800 dark:text-amber-300 bg-amber-500/10 border-amber-500/30' },
+  protocol_error: { label: '协议或连接异常', tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/30' },
+};
+
+function formatResetTime(unixSec: number | null | undefined): string {
+  if (!unixSec || !Number.isFinite(unixSec)) return '未知';
+  try {
+    return new Date(unixSec * 1000).toLocaleString('zh-CN', { hour12: false });
+  } catch {
+    return '未知';
+  }
+}
+
 export const SettingsModal: React.FC<{
   open: boolean;
   settings: AppSettings | null;
@@ -528,9 +555,30 @@ export const SettingsModal: React.FC<{
   const [captainAvatar, setCaptainAvatar] = useState('luffy');
   const [aiAvatar, setAiAvatar] = useState('robin');
   const [theme, setTheme] = useState<ThemeMode>('system');
+  const [transport, setTransport] = useState<AiTransport>('openai-compatible');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('gpt-4o-mini');
   const [apiKey, setApiKey] = useState('');
+  const [codexSource, setCodexSource] = useState<CodexSourcePreference>('auto');
+  const [codexModel, setCodexModel] = useState('');
+  const [codexEffort, setCodexEffort] = useState('');
+  const [codexConsent, setCodexConsent] = useState(false);
+  const [codexDefaultScope, setCodexDefaultScope] = useState<CodexDefaultScope>('none');
+  const [codexStatus, setCodexStatus] = useState<CodexStatusResponse | null>(null);
+  const [codexChecking, setCodexChecking] = useState(false);
+  const [codexProbing, setCodexProbing] = useState(false);
+  const [codexProbeResult, setCodexProbeResult] = useState<{
+    ok: boolean;
+    text: string;
+    sourceLabel?: string | null;
+    version?: string | null;
+    requestedModel?: string | null;
+    reportedModel?: string | null;
+    requestedEffort?: string | null;
+    reportedEffort?: string | null;
+    fallbackNote?: string | null;
+    replyVerified?: boolean;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
@@ -546,6 +594,8 @@ export const SettingsModal: React.FC<{
     testAbortRef.current?.abort();
     testAbortRef.current = null;
     setTesting(false);
+    setCodexChecking(false);
+    setCodexProbing(false);
   };
 
   useEffect(() => {
@@ -557,9 +607,18 @@ export const SettingsModal: React.FC<{
       setCaptainAvatar(settings.captainAvatar || 'luffy');
       setAiAvatar(settings.aiAvatar || 'robin');
       setTheme(settings.theme);
+      setTransport(settings.ai.transport === 'codex-app-server' ? 'codex-app-server' : 'openai-compatible');
       setBaseUrl(settings.ai.baseUrl);
       setModel(settings.ai.model);
       setApiKey(settings.ai.hasApiKey ? '••••••••' : '');
+      const savedSource = settings.ai.codex?.source;
+      setCodexSource(savedSource === 'desktop' || savedSource === 'npm' ? savedSource : 'auto');
+      setCodexModel(settings.ai.codex?.model || '');
+      setCodexEffort(settings.ai.codex?.effort || '');
+      setCodexConsent(Boolean(settings.ai.codex?.consentAcknowledged));
+      setCodexDefaultScope(settings.ai.codex?.defaultScope || 'none');
+      setCodexStatus(null);
+      setCodexProbeResult(null);
       setTestResult(null);
     } else if (!open) {
       cancelPendingTest();
@@ -573,33 +632,155 @@ export const SettingsModal: React.FC<{
 
   if (!open) return null;
 
+  const isCodexMode = transport === 'codex-app-server';
+  const codexModels = codexStatus?.models || [];
+  const selectedCodexModelObj = codexModel
+    ? codexModels.find((m) => m.id === codexModel || m.model === codexModel) || null
+    : codexModels.find((m) => m.isDefault) || codexModels[0] || null;
+  const savedModelMissing = Boolean(codexStatus && codexModels.length > 0 && codexModel && !selectedCodexModelObj);
+  const supportedEfforts = selectedCodexModelObj?.supportedReasoningEfforts || [];
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const saved = await api.saveSettings({
+      const commonPatch = {
         kbName: kbName.trim() || '伟大航路 · 航海志',
         kbSubtitle: kbSubtitle.trim(),
         captainName: captainName.trim() || '草帽船长',
         captainAvatar,
         aiAvatar,
         theme,
-        ai: {
-          ...(settings?.ai || {
-            enabled: true,
-            providerName: 'OpenAI 兼容接口',
-            temperature: 0.4,
-            systemPrompt: '',
-          }),
-          baseUrl: baseUrl.trim(),
-          model: model.trim(),
-          apiKey,
-        },
-      });
+      };
+      // In Codex mode, send ONLY allowlisted Codex fields (never echo masked apiKey, old URL, or temperature!)
+      const saved = await api.saveSettings(
+        isCodexMode
+          ? {
+              ...commonPatch,
+              ai: {
+                transport: 'codex-app-server',
+                codex: {
+                  source: codexSource,
+                  model: codexModel,
+                  effort: codexEffort,
+                  consentAcknowledged: codexConsent,
+                  defaultScope: codexDefaultScope,
+                },
+              } as AppSettings['ai'],
+            }
+          : {
+              ...commonPatch,
+              ai: {
+                ...(settings?.ai || {
+                  enabled: true,
+                  providerName: 'OpenAI 兼容接口',
+                  temperature: 0.4,
+                  systemPrompt: '',
+                }),
+                transport: 'openai-compatible',
+                baseUrl: baseUrl.trim(),
+                model: model.trim(),
+                apiKey,
+              },
+            }
+      );
       onSaved(saved);
       onClose();
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleCheckCodex = async (overrideSource?: CodexSourcePreference) => {
+    const targetSource = overrideSource || codexSource;
+    cancelPendingTest();
+    const token = testTokenRef.current;
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    setCodexChecking(true);
+    setCodexProbeResult(null);
+    try {
+      const status = await api.getCodexStatus(targetSource, controller.signal);
+      if (token !== testTokenRef.current) return;
+      setCodexStatus(status);
+    } catch (err) {
+      if (token !== testTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCodexStatus({
+        ok: false,
+        status: 'protocol_error',
+        installed: true,
+        sourcePreference: targetSource,
+        source: null,
+        sourceLabel: null,
+        availableSources: null,
+        fallbackNote: null,
+        version: null,
+        defaultModel: null,
+        loggedIn: false,
+        accountType: null,
+        planType: null,
+        routingOk: false,
+        routingIssues: [],
+        isolationOk: false,
+        isolationIssues: [],
+        models: [],
+        rateLimits: null,
+        rateLimitsError: null,
+        checkedTurnStart: false,
+        replyVerified: false,
+        message: err instanceof Error ? err.message : '检查本机 Codex 失败',
+      });
+    } finally {
+      if (token === testTokenRef.current) {
+        testAbortRef.current = null;
+        setCodexChecking(false);
+      }
+    }
+  };
+
+  const handleProbeCodexTurn = async () => {
+    if (!codexStatus?.ok || savedModelMissing) return;
+    cancelPendingTest();
+    const token = testTokenRef.current;
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    setCodexProbing(true);
+    setCodexProbeResult(null);
+    try {
+      const res = await api.probeCodexTurn(
+        { source: codexSource, model: codexModel, effort: codexEffort },
+        controller.signal
+      );
+      if (token !== testTokenRef.current) return;
+      if (res.ok) {
+        setCodexProbeResult({
+          ok: true,
+          text: res.reply || '',
+          sourceLabel: res.sourceLabel ?? null,
+          version: res.version ?? null,
+          requestedModel: res.requestedModel ?? (codexModel || null),
+          reportedModel: res.reportedModel ?? null,
+          requestedEffort: res.requestedEffort ?? (codexEffort || null),
+          reportedEffort: res.reportedEffort ?? null,
+          fallbackNote: res.fallbackNote ?? null,
+          replyVerified: Boolean(res.replyVerified),
+        });
+      } else {
+        setCodexProbeResult({ ok: false, text: res.error || '实际试问失败' });
+      }
+    } catch (err) {
+      if (token !== testTokenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCodexProbeResult({
+        ok: false,
+        text: err instanceof Error ? err.message : '实际试问失败',
+      });
+    } finally {
+      if (token === testTokenRef.current) {
+        testAbortRef.current = null;
+        setCodexProbing(false);
+      }
     }
   };
 
@@ -742,14 +923,30 @@ export const SettingsModal: React.FC<{
         <div className="space-y-3 text-xs pt-3 border-t border-[var(--border-subtle)]">
           <div className="flex items-center justify-between">
             <span className="font-semibold text-[var(--text-muted)] uppercase tracking-wider text-[11px]">
-              AI 助手配置（OpenAI 兼容接口）
+              {isCodexMode ? 'AI 助手配置（ChatGPT 会员 · 本机 Codex）' : 'AI 助手配置（OpenAI 兼容接口）'}
             </span>
             <span className="text-[11px] text-[var(--text-muted)]">仅保存于本地 data/settings.json</span>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                cancelPendingTest();
+                setTestResult(null);
+                setCodexProbeResult(null);
+                setTransport('codex-app-server');
+              }}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                isCodexMode
+                  ? 'border-emerald-600 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-sidebar)] hover:border-emerald-500'
+              }`}
+            >
+              ChatGPT 会员（本机 Codex）
+            </button>
             {AI_PRESETS.map((p) => {
-              const isSelected = baseUrl.trim().replace(/\/+$/, '') === p.baseUrl;
+              const isSelected = !isCodexMode && baseUrl.trim().replace(/\/+$/, '') === p.baseUrl;
               return (
                 <button
                   key={p.label}
@@ -757,6 +954,8 @@ export const SettingsModal: React.FC<{
                   onClick={() => {
                     cancelPendingTest();
                     setTestResult(null);
+                    setCodexProbeResult(null);
+                    setTransport('openai-compatible');
                     setBaseUrl(p.baseUrl);
                     setModel(p.model);
                   }}
@@ -772,128 +971,385 @@ export const SettingsModal: React.FC<{
             })}
           </div>
 
-          {baseUrl.toLowerCase().includes('generativelanguage.googleapis.com') && (
-            <div className="rounded-xl border border-blue-500/25 bg-blue-500/5 p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-blue-600 dark:text-blue-400">
-                  Gemini 可选模型快捷切换
-                </span>
-                <a
-                  href="https://aistudio.google.com/apikey"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[var(--accent)] hover:underline"
-                >
-                  获取 Gemini API Key ↗
-                </a>
+          {isCodexMode ? (
+            <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
+              <div className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                通过本机已登录 ChatGPT 账号的官方 <strong>Codex App Server</strong> 发起问答，<strong>无需填写 API Key 或 Base URL</strong>；不会自动切换至 API 计费、其他服务商或购买额外点数。是否产生额外消耗取决于你的账户设置与工作区策略。
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {GEMINI_MODEL_CHIPS.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
+
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">启动来源（官方可信发现）</label>
+                <select
+                  value={codexSource}
+                  onChange={(e) => {
+                    const next = e.target.value as CodexSourcePreference;
+                    cancelPendingTest();
+                    setCodexSource(next);
+                    setCodexStatus(null);
+                    setCodexProbeResult(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+                >
+                  <option value="auto">自动（优先桌面版，校验通过为准）</option>
+                  <option value="desktop">桌面版（Windows 应用包）</option>
+                  <option value="npm">npm 版（全局 CLI）</option>
+                </select>
+                <p className="text-[10.5px] text-[var(--text-muted)] mt-1">
+                  切换来源后请点击「检查连接 / 刷新模型」重新读取该来源的模型与档位；显式选择失败时不会静默切换来源。
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={codexChecking || codexProbing}
+                  onClick={() => void handleCheckCodex()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-emerald-500 font-medium cursor-pointer disabled:opacity-45"
+                >
+                  {codexChecking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />}
+                  <span>检查连接 / 刷新模型</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!codexStatus?.ok || savedModelMissing || codexChecking || codexProbing}
+                  onClick={() => void handleProbeCodexTurn()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="仅发送合成短句，不附带任何真实笔记，可能消耗会员额度"
+                >
+                  {codexProbing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                  <span>实际试问（可能消耗额度）</span>
+                </button>
+              </div>
+
+              <p className="text-[10.5px] text-[var(--text-muted)]">
+                「检查连接 / 刷新模型」仅执行握手、登录类型、路由隔离与分页模型读取（0 次 turn/start）；「实际试问」仅发送合成短句「请仅回复：连接成功」，不附带任何笔记。
+              </p>
+
+              {codexStatus && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] space-y-1.5 ${
+                    (CODEX_STATUS_LABELS[codexStatus.status] || CODEX_STATUS_LABELS.protocol_error).tone
+                  }`}
+                >
+                  <div className="font-semibold flex flex-wrap items-center justify-between gap-2">
+                    <span>{(CODEX_STATUS_LABELS[codexStatus.status] || CODEX_STATUS_LABELS.protocol_error).label}</span>
+                    <span className="opacity-85 font-normal">
+                      {codexStatus.sourceLabel ? `实际来源：${codexStatus.sourceLabel}` : '实际来源：无'}
+                      {codexStatus.version ? ` · codex ${codexStatus.version}` : ''}
+                    </span>
+                  </div>
+                  <div className="leading-relaxed break-words">{codexStatus.message}</div>
+                  {codexStatus.fallbackNote && (
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-amber-800 dark:text-amber-200">
+                      自动回退说明：{codexStatus.fallbackNote}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-1.5 text-[10.5px]">
+                    <span className="px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                      连接：{codexStatus.ok ? '已就绪' : '未就绪'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                      模型列表：{codexStatus.models.length > 0 ? `可见 ${codexStatus.models.length} 个` : '暂无'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                      真实回复：{codexProbeResult?.ok && codexProbeResult.replyVerified ? '已验证成功' : '尚未验证'}
+                    </span>
+                    {codexStatus.defaultModel && (
+                      <span className="px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                        默认模型：{codexStatus.defaultModel}
+                      </span>
+                    )}
+                  </div>
+                  {codexStatus.availableSources && (
+                    <div className="pt-1 border-t border-current/15 space-y-0.5 text-[10.5px] opacity-90">
+                      <div>
+                        桌面版：{codexStatus.availableSources.desktop.available
+                          ? `可用${codexStatus.availableSources.desktop.packageVersion ? `（应用包 ${codexStatus.availableSources.desktop.packageVersion}）` : ''}`
+                          : `不可用（${codexStatus.availableSources.desktop.reason || '未检测到'}）`}
+                      </div>
+                      <div>
+                        npm 版：{codexStatus.availableSources.npm.available
+                          ? '可用'
+                          : `不可用（${codexStatus.availableSources.npm.reason || '未检测到'}）`}
+                      </div>
+                    </div>
+                  )}
+                  {codexStatus.loggedIn && codexStatus.planType && (
+                    <div className="opacity-85">套餐类型：{codexStatus.planType}（不展示邮箱或账户 ID）</div>
+                  )}
+                  {(codexStatus.status === 'not_logged_in' || codexStatus.status === 'api_key_login') && (
+                    <div className="opacity-90">
+                      请在终端运行 <code>codex login</code> 并选择 ChatGPT 登录；切换会影响本机共享登录状态。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {codexProbeResult && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] leading-relaxed break-words space-y-1 ${
+                    codexProbeResult.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {codexProbeResult.ok ? (
+                    <>
+                      <div className="font-semibold">
+                        {codexProbeResult.replyVerified ? '真实回复已验证成功' : '试问已中断'}
+                      </div>
+                      <div>回复：{codexProbeResult.text}</div>
+                      <div className="text-[10.5px] opacity-90 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>来源：{codexProbeResult.sourceLabel || '未知'}{codexProbeResult.version ? ` (${codexProbeResult.version})` : ''}</span>
+                        <span>请求模型：{codexProbeResult.requestedModel || '默认'}</span>
+                        <span>协议返回模型：{codexProbeResult.reportedModel || '服务端未单独返回'}</span>
+                        {(codexProbeResult.requestedEffort || codexProbeResult.reportedEffort) && (
+                          <span>
+                            档位：{codexProbeResult.requestedEffort || '默认'} / {codexProbeResult.reportedEffort || '服务端未单独返回'}
+                          </span>
+                        )}
+                      </div>
+                      {codexProbeResult.fallbackNote && (
+                        <div className="text-[10.5px] opacity-90">自动回退说明：{codexProbeResult.fallbackNote}</div>
+                      )}
+                    </>
+                  ) : (
+                    <div>{codexProbeResult.text}</div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-[var(--text-secondary)] mb-1">模型（来自账号实时列表）</label>
+                  <select
+                    value={codexModel}
+                    onChange={(e) => {
+                      cancelPendingTest();
+                      setCodexProbeResult(null);
+                      setCodexModel(e.target.value);
+                      setCodexEffort('');
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+                  >
+                    <option value="">跟随 Codex 默认模型</option>
+                    {savedModelMissing && (
+                      <option value={codexModel}>{codexModel}（当前不可用，请重选）</option>
+                    )}
+                    {codexModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName || m.id}{m.isDefault ? '（默认）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {savedModelMissing && (
+                    <p className="text-[10.5px] text-rose-600 dark:text-rose-400 mt-1">
+                      之前保存的模型不在当前可用列表中，请重新选择（不会自动降级）。
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block font-medium text-[var(--text-secondary)] mb-1">推理强度</label>
+                  <select
+                    value={codexEffort}
+                    onChange={(e) => {
+                      cancelPendingTest();
+                      setCodexProbeResult(null);
+                      setCodexEffort(e.target.value);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+                  >
+                    <option value="">跟随模型默认档位{selectedCodexModelObj?.defaultReasoningEffort ? `（${selectedCodexModelObj.defaultReasoningEffort}）` : ''}</option>
+                    {supportedEfforts.map((opt) => (
+                      <option key={opt.reasoningEffort} value={opt.reasoningEffort}>
+                        {opt.reasoningEffort}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {codexStatus?.rateLimits ? (
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 text-[11px] space-y-1">
+                  <div className="font-medium text-[var(--text-secondary)]">当前用量快照（按服务端原字段展示，不推算剩余次数）</div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[var(--text-muted)]">
+                    <span>
+                      普通套餐用量：{codexStatus.rateLimits.ordinaryUsageAllowed === true ? '允许' : codexStatus.rateLimits.ordinaryUsageAllowed === false ? '已受限' : '未知'}
+                    </span>
+                    {codexStatus.rateLimits.primary && (
+                      <span>
+                        主窗口（{codexStatus.rateLimits.primary.windowDurationMins ? `${Math.round(codexStatus.rateLimits.primary.windowDurationMins / 60)}h` : '未知'}）：已用 {codexStatus.rateLimits.primary.usedPercent ?? '未知'}%，重置 {formatResetTime(codexStatus.rateLimits.primary.resetsAt)}
+                      </span>
+                    )}
+                    {codexStatus.rateLimits.secondary && (
+                      <span>
+                        次窗口（{codexStatus.rateLimits.secondary.windowDurationMins ? `${Math.round(codexStatus.rateLimits.secondary.windowDurationMins / 1440)}d` : '未知'}）：已用 {codexStatus.rateLimits.secondary.usedPercent ?? '未知'}%，重置 {formatResetTime(codexStatus.rateLimits.secondary.resetsAt)}
+                      </span>
+                    )}
+                    <span>
+                      额外点数：{codexStatus.rateLimits.credits ? (codexStatus.rateLimits.credits.hasCredits ? '已启用/有余额' : '未启用/无余额') : '未知'}
+                    </span>
+                  </div>
+                </div>
+              ) : codexStatus?.rateLimitsError ? (
+                <div className="text-[10.5px] text-[var(--text-muted)]">
+                  用量信息当前未知（{codexStatus.rateLimitsError}）
+                </div>
+              ) : null}
+
+              <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]/70">
+                <div>
+                  <label className="block font-medium text-[var(--text-secondary)] mb-1">默认笔记附带范围</label>
+                  <select
+                    value={codexDefaultScope}
+                    onChange={(e) => setCodexDefaultScope(e.target.value as CodexDefaultScope)}
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none"
+                  >
+                    <option value="none">不附带笔记（推荐默认）</option>
+                    <option value="note">仅当前打开的笔记</option>
+                    <option value="selected">仅手动指定的笔记（最多 5 篇）</option>
+                  </select>
+                </div>
+                <label className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer leading-relaxed">
+                  <input
+                    type="checkbox"
+                    checked={codexConsent}
+                    onChange={(e) => setCodexConsent(e.target.checked)}
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <span>
+                    我已了解：使用本模式提问时，问题、必要对话片段及<strong>我明确选择附带的笔记摘录</strong>会通过本机 Codex 发送至 OpenAI（默认不自动扩大范围，不发送路径、附件或密钥）。
+                  </span>
+                </label>
+              </div>
+            </div>
+          ) : (
+            <>
+              {baseUrl.toLowerCase().includes('generativelanguage.googleapis.com') && (
+                <div className="rounded-xl border border-blue-500/25 bg-blue-500/5 p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-blue-600 dark:text-blue-400">
+                      Gemini 可选模型快捷切换
+                    </span>
+                    <a
+                      href="https://aistudio.google.com/apikey"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[var(--accent)] hover:underline"
+                    >
+                      获取 Gemini API Key ↗
+                    </a>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {GEMINI_MODEL_CHIPS.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          cancelPendingTest();
+                          setTestResult(null);
+                          setModel(m);
+                        }}
+                        className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer ${
+                          model === m
+                            ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:border-[var(--accent)]'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-[var(--text-secondary)] mb-1">API Base URL</label>
+                  <input
+                    value={baseUrl}
+                    onChange={(e) => {
                       cancelPendingTest();
                       setTestResult(null);
-                      setModel(m);
+                      setBaseUrl(e.target.value);
                     }}
-                    className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer ${
-                      model === m
-                        ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:border-[var(--accent)]'
+                    placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-[var(--text-secondary)] mb-1">模型名称 (Model)</label>
+                  <input
+                    value={model}
+                    onChange={(e) => {
+                      cancelPendingTest();
+                      setTestResult(null);
+                      setModel(e.target.value);
+                    }}
+                    placeholder="gemini-3.5-flash-lite / gpt-4o-mini / deepseek-chat"
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                  API Key {settings?.ai.hasApiKey && <span className="text-emerald-500">（当前已配置 {settings.ai.apiKeyPreview}）</span>}
+                </label>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => {
+                    cancelPendingTest();
+                    setTestResult(null);
+                    setApiKey(e.target.value);
+                  }}
+                  placeholder="AIza... 或 AQ.A... 或 sk-...（使用本地 Ollama 可留空）"
+                  className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={testing}
+                  onClick={() => void handleTest()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
+                  <span>测试连通性</span>
+                </button>
+                {testResult && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-[11px] leading-relaxed break-words border space-y-2 ${
+                      testResult.ok
+                        ? 'bg-emerald-500/8 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-rose-500/8 border-rose-500/25 text-rose-600 dark:text-rose-400'
                     }`}
                   >
-                    {m}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-medium text-[var(--text-secondary)] mb-1">API Base URL</label>
-              <input
-                value={baseUrl}
-                onChange={(e) => {
-                  cancelPendingTest();
-                  setTestResult(null);
-                  setBaseUrl(e.target.value);
-                }}
-                placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
-                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--text-secondary)] mb-1">模型名称 (Model)</label>
-              <input
-                value={model}
-                onChange={(e) => {
-                  cancelPendingTest();
-                  setTestResult(null);
-                  setModel(e.target.value);
-                }}
-                placeholder="gemini-3.5-flash-lite / gpt-4o-mini / deepseek-chat"
-                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block font-medium text-[var(--text-secondary)] mb-1">
-              API Key {settings?.ai.hasApiKey && <span className="text-emerald-500">（当前已配置 {settings.ai.apiKeyPreview}）</span>}
-            </label>
-            <input
-              type="password"
-              value={apiKey}
-              onChange={(e) => {
-                cancelPendingTest();
-                setTestResult(null);
-                setApiKey(e.target.value);
-              }}
-              placeholder="AIza... 或 AQ.A... 或 sk-...（使用本地 Ollama 可留空）"
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] focus:outline-none focus:border-[var(--accent)]"
-            />
-          </div>
-
-          <div className="space-y-2">
-            <button
-              type="button"
-              disabled={testing}
-              onClick={() => void handleTest()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
-              <span>测试连通性</span>
-            </button>
-            {testResult && (
-              <div
-                className={`rounded-xl px-3 py-2 text-[11px] leading-relaxed break-words border space-y-2 ${
-                  testResult.ok
-                    ? 'bg-emerald-500/8 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-rose-500/8 border-rose-500/25 text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                <div>{testResult.text}</div>
-                {!testResult.ok && testResult.suggestedModel && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      cancelPendingTest();
-                      setModel(testResult.suggestedModel!);
-                      setTestResult({
-                        ok: true,
-                        text: `已切换到 ${testResult.suggestedModel}（刚才已实测可用），点击「保存设置」生效。`,
-                      });
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white text-[11px] font-medium hover:opacity-90 cursor-pointer"
-                  >
-                    一键切换为 {testResult.suggestedModel}
-                  </button>
+                    <div>{testResult.text}</div>
+                    {!testResult.ok && testResult.suggestedModel && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cancelPendingTest();
+                          setModel(testResult.suggestedModel!);
+                          setTestResult({
+                            ok: true,
+                            text: `已切换到 ${testResult.suggestedModel}（刚才已实测可用），点击「保存设置」生效。`,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white text-[11px] font-medium hover:opacity-90 cursor-pointer"
+                      >
+                        一键切换为 {testResult.suggestedModel}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
+            </>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">

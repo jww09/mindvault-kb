@@ -20,6 +20,22 @@ export function hasParentTraversalSegment(relPath) {
   return normalized.split('/').some((seg) => seg === '..');
 }
 
+/** Disposable pre-publish write buffers only (NEVER matches user `.tmp` files or detached originals). */
+export function isDisposableInternalTempName(name) {
+  const n = String(name || '');
+  if (!n.toLowerCase().endsWith('.tmp')) return false;
+  return (
+    /^\.(?:case|wsnew)-\d+-\d+-[a-z0-9]+\.tmp$/i.test(n) ||
+    /^.+\.\d+\.\d{13,}\.[a-z0-9]{4,6}\.tmp$/i.test(n)
+  );
+}
+
+/** Detached original objects staged during rename/move/trash/save. Must NEVER be ignored as disposable temp files! */
+export function isStagedOriginalTempName(name) {
+  const n = String(name || '');
+  return /^\.(?:fcase|tstage|nstage|caseold|wsold)-\d+-\d+-[a-z0-9]+\.tmp$/i.test(n);
+}
+
 /** Shared rule for vault files/notes: skips dotfiles, ignored dirs at any depth, and ONLY root-level `_templates/`. */
 export function isIncludedVaultEntryRelPath(relPath) {
   const normalized = toPosix(relPath);
@@ -142,6 +158,7 @@ export class VaultService {
     this.restoreGeneration = 0;
     this.restoreInProgress = false;
     this.restoreFailedLock = false;
+    this.skipNextPersistedSwapCheck = false;
     this.__testHooks = options.__testHooks || null;
   }
 
@@ -165,6 +182,118 @@ export class VaultService {
     this.knownFileMeta.clear();
     this.workFileTokens.clear();
     this.knownWorkFileMeta.clear();
+    this.skipNextPersistedSwapCheck = true;
+  }
+
+  getRescueDir() {
+    return path.join(this.dataDir, 'rescue');
+  }
+
+  /**
+   * Restores a detached staged original back to its original path exclusively (never overwriting an intruder).
+   * If restoring fails, atomically moves it into persistent `data/rescue/` with metadata.
+   * If rescue ALSO fails, leaves `absStaged` untouched and returns both paths so nothing is ever lost.
+   */
+  async restoreStagedOrRescue(absStaged, absOriginal, { reason = 'operation_failed', originalRelPath = '', expectedHash = null } = {}) {
+    let restoreError = null;
+    try {
+      await fs.link(absStaged, absOriginal);
+      if (expectedHash) {
+        try {
+          const checkBuf = await fs.readFile(absOriginal);
+          if (this.computeRawHash(checkBuf.toString('utf8')) !== expectedHash) {
+            throw new Error('回写原件哈希校验不一致');
+          }
+        } catch (vErr) {
+          restoreError = vErr.message;
+          return { restored: false, rescuePath: null, stagedPath: absStaged, restoreError, rescueError: null };
+        }
+      }
+      await fs.unlink(absStaged).catch(() => {});
+      return { restored: true, rescuePath: null, stagedPath: null, restoreError: null, rescueError: null };
+    } catch (linkErr) {
+      restoreError = linkErr.code === 'EEXIST'
+        ? `原路径已被外部文件占用未覆盖`
+        : (linkErr.message || String(linkErr));
+    }
+
+    // Layer 2: Move detached original into persistent data/rescue/ (fs.rename does NOT require fs.readFile!).
+    const rescueDir = this.getRescueDir();
+    const origBase = path.basename(originalRelPath || absOriginal || 'original');
+    const safeName = sanitizeFilename(origBase) || 'original';
+    const rescueFileName = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}`;
+    const absRescue = path.join(rescueDir, rescueFileName);
+    let rescueError = null;
+    try {
+      await fs.mkdir(rescueDir, { recursive: true });
+      try {
+        await fs.rename(absStaged, absRescue);
+      } catch (renErr) {
+        if (renErr.code === 'EXDEV') {
+          await fs.copyFile(absStaged, absRescue, fsConstants.COPYFILE_EXCL);
+          const [srcBuf, dstBuf] = await Promise.all([fs.readFile(absStaged), fs.readFile(absRescue)]);
+          if (crypto.createHash('sha256').update(srcBuf).digest('hex') !== crypto.createHash('sha256').update(dstBuf).digest('hex')) {
+            await fs.unlink(absRescue).catch(() => {});
+            throw new Error('跨卷迁入救援目录校验不一致');
+          }
+          await fs.unlink(absStaged).catch(() => {});
+        } else {
+          throw renErr;
+        }
+      }
+      let size = null;
+      let sha256 = null;
+      try {
+        const st = await fs.stat(absRescue);
+        size = st.size;
+      } catch {
+        // optional
+      }
+      try {
+        const buf = await fs.readFile(absRescue);
+        sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      } catch {
+        // optional when read fails
+      }
+      await fs.writeFile(
+        `${absRescue}.meta.json`,
+        JSON.stringify(
+          {
+            originalRelPath: originalRelPath || path.relative(this.vaultDir, absOriginal).replace(/\\/g, '/'),
+            reason,
+            stagedPath: absStaged,
+            rescuePath: absRescue,
+            restoreError,
+            size,
+            sha256,
+            savedAt: new Date().toISOString(),
+          },
+          null,
+          2
+        ),
+        'utf8'
+      ).catch(() => {});
+      return { restored: false, rescuePath: absRescue, stagedPath: absStaged, restoreError, rescueError: null };
+    } catch (rErr) {
+      rescueError = rErr.message || String(rErr);
+      // Layer 3: Never unlink absStaged if both restore AND rescue failed!
+      return { restored: false, rescuePath: null, stagedPath: absStaged, restoreError, rescueError };
+    }
+  }
+
+  attachRescueOutcome(err, outcome, label = '原路径') {
+    if (!outcome || outcome.restored) return err;
+    if (outcome.rescuePath) {
+      err.rescuePath = outcome.rescuePath;
+      err.restoreError = outcome.restoreError;
+      err.message = `${err.message}（${label} ${outcome.restoreError}，原件已安全保全至 ${outcome.rescuePath}）`;
+    } else {
+      err.stagedPath = outcome.stagedPath;
+      err.restoreError = outcome.restoreError;
+      err.rescueError = outcome.rescueError;
+      err.message = `${err.message}（${label} ${outcome.restoreError}，且迁入救援目录失败：${outcome.rescueError}；原件仍保留于 ${outcome.stagedPath}，请勿删除）`;
+    }
+    return err;
   }
 
   getWorkFileToken(fileId) {
@@ -277,20 +406,21 @@ export class VaultService {
       return {
         version: 2,
         byPath: parsed?.byPath && typeof parsed.byPath === 'object' ? parsed.byPath : {},
+        metaByPath: parsed?.metaByPath && typeof parsed.metaByPath === 'object' ? parsed.metaByPath : {},
         detachedLegacyKeys:
           parsed?.detachedLegacyKeys && typeof parsed.detachedLegacyKeys === 'object'
             ? parsed.detachedLegacyKeys
             : {},
       };
     } catch {
-      return { version: 2, byPath: {}, detachedLegacyKeys: {} };
+      return { version: 2, byPath: {}, metaByPath: {}, detachedLegacyKeys: {} };
     }
   }
 
   async writeHistoryIndex(index) {
     await fs.mkdir(this.historyDir, { recursive: true });
     const target = this.getHistoryIndexPath();
-    const tmp = `${target}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     await fs.writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
     await fs.rename(tmp, target);
   }
@@ -671,7 +801,7 @@ export class VaultService {
       const entries = await fs.readdir(absDir, { withFileTypes: true });
       for (const entry of entries) {
         if (entry.name.startsWith('.') && entry.name !== '.gitkeep') continue;
-        if (entry.name.endsWith('.tmp')) continue;
+        if (isDisposableInternalTempName(entry.name)) continue;
         const absChild = path.join(absDir, entry.name);
         const relChild = relDir ? `${relDir}/${entry.name}` : entry.name;
 
@@ -838,31 +968,46 @@ export class VaultService {
     this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
     this.backlinks = nextBacklinks;
     this.tags = nextTags;
-    // Detect external move-and-replace (e.g. Z.md moved to ZZ.md, then brand-new Z.md created at Z.md)
-    // Normal external atomic saves replace Z.md without leaving a new sibling path holding Z.md's old inode or content hash.
-    const newlyAppearedInos = new Set();
-    const newlyAppearedHashes = new Set();
-    for (const [id, meta] of nextFileMeta.entries()) {
-      if (!this.knownFileMeta.has(id)) {
-        if (meta.ino) newlyAppearedInos.add(meta.ino);
-        if (meta.rawHash) newlyAppearedHashes.add(meta.rawHash);
-      }
-    }
+    // Detect external move-and-replace INCLUDING swaps/rotations among already-indexed paths (Z <-> B, A -> B -> C -> A)
+    // and persisted metaByPath across server restarts!
+    const historyIndexBefore = await this.readHistoryIndex();
+    const skipSwapCheck = this.skipNextPersistedSwapCheck;
+    this.skipNextPersistedSwapCheck = false;
+    const prevMetaMap =
+      this.knownFileMeta.size > 0
+        ? this.knownFileMeta
+        : skipSwapCheck
+          ? new Map()
+          : new Map(Object.entries(historyIndexBefore.metaByPath || {}));
+
     const externallyReplacedPaths = new Set();
-    for (const [id, prevMeta] of this.knownFileMeta.entries()) {
-      if (!nextFileMeta.has(id)) continue;
-      const curMeta = nextFileMeta.get(id);
-      const changedIdentity = Boolean(
-        (prevMeta.ino && curMeta.ino && prevMeta.ino !== curMeta.ino) ||
-          prevMeta.rawHash !== curMeta.rawHash
-      );
-      if (!changedIdentity) continue;
-      const oldMovedElsewhere = Boolean(
-        (prevMeta.ino && newlyAppearedInos.has(prevMeta.ino)) ||
-          (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash && newlyAppearedHashes.has(prevMeta.rawHash))
-      );
-      if (oldMovedElsewhere) {
-        externallyReplacedPaths.add(id);
+    if (!skipSwapCheck && prevMetaMap.size > 0) {
+      for (const [id, prevMeta] of prevMetaMap.entries()) {
+        if (!prevMeta || !nextFileMeta.has(id)) continue;
+        const curMeta = nextFileMeta.get(id);
+        const changedIdentity = Boolean(
+          (prevMeta.ino && curMeta.ino && prevMeta.ino !== curMeta.ino) ||
+            prevMeta.rawHash !== curMeta.rawHash
+        );
+        if (!changedIdentity) continue;
+        let oldMovedElsewhere = false;
+        for (const [otherId, otherMeta] of nextFileMeta.entries()) {
+          if (otherId === id) continue;
+          if (prevMeta.ino && otherMeta.ino && otherMeta.ino === prevMeta.ino) {
+            oldMovedElsewhere = true;
+            break;
+          }
+          if (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash && otherMeta.rawHash === prevMeta.rawHash) {
+            const otherPrev = prevMetaMap.get(otherId);
+            if (!otherPrev || otherPrev.rawHash !== prevMeta.rawHash) {
+              oldMovedElsewhere = true;
+              break;
+            }
+          }
+        }
+        if (oldMovedElsewhere) {
+          externallyReplacedPaths.add(id);
+        }
       }
     }
 
@@ -873,7 +1018,7 @@ export class VaultService {
     }
 
     // Prune identities for paths that disappeared; align with persistent history `_index.json` docId so tokens survive restart!
-    const historyIndex = await this.readHistoryIndex();
+    const historyIndex = externallyReplacedPaths.size > 0 ? await this.readHistoryIndex() : historyIndexBefore;
     const byPath = historyIndex.byPath || {};
     for (const knownId of Array.from(this.pathIdentities.keys())) {
       if (!nextNotes.has(knownId)) this.pathIdentities.delete(knownId);
@@ -889,26 +1034,48 @@ export class VaultService {
     }
     this.knownFileMeta = nextFileMeta;
 
-    // Also track external move-and-replace on work files so stale fileTokens are rejected!
-    const newWorkInos = new Set();
-    const newWorkHashes = new Set();
-    for (const [id, meta] of nextWorkFileMeta.entries()) {
-      if (!this.knownWorkFileMeta.has(id)) {
-        if (meta.ino) newWorkInos.add(meta.ino);
-        if (meta.rawHash) newWorkHashes.add(meta.rawHash);
+    // Persist note metaByPath (ino + rawHash) so swaps performed while server was stopped are still detected on restart!
+    if (nextFileMeta.size > 0 || (historyIndex.metaByPath && Object.keys(historyIndex.metaByPath).length > 0)) {
+      const nextMetaObj = {};
+      for (const [id, meta] of Array.from(nextFileMeta.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+        nextMetaObj[id] = { ino: meta.ino, rawHash: meta.rawHash };
+      }
+      if (JSON.stringify(historyIndex.metaByPath || {}) !== JSON.stringify(nextMetaObj)) {
+        await this.withHistoryIndexLock(async () => {
+          const freshIdx = await this.readHistoryIndex();
+          freshIdx.metaByPath = nextMetaObj;
+          await this.writeHistoryIndex(freshIdx);
+        });
       }
     }
+
+    // Also track external move-and-replace on work files INCLUDING swaps among already-indexed paths!
     for (const knownId of Array.from(this.workFileTokens.keys())) {
       if (!nextFiles.has(knownId)) this.workFileTokens.delete(knownId);
     }
     for (const [id, prevMeta] of this.knownWorkFileMeta.entries()) {
       if (!nextWorkFileMeta.has(id)) continue;
       const curMeta = nextWorkFileMeta.get(id);
-      const changed = Boolean((prevMeta.ino && curMeta.ino && prevMeta.ino !== curMeta.ino) || (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash));
-      const movedElsewhere = changed && Boolean(
-        (prevMeta.ino && newWorkInos.has(prevMeta.ino)) ||
-          (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash && newWorkHashes.has(prevMeta.rawHash))
+      const changed = Boolean(
+        (prevMeta.ino && curMeta.ino && prevMeta.ino !== curMeta.ino) ||
+          (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash)
       );
+      if (!changed) continue;
+      let movedElsewhere = false;
+      for (const [otherId, otherMeta] of nextWorkFileMeta.entries()) {
+        if (otherId === id) continue;
+        if (prevMeta.ino && otherMeta.ino && otherMeta.ino === prevMeta.ino) {
+          movedElsewhere = true;
+          break;
+        }
+        if (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash && otherMeta.rawHash === prevMeta.rawHash) {
+          const otherPrev = this.knownWorkFileMeta.get(otherId);
+          if (!otherPrev || otherPrev.rawHash !== prevMeta.rawHash) {
+            movedElsewhere = true;
+            break;
+          }
+        }
+      }
       if (movedElsewhere) {
         this.workFileTokens.set(id, this.newWorkFileToken());
       }
@@ -1572,39 +1739,77 @@ export class VaultService {
       const diskIno = diskStat.ino !== 0n ? String(diskStat.ino) : '';
       const prevMeta = this.knownFileMeta.get(cleanId);
 
-      // P1-1: Detect unindexed external move-and-replace (Z.md -> ZZ.md + new Z.md) BEFORE watcher refreshes!
-      if (prevMeta && ((prevMeta.ino && diskIno && prevMeta.ino !== diskIno) || prevMeta.rawHash !== diskHash)) {
+      // P1-1 & P1-2: Detect unindexed move-and-replace AND swaps/rotations among ALREADY-INDEXED paths (Z <-> B, A -> B -> C -> A)!
+      const changedIdentity = Boolean(
+        prevMeta && ((prevMeta.ino && diskIno && prevMeta.ino !== diskIno) || prevMeta.rawHash !== diskHash)
+      );
+      if (changedIdentity) {
         const diskMdPaths = await this.listMarkdownRelPathsOnDisk();
-        let movedElsewhere = false;
-        for (const otherRel of diskMdPaths) {
-          if (otherRel === cleanId || this.knownFileMeta.has(otherRel)) continue;
-          const absOther = this.resolveSafePath(otherRel);
-          try {
-            const otherStat = await fs.stat(absOther, { bigint: true });
-            const otherIno = otherStat.ino !== 0n ? String(otherStat.ino) : '';
-            if (prevMeta.ino && otherIno && otherIno === prevMeta.ino) {
-              movedElsewhere = true;
+        const findMovedTarget = async (srcId, srcPrevMeta, srcCurHash) => {
+          for (const otherRel of diskMdPaths) {
+            if (otherRel === srcId) continue;
+            const absOther = this.resolveSafePath(otherRel);
+            try {
+              const otherStat = await fs.stat(absOther, { bigint: true });
+              const otherIno = otherStat.ino !== 0n ? String(otherStat.ino) : '';
+              if (srcPrevMeta.ino && otherIno && otherIno === srcPrevMeta.ino) {
+                return otherRel;
+              }
+              if (srcPrevMeta.rawHash && srcCurHash !== srcPrevMeta.rawHash) {
+                const otherPrev = this.knownFileMeta.get(otherRel);
+                if (!otherPrev || otherPrev.rawHash !== srcPrevMeta.rawHash) {
+                  const otherRaw = await fs.readFile(absOther, 'utf8');
+                  if (this.computeRawHash(otherRaw) === srcPrevMeta.rawHash) {
+                    return otherRel;
+                  }
+                }
+              }
+            } catch {
+              // ignore transient file
+            }
+          }
+          return null;
+        };
+
+        const firstTarget = await findMovedTarget(cleanId, prevMeta, diskHash);
+        if (firstTarget) {
+          // Rotate docId + refresh knownFileMeta across the entire displaced swap/rotation chain
+          // so stale tokens on B.md / C.md are ALSO rejected after Z.md's check!
+          const rotated = new Map(); // id -> { ino, rawHash }
+          rotated.set(cleanId, { ino: diskIno, birthtimeMs: Number(diskStat.birthtimeMs), rawHash: diskHash });
+          let nextId = firstTarget;
+          const seenChain = new Set([cleanId]);
+          while (nextId && !seenChain.has(nextId) && this.knownFileMeta.has(nextId)) {
+            seenChain.add(nextId);
+            const nextPrev = this.knownFileMeta.get(nextId);
+            try {
+              const nextAbs = this.resolveSafePath(nextId);
+              const [ns, nr] = await Promise.all([
+                fs.stat(nextAbs, { bigint: true }),
+                fs.readFile(nextAbs, 'utf8'),
+              ]);
+              const nextIno = ns.ino !== 0n ? String(ns.ino) : '';
+              const nextHash = this.computeRawHash(nr);
+              const movedTo = await findMovedTarget(nextId, nextPrev, nextHash);
+              if (!movedTo) break;
+              rotated.set(nextId, { ino: nextIno, birthtimeMs: Number(ns.birthtimeMs), rawHash: nextHash });
+              nextId = movedTo;
+            } catch {
               break;
             }
-            if (prevMeta.rawHash && diskHash !== prevMeta.rawHash) {
-              const otherRaw = await fs.readFile(absOther, 'utf8');
-              if (this.computeRawHash(otherRaw) === prevMeta.rawHash) {
-                movedElsewhere = true;
-                break;
-              }
-            }
-          } catch {
-            // ignore transient file
           }
-        }
-        if (movedElsewhere) {
-          const freshDocId = await this.registerNewNoteHistoryIdentity(cleanId);
-          this.pathIdentities.set(cleanId, `dt-g${this.restoreGeneration}-${freshDocId}`);
+
+          for (const [rotId, rotMeta] of rotated.entries()) {
+            const freshDocId = await this.registerNewNoteHistoryIdentity(rotId);
+            this.pathIdentities.set(rotId, `dt-g${this.restoreGeneration}-${freshDocId}`);
+            this.knownFileMeta.set(rotId, rotMeta);
+          }
+
           const idErr = this.buildConflictError(
             cleanId,
             diskRaw,
             diskHash,
-            '原路径上的文档已被外部移走并替换为新文件，已拒绝修改，请刷新后重试'
+            '原路径上的文档已被外部移走或与其他文档互换，已拒绝修改，请刷新后重试'
           );
           idErr.errorCode = 'doc_identity_changed';
           throw idErr;
@@ -1728,7 +1933,7 @@ export class VaultService {
           await walk(absChild, relChild);
         } else if (ent.isFile()) {
           const lower = ent.name.toLowerCase();
-          if (lower.endsWith('.md') || lower.endsWith('.tmp')) continue;
+          if (lower.endsWith('.md') || isDisposableInternalTempName(ent.name)) continue;
           out.push(relChild);
         }
       }
@@ -1983,31 +2188,41 @@ export class VaultService {
             let oldRestored = false;
             if (stagedOld) {
               if (publishedNew) {
-                // Only remove published target if we can exclusively restore original back to oldId first!
+                // Only remove published target if we can confirm it's still our written copy!
                 const canRestoreAfterRemove = await fs.readFile(absNew, 'utf8').then(
                   (cur) => this.computeRawHash(cur) === updatedRawHash,
                   () => false
                 );
                 if (canRestoreAfterRemove) {
                   await fs.unlink(absNew).catch(() => {});
-                  try {
-                    await fs.link(absStaged, absOld);
-                    oldRestored = true;
-                    await fs.unlink(absStaged).catch(() => {});
-                  } catch (restoreErr) {
-                    notes.push(`原路径 ${oldId} 恢复失败（未覆盖外部文件），可恢复原件仍保留于 ${absStaged}：${restoreErr.message}`);
+                  const out = await this.restoreStagedOrRescue(absStaged, absOld, {
+                    reason: 'note_case_rename_rollback',
+                    originalRelPath: oldId,
+                    expectedHash: liveOldHash,
+                  });
+                  oldRestored = out.restored;
+                  if (!out.restored) {
+                    this.attachRescueOutcome(err, out, `原路径 ${oldId}`);
                   }
                 } else {
-                  notes.push(`目标 ${nextId} 期间被外部修改，未删除；可恢复原件仍保留于 ${absStaged}`);
+                  const out = await this.restoreStagedOrRescue(absStaged, absOld, {
+                    reason: 'note_case_rename_target_changed',
+                    originalRelPath: oldId,
+                    expectedHash: liveOldHash,
+                  });
+                  oldRestored = out.restored;
+                  notes.push(`目标 ${nextId} 期间被外部修改，未删除`);
+                  if (!out.restored) this.attachRescueOutcome(err, out, `原路径 ${oldId}`);
                 }
               } else {
-                // Target was NOT published by us -> try exclusive restore back to oldId (never overwrite intruder!)
-                try {
-                  await fs.link(absStaged, absOld);
-                  oldRestored = true;
-                  await fs.unlink(absStaged).catch(() => {});
-                } catch (restoreErr) {
-                  notes.push(`原路径 ${oldId} 已被外部文件占用（未覆盖），可恢复原件仍安全保留于 ${absStaged}`);
+                // Target was NOT published by us -> try exclusive restore back to oldId, else rescue!
+                const out = await this.restoreStagedOrRescue(absStaged, absOld, {
+                  reason: 'note_case_rename_publish_failed',
+                  originalRelPath: oldId,
+                });
+                oldRestored = out.restored;
+                if (!out.restored) {
+                  this.attachRescueOutcome(err, out, `原路径 ${oldId}`);
                 }
               }
             }
@@ -2061,12 +2276,13 @@ export class VaultService {
             const notes = [];
             let oldRestored = !stagedOld;
             if (stagedOld) {
-              try {
-                await fs.link(absStaged, absOld);
-                oldRestored = true;
-                await fs.unlink(absStaged).catch(() => {});
-              } catch (restoreErr) {
-                notes.push(`原路径 ${oldId} 已被外部文件占用（未覆盖），可恢复原件仍保留于 ${absStaged}：${restoreErr.message}`);
+              const out = await this.restoreStagedOrRescue(absStaged, absOld, {
+                reason: 'note_move_stage_failed',
+                originalRelPath: oldId,
+              });
+              oldRestored = out.restored;
+              if (!out.restored) {
+                this.attachRescueOutcome(err, out, `原路径 ${oldId}`);
               }
             }
             if (oldRestored) {
@@ -2088,22 +2304,16 @@ export class VaultService {
             await fs.unlink(absStaged).catch(() => {});
           } catch (histErr) {
             // ONLY delete target copy if we CONFIRMED the staged original was exclusively restored to absOld!
-            let oldRestored = false;
             const rollbackNotes = [];
-            try {
-              await fs.link(absStaged, absOld);
-              const verifyOld = await fs.readFile(absOld, 'utf8');
-              if (this.computeRawHash(verifyOld) !== liveOldHash) {
-                throw new Error('回写原件哈希校验不一致');
-              }
-              oldRestored = true;
-              await fs.unlink(absStaged).catch(() => {});
-            } catch (restoreErr) {
-              rollbackNotes.push(
-                restoreErr.code === 'EEXIST'
-                  ? `原路径 ${oldId} 已被外部新文件占用（未覆盖），已保留目标副本 ${nextId} 及暂存原件 ${absStaged}`
-                  : `原路径 ${oldId} 恢复失败（${restoreErr.message}），已保留目标副本 ${nextId} 及暂存原件 ${absStaged}`
-              );
+            const outcome = await this.restoreStagedOrRescue(absStaged, absOld, {
+              reason: 'note_move_history_migration_failed',
+              originalRelPath: oldId,
+              expectedHash: liveOldHash,
+            });
+            const oldRestored = outcome.restored;
+            if (!oldRestored) {
+              this.attachRescueOutcome(histErr, outcome, `原路径 ${oldId}`);
+              rollbackNotes.push(`已保留目标副本 ${nextId}`);
             }
             if (oldRestored) {
               const targetWarning = await safeRemoveCreatedTarget();
@@ -2375,57 +2585,60 @@ export class VaultService {
     };
   }
 
-  async moveFileExclusiveToTrash(absSrc, absTrash, expectedHash = null) {
-    // P0-4: Atomically move actual source object into private staging FIRST — NEVER unlink(absSrc) after linking!
+  async moveFileExclusiveToTrash(absSrc, absTrash, expectedHash = null, originalRelPath = '') {
+    // P0-3 & P0-4: Atomically move actual source object into private staging FIRST,
+    // and wrap EVERY post-stage operation (read, hash check, link/copy, verify) in restoreStagedOrRescue!
     const absStaged = path.join(
       path.dirname(absSrc),
       `.tstage-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.tmp`
     );
     await fs.rename(absSrc, absStaged);
-    const restoreStagedOrThrow = async (baseErr) => {
-      try {
-        await fs.link(absStaged, absSrc);
-        await fs.unlink(absStaged).catch(() => {});
-      } catch (restoreErr) {
-        baseErr.message = `${baseErr.message}（原路径已被外部文件占用未覆盖，原件仍安全保留于 ${absStaged}）`;
-      }
+    const restoreStagedOrThrow = async (baseErr, reason = 'trash_failed') => {
+      const outcome = await this.restoreStagedOrRescue(absStaged, absSrc, {
+        reason,
+        originalRelPath: originalRelPath || path.relative(this.vaultDir, absSrc).replace(/\\/g, '/'),
+      });
+      this.attachRescueOutcome(baseErr, outcome, '原路径');
       throw baseErr;
     };
 
-    const stagedBuf = await fs.readFile(absStaged);
-    const stagedHash = this.computeRawHash(stagedBuf.toString('utf8'));
-    if (expectedHash && stagedHash !== expectedHash) {
-      await restoreStagedOrThrow(
-        this.buildConflictError(absSrc, stagedBuf.toString('utf8'), stagedHash, '磁盘文件已被外部修改，已取消删除，请刷新后重试')
-      );
-    }
-
-    let usedLink = false;
+    let stagedBuf;
     try {
-      await fs.link(absStaged, absTrash);
-      usedLink = true;
-    } catch (linkErr) {
-      if (linkErr.code === 'EEXIST') {
-        await restoreStagedOrThrow(linkErr);
+      stagedBuf = await fs.readFile(absStaged);
+      const stagedHash = this.computeRawHash(stagedBuf.toString('utf8'));
+      if (expectedHash && stagedHash !== expectedHash) {
+        await restoreStagedOrThrow(
+          this.buildConflictError(absSrc, stagedBuf.toString('utf8'), stagedHash, '磁盘文件已被外部修改，已取消删除，请刷新后重试'),
+          'trash_hash_mismatch'
+        );
       }
-      try {
-        await fs.copyFile(absStaged, absTrash, fsConstants.COPYFILE_EXCL);
-      } catch (cpErr) {
-        await restoreStagedOrThrow(cpErr);
-      }
-    }
 
-    if (!usedLink) {
-      const trashBuf = await fs.readFile(absTrash);
-      const srcSha = crypto.createHash('sha256').update(stagedBuf).digest('hex');
-      const dstSha = crypto.createHash('sha256').update(trashBuf).digest('hex');
-      if (srcSha !== dstSha) {
-        await fs.unlink(absTrash).catch(() => {});
-        await restoreStagedOrThrow(new Error('移入回收站校验不一致，已取消删除以保护原文件'));
+      let usedLink = false;
+      try {
+        await fs.link(absStaged, absTrash);
+        usedLink = true;
+      } catch (linkErr) {
+        if (linkErr.code === 'EEXIST') {
+          throw linkErr;
+        }
+        await fs.copyFile(absStaged, absTrash, fsConstants.COPYFILE_EXCL);
       }
+
+      if (!usedLink) {
+        const trashBuf = await fs.readFile(absTrash);
+        const srcSha = crypto.createHash('sha256').update(stagedBuf).digest('hex');
+        const dstSha = crypto.createHash('sha256').update(trashBuf).digest('hex');
+        if (srcSha !== dstSha) {
+          await fs.unlink(absTrash).catch(() => {});
+          throw new Error('移入回收站校验不一致，已取消删除以保护原文件');
+        }
+      }
+      await fs.unlink(absStaged).catch(() => {});
+      return stagedBuf;
+    } catch (err) {
+      if (err.rescuePath || err.stagedPath) throw err;
+      await restoreStagedOrThrow(err, 'trash_stage_error');
     }
-    await fs.unlink(absStaged).catch(() => {});
-    return stagedBuf;
   }
 
   async deleteNote(id, { permanent = false, expectedHash } = {}) {
@@ -2476,7 +2689,7 @@ export class VaultService {
         const trashFileName = `${trashId}--${fileName}`;
         const absTrashFile = path.join(this.getTrashDir(), trashFileName);
 
-        await this.moveFileExclusiveToTrash(absFile, absTrashFile, expectedHash || null);
+        await this.moveFileExclusiveToTrash(absFile, absTrashFile, expectedHash || null, cleanId);
 
         let historyDocId = null;
         try {
@@ -2854,30 +3067,65 @@ export class VaultService {
 
     if (prevMeta && ((prevMeta.ino && diskIno && prevMeta.ino !== diskIno) || (prevMeta.rawHash && prevMeta.rawHash !== diskHash))) {
       const diskWorkPaths = await this.listWorkFileRelPathsOnDisk();
-      for (const otherRel of diskWorkPaths) {
-        if (otherRel === cleanId || this.knownWorkFileMeta.has(otherRel)) continue;
-        try {
-          const sibAbs = this.resolveSafePath(otherRel);
-          const sibStat = await fs.stat(sibAbs, { bigint: true });
-          const sibIno = sibStat.ino !== 0n ? String(sibStat.ino) : '';
-          if (prevMeta.ino && sibIno && sibIno === prevMeta.ino) {
-            movedElsewhere = true;
+      const findMovedWorkTarget = async (srcId, srcPrevMeta, srcCurHash) => {
+        for (const otherRel of diskWorkPaths) {
+          if (otherRel === srcId) continue;
+          try {
+            const sibAbs = this.resolveSafePath(otherRel);
+            const sibStat = await fs.stat(sibAbs, { bigint: true });
+            const sibIno = sibStat.ino !== 0n ? String(sibStat.ino) : '';
+            if (srcPrevMeta.ino && sibIno && sibIno === srcPrevMeta.ino) {
+              return otherRel;
+            }
+            if (
+              srcPrevMeta.rawHash &&
+              srcCurHash !== srcPrevMeta.rawHash &&
+              Number(sibStat.size) <= 5 * 1024 * 1024 &&
+              classifyWorkFile(otherRel).editable
+            ) {
+              const otherPrev = this.knownWorkFileMeta.get(otherRel);
+              if (!otherPrev || otherPrev.rawHash !== srcPrevMeta.rawHash) {
+                const sibRaw = await fs.readFile(sibAbs, 'utf8');
+                if (this.computeRawHash(sibRaw) === srcPrevMeta.rawHash) {
+                  return otherRel;
+                }
+              }
+            }
+          } catch {
+            // ignore transient
+          }
+        }
+        return null;
+      };
+
+      const firstTarget = await findMovedWorkTarget(cleanId, prevMeta, diskHash);
+      if (firstTarget) {
+        movedElsewhere = true;
+        // Also rotate displaced indexed paths along the swap chain
+        let nextId = firstTarget;
+        const seenChain = new Set([cleanId]);
+        while (nextId && !seenChain.has(nextId) && this.knownWorkFileMeta.has(nextId)) {
+          seenChain.add(nextId);
+          const nextPrev = this.knownWorkFileMeta.get(nextId);
+          try {
+            const nextAbs = this.resolveSafePath(nextId);
+            const [ns, nr] = await Promise.all([
+              fs.stat(nextAbs, { bigint: true }),
+              fs.readFile(nextAbs, 'utf8'),
+            ]);
+            const nextHash = this.computeRawHash(nr);
+            const movedTo = await findMovedWorkTarget(nextId, nextPrev, nextHash);
+            if (!movedTo) break;
+            this.workFileTokens.set(nextId, this.newWorkFileToken());
+            this.knownWorkFileMeta.set(nextId, {
+              ino: ns.ino !== 0n ? String(ns.ino) : '',
+              birthtimeMs: Number(ns.birthtimeMs),
+              rawHash: nextHash,
+            });
+            nextId = movedTo;
+          } catch {
             break;
           }
-          if (
-            prevMeta.rawHash &&
-            diskHash !== prevMeta.rawHash &&
-            Number(sibStat.size) <= 5 * 1024 * 1024 &&
-            classifyWorkFile(otherRel).editable
-          ) {
-            const sibRaw = await fs.readFile(sibAbs, 'utf8');
-            if (this.computeRawHash(sibRaw) === prevMeta.rawHash) {
-              movedElsewhere = true;
-              break;
-            }
-          }
-        } catch {
-          // ignore transient
         }
       }
     }
@@ -3007,25 +3255,121 @@ export class VaultService {
       const entry = this.getFile(cleanId);
       if (entry && !entry.editable) throw new Error('该文件类型不支持在线编辑');
       const nextText = String(content ?? '');
-      const tmpPath = `${absPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-      await fs.writeFile(tmpPath, nextText, 'utf8');
+      const diskIno = diskStat.ino !== 0n ? String(diskStat.ino) : '';
+      const dirName = path.dirname(absPath);
+      const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      // P0-2: Write new bytes to disposable `.wsnew-*`, detach actual current target to `.wsold-*`,
+      // verify detached object matches `diskHash` & inode, then publish EXCLUSIVELY via `fs.link`!
+      // NEVER perform overwriting `fs.rename(tmpPath, absPath)`!
+      const absNewTmp = path.join(dirName, `.wsnew-${stamp}.tmp`);
+      const absStagedOld = path.join(dirName, `.wsold-${stamp}.tmp`);
+      let stagedOld = false;
+      let publishedNew = false;
+
+      await fs.writeFile(absNewTmp, nextText, { encoding: 'utf8', flag: 'wx' });
       try {
-        const liveBeforeRename = await fs.readFile(absPath, 'utf8');
-        const beforeHash = this.computeRawHash(liveBeforeRename);
-        if (beforeHash !== diskHash) {
-          const raceErr = new Error(`保存前检测到工作文件「${cleanId}」被外部再次修改，已取消覆盖`);
+        await this.__testHooks?.beforeWorkFileStage?.({ id: cleanId, absPath, absNewTmp, absStagedOld });
+        this.markInternalWrite();
+        try {
+          await fs.rename(absPath, absStagedOld);
+          stagedOld = true;
+        } catch (renErr) {
+          if (renErr.code === 'ENOENT') {
+            const delErr = new Error(`工作文件已被外部删除或移动，未重建原路径: ${cleanId}`);
+            delErr.status = 409;
+            delErr.conflict = true;
+            delErr.deletedExternally = true;
+            delErr.errorCode = 'deleted_externally';
+            throw delErr;
+          }
+          throw renErr;
+        }
+
+        const [stagedStat, stagedRaw] = await Promise.all([
+          fs.stat(absStagedOld, { bigint: true }),
+          fs.readFile(absStagedOld, 'utf8'),
+        ]);
+        const stagedHash = this.computeRawHash(stagedRaw);
+        const stagedIno = stagedStat.ino !== 0n ? String(stagedStat.ino) : '';
+        if (stagedHash !== diskHash || (diskIno && stagedIno && stagedIno !== diskIno)) {
+          // External process replaced absPath right before staging! Restore the detached EXTERNAL object exclusively!
+          const outcome = await this.restoreStagedOrRescue(absStagedOld, absPath, {
+            reason: 'work_file_save_pre_stage_replaced',
+            originalRelPath: cleanId,
+          });
+          stagedOld = false;
+          const liveNowRaw = outcome.restored ? stagedRaw : await fs.readFile(absPath, 'utf8').catch(() => stagedRaw);
+          const liveNowHash = this.computeRawHash(liveNowRaw);
+          const raceErr = new Error(`保存前检测到工作文件「${cleanId}」被外部原子替换，已取消覆盖并保留外部内容`);
           raceErr.status = 409;
           raceErr.conflict = true;
-          raceErr.errorCode = 'hash_mismatch';
-          raceErr.diskHash = beforeHash;
-          raceErr.diskContent = liveBeforeRename;
-          raceErr.diskFileToken = this.getWorkFileToken(cleanId);
+          raceErr.errorCode = stagedIno && diskIno && stagedIno !== diskIno ? 'file_identity_changed' : 'hash_mismatch';
+          raceErr.diskHash = liveNowHash;
+          raceErr.diskContent = liveNowRaw;
+          raceErr.diskFileToken = this.newWorkFileToken();
+          this.workFileTokens.set(cleanId, raceErr.diskFileToken);
+          this.attachRescueOutcome(raceErr, outcome, `原路径 ${cleanId}`);
           throw raceErr;
         }
-        this.markInternalWrite();
-        await fs.rename(tmpPath, absPath);
+
+        await this.__testHooks?.beforeWorkFilePublish?.({ id: cleanId, absPath, absNewTmp, absStagedOld });
+        let usedLink = false;
+        try {
+          await fs.link(absNewTmp, absPath);
+          usedLink = true;
+          publishedNew = true;
+        } catch (linkErr) {
+          if (linkErr.code === 'EEXIST') {
+            // Brand-new external file appeared at absPath AFTER we detached old file! NEVER overwrite it!
+            const outcome = await this.restoreStagedOrRescue(absStagedOld, absPath, {
+              reason: 'work_file_save_publish_occupied',
+              originalRelPath: cleanId,
+            });
+            stagedOld = false;
+            const liveNowRaw = await fs.readFile(absPath, 'utf8').catch(() => undefined);
+            const liveNowHash = liveNowRaw !== undefined ? this.computeRawHash(liveNowRaw) : undefined;
+            const freshToken = this.newWorkFileToken();
+            this.workFileTokens.set(cleanId, freshToken);
+            const existErr = new Error(`保存发布时「${cleanId}」已被外部新建文件占用，已保留外部内容与你的草稿`);
+            existErr.status = 409;
+            existErr.conflict = true;
+            existErr.errorCode = 'file_identity_changed';
+            if (liveNowHash !== undefined) existErr.diskHash = liveNowHash;
+            if (liveNowRaw !== undefined) existErr.diskContent = liveNowRaw;
+            existErr.diskFileToken = freshToken;
+            this.attachRescueOutcome(existErr, outcome, `原路径 ${cleanId}`);
+            throw existErr;
+          }
+          // Fallback for filesystems without hardlink support (still exclusive!)
+          await fs.copyFile(absNewTmp, absPath, fsConstants.COPYFILE_EXCL);
+          publishedNew = true;
+          const pubRaw = await fs.readFile(absPath, 'utf8');
+          if (this.computeRawHash(pubRaw) !== this.computeRawHash(nextText)) {
+            await fs.unlink(absPath).catch(() => {});
+            publishedNew = false;
+            throw new Error('保存校验不一致，已回滚以保护原文件');
+          }
+        }
+
+        if (usedLink) {
+          const pubStat = await fs.stat(absPath, { bigint: true });
+          this.knownWorkFileMeta.set(cleanId, {
+            ino: pubStat.ino !== 0n ? String(pubStat.ino) : '',
+            birthtimeMs: Number(pubStat.birthtimeMs),
+            rawHash: this.computeRawHash(nextText),
+          });
+        }
+        await fs.unlink(absNewTmp).catch(() => {});
+        await fs.unlink(absStagedOld).catch(() => {});
       } catch (err) {
-        await fs.unlink(tmpPath).catch(() => {});
+        await fs.unlink(absNewTmp).catch(() => {});
+        if (stagedOld && !publishedNew) {
+          const outcome = await this.restoreStagedOrRescue(absStagedOld, absPath, {
+            reason: 'work_file_save_error',
+            originalRelPath: cleanId,
+          });
+          this.attachRescueOutcome(err, outcome, `原路径 ${cleanId}`);
+        }
         throw err;
       }
 
@@ -3080,63 +3424,60 @@ export class VaultService {
       await fs.mkdir(path.dirname(absNew), { recursive: true });
       this.markInternalWrite();
 
-      // P0-3 & P0-4: Atomically detach source object into private `.fcase-*` / `.fstage-*` FIRST,
-      // then publish exclusively via `fs.link` (never overwrite external placeholder, never unlink(absOld)!).
+      // P0-3 & P0-4: Atomically detach source object into private `.fcase-*` FIRST,
+      // wrap ALL post-stage operations (read, hash check, link/copy, verify) in restoreStagedOrRescue!
       const prevToken = this.workFileTokens.get(cleanId) || this.newWorkFileToken();
       const absStaged = path.join(
         path.dirname(absOld),
         `.fcase-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.tmp`
       );
       await fs.rename(absOld, absStaged);
-      const restoreStagedToOld = async (err) => {
-        try {
-          await fs.link(absStaged, absOld);
-          await fs.unlink(absStaged).catch(() => {});
-        } catch (restoreErr) {
-          err.message = `${err.message}（原路径 ${cleanId} 已被外部文件占用未覆盖，可恢复原件保留于 ${absStaged}）`;
-        }
+      const restoreAndThrow = async (err, reason = 'file_rename_failed') => {
+        const outcome = await this.restoreStagedOrRescue(absStaged, absOld, {
+          reason,
+          originalRelPath: cleanId,
+        });
+        this.attachRescueOutcome(err, outcome, `原路径 ${cleanId}`);
+        throw err;
       };
 
-      const stagedBuf = await fs.readFile(absStaged);
-      const stagedHash = this.computeRawHash(stagedBuf.toString('utf8'));
-      if (expectedHash && stagedHash !== expectedHash) {
-        const cErr = new Error(`工作文件「${cleanId}」在提交前被外部替换，已取消移动/重命名`);
-        cErr.status = 409;
-        cErr.conflict = true;
-        cErr.errorCode = 'hash_mismatch';
-        await restoreStagedToOld(cErr);
-        throw cErr;
-      }
-
       try {
-        await fs.link(absStaged, absNew);
-      } catch (err) {
-        if (err.code === 'EEXIST') {
-          const existErr = new Error(`目标位置已存在同名文件（不区分大小写）: ${finalName}`);
-          existErr.status = 409;
-          existErr.conflict = true;
-          existErr.errorCode = 'target_exists';
-          await restoreStagedToOld(existErr);
-          throw existErr;
+        const stagedBuf = await fs.readFile(absStaged);
+        const stagedHash = this.computeRawHash(stagedBuf.toString('utf8'));
+        if (expectedHash && stagedHash !== expectedHash) {
+          const cErr = new Error(`工作文件「${cleanId}」在提交前被外部替换，已取消移动/重命名`);
+          cErr.status = 409;
+          cErr.conflict = true;
+          cErr.errorCode = 'hash_mismatch';
+          await restoreAndThrow(cErr, 'file_rename_hash_mismatch');
         }
-        if (err.code === 'EXDEV') {
-          try {
+
+        try {
+          await fs.link(absStaged, absNew);
+        } catch (err) {
+          if (err.code === 'EEXIST') {
+            const existErr = new Error(`目标位置已存在同名文件（不区分大小写）: ${finalName}`);
+            existErr.status = 409;
+            existErr.conflict = true;
+            existErr.errorCode = 'target_exists';
+            await restoreAndThrow(existErr, 'file_rename_target_exists');
+          }
+          if (err.code === 'EXDEV') {
             await fs.copyFile(absStaged, absNew, fsConstants.COPYFILE_EXCL);
             const dstBuf = await fs.readFile(absNew);
             if (crypto.createHash('sha256').update(stagedBuf).digest('hex') !== crypto.createHash('sha256').update(dstBuf).digest('hex')) {
               await fs.unlink(absNew).catch(() => {});
               throw new Error('跨卷移动校验不一致，已取消移动');
             }
-          } catch (exErr) {
-            await restoreStagedToOld(exErr);
-            throw exErr;
+          } else {
+            throw err;
           }
-        } else {
-          await restoreStagedToOld(err);
-          throw err;
         }
+        await fs.unlink(absStaged).catch(() => {});
+      } catch (err) {
+        if (err.rescuePath || err.stagedPath) throw err;
+        await restoreAndThrow(err, 'file_rename_stage_error');
       }
-      await fs.unlink(absStaged).catch(() => {});
       this.workFileTokens.delete(cleanId);
       this.workFileTokens.set(newId, prevToken);
       await this.rebuildIndex();
@@ -3175,7 +3516,7 @@ export class VaultService {
       await fs.mkdir(this.getTrashDir(), { recursive: true });
       const absTrash = path.join(this.getTrashDir(), trashFileName);
       this.markInternalWrite();
-      await this.moveFileExclusiveToTrash(absPath, absTrash);
+      await this.moveFileExclusiveToTrash(absPath, absTrash, null, cleanId);
 
       try {
         const manifest = await this.readTrashManifest();
@@ -3192,8 +3533,11 @@ export class VaultService {
         });
         await this.writeTrashManifest(manifest);
       } catch (err) {
-        await fs.link(absTrash, absPath).catch(() => {});
-        await fs.unlink(absTrash).catch(() => {});
+        const outcome = await this.restoreStagedOrRescue(absTrash, absPath, {
+          reason: 'file_trash_manifest_failed',
+          originalRelPath: cleanId,
+        });
+        this.attachRescueOutcome(err, outcome, `原路径 ${cleanId}`);
         throw err;
       }
 

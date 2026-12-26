@@ -318,8 +318,87 @@ export interface GraphData {
   links: GraphLink[];
 }
 
+export type AiTransport = 'openai-compatible' | 'codex-app-server';
+export type CodexSourcePreference = 'auto' | 'desktop' | 'npm';
+export type CodexDefaultScope = 'none' | 'note' | 'selected';
+
+export interface CodexSettings {
+  source?: CodexSourcePreference;
+  model: string;
+  effort: string;
+  consentAcknowledged: boolean;
+  defaultScope: CodexDefaultScope;
+}
+
+export interface CodexSourceAvailability {
+  available: boolean;
+  packageVersion: string | null;
+  reason: string | null;
+  errorCode: string | null;
+}
+
+export interface CodexModelEffortOption {
+  reasoningEffort: string;
+  description: string;
+}
+
+export interface CodexModelOption {
+  id: string;
+  model: string;
+  displayName: string;
+  description: string;
+  isDefault: boolean;
+  defaultReasoningEffort: string;
+  supportedReasoningEfforts: CodexModelEffortOption[];
+}
+
+export interface CodexRateLimitWindow {
+  usedPercent: number | null;
+  windowDurationMins: number | null;
+  resetsAt: number | null;
+}
+
+export interface CodexRateLimits {
+  ordinaryUsageAllowed: boolean | null;
+  primary: CodexRateLimitWindow | null;
+  secondary: CodexRateLimitWindow | null;
+  credits: { hasCredits: boolean; unlimited: boolean } | null;
+  rateLimitReachedType: string | null;
+  spendControlReached: boolean | null;
+}
+
+export interface CodexStatusResponse {
+  ok: boolean;
+  status: string;
+  installed: boolean;
+  sourcePreference?: CodexSourcePreference;
+  source?: 'desktop' | 'npm' | null;
+  sourceLabel?: string | null;
+  availableSources?: {
+    desktop: CodexSourceAvailability;
+    npm: CodexSourceAvailability;
+  } | null;
+  fallbackNote?: string | null;
+  version: string | null;
+  defaultModel?: string | null;
+  loggedIn: boolean;
+  accountType: string | null;
+  planType: string | null;
+  routingOk: boolean;
+  routingIssues: string[];
+  isolationOk: boolean;
+  isolationIssues: string[];
+  models: CodexModelOption[];
+  rateLimits: CodexRateLimits | null;
+  rateLimitsError: string | null;
+  checkedTurnStart: boolean;
+  replyVerified?: boolean;
+  message: string;
+}
+
 export interface AiSettings {
   enabled: boolean;
+  transport?: AiTransport;
   providerName: string;
   baseUrl: string;
   model: string;
@@ -328,6 +407,7 @@ export interface AiSettings {
   apiKeyPreview?: string;
   temperature: number;
   systemPrompt: string;
+  codex?: CodexSettings;
 }
 
 export interface CustomSpace {
@@ -379,6 +459,7 @@ export interface AiSourceRef {
   folder: string;
   tags: string[];
   excerpt: string;
+  refId?: string;
 }
 
 export interface AiChatMessage {
@@ -387,9 +468,20 @@ export interface AiChatMessage {
   content: string;
   sources?: AiSourceRef[];
   mode?: string;
+  sourcePreference?: CodexSourcePreference;
+  source?: 'desktop' | 'npm' | null;
+  sourceLabel?: string | null;
+  version?: string | null;
+  fallbackNote?: string | null;
   model?: string;
-  requestedModel?: string;
+  effort?: string;
+  requestedModel?: string | null;
+  reportedModel?: string | null;
+  requestedEffort?: string | null;
+  reportedEffort?: string | null;
+  replyVerified?: boolean;
   fallbackUsed?: boolean;
   fallbackReason?: string;
+  interrupted?: boolean;
   timestamp: number;
 }

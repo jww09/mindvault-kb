@@ -11,6 +11,14 @@ export const DEFAULT_DATA_DIR = path.join(ROOT_DIR, 'data');
 export const CLIENT_DIST_DIR = path.join(ROOT_DIR, 'client', 'dist');
 export const DEFAULT_PORT = Number(process.env.PORT || 3456);
 
+export const DEFAULT_CODEX_SETTINGS = {
+  source: 'auto', // 'auto' | 'desktop' | 'npm'
+  model: '', // empty = source default
+  effort: '', // empty = model default reasoning effort
+  consentAcknowledged: false,
+  defaultScope: 'none', // 'none' | 'note' | 'selected'
+};
+
 export const DEFAULT_SETTINGS = {
   kbName: '伟大航路 · 航海志',
   kbSubtitle: '记录项目攻坚 · 悬赏问题排障 · 霸气技能沉淀',
@@ -25,6 +33,7 @@ export const DEFAULT_SETTINGS = {
   dismissedConflicts: {}, // Record<noteId, { currentType: string; folder: string; dismissedAt: string }>
   ai: {
     enabled: true,
+    transport: 'openai-compatible', // 'openai-compatible' | 'codex-app-server'
     providerName: 'OpenAI 兼容接口',
     baseUrl: 'https://api.openai.com/v1',
     model: 'gpt-4o-mini',
@@ -32,6 +41,7 @@ export const DEFAULT_SETTINGS = {
     temperature: 0.4,
     systemPrompt:
       '你是用户的工作项目与个人技能知识库 AI 副船长。请严格基于提供的本地笔记上下文进行准确回答、排查分析与总结，并在引用某篇笔记时使用 [[笔记标题]] 格式标注出处。如果笔记库中没有相关信息，请诚实说明。',
+    codex: { ...DEFAULT_CODEX_SETTINGS },
   },
 };
 
@@ -48,6 +58,38 @@ export const PORTABLE_SETTINGS_FIELDS = [
   'customSpaces',
   'dismissedConflicts',
 ];
+
+function sanitizeShortString(val, maxLen = 120) {
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, maxLen);
+}
+
+export function normalizeCodexSource(source) {
+  return source === 'desktop' || source === 'npm' ? source : 'auto';
+}
+
+export function sanitizeCodexSettings(input, fallback = DEFAULT_CODEX_SETTINGS) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const fb = fallback && typeof fallback === 'object' ? fallback : DEFAULT_CODEX_SETTINGS;
+  const sourceRaw = src.source !== undefined ? src.source : fb.source;
+  const source = normalizeCodexSource(sourceRaw);
+  const scopeRaw = src.defaultScope !== undefined ? src.defaultScope : fb.defaultScope;
+  const defaultScope = scopeRaw === 'note' || scopeRaw === 'selected' ? scopeRaw : 'none';
+  return {
+    source,
+    model:
+      src.model !== undefined ? sanitizeShortString(src.model, 120) : sanitizeShortString(fb.model, 120),
+    effort:
+      src.effort !== undefined ? sanitizeShortString(src.effort, 40) : sanitizeShortString(fb.effort, 40),
+    consentAcknowledged:
+      src.consentAcknowledged !== undefined ? Boolean(src.consentAcknowledged) : Boolean(fb.consentAcknowledged),
+    defaultScope,
+  };
+}
+
+export function normalizeTransport(transport) {
+  return transport === 'codex-app-server' ? 'codex-app-server' : 'openai-compatible';
+}
 
 export function toPortableSettings(settings) {
   const portable = {};
@@ -66,12 +108,16 @@ export function createSettingsStore(dataDir = DEFAULT_DATA_DIR) {
     try {
       const raw = await fs.readFile(settingsFile, 'utf8');
       const parsed = JSON.parse(raw);
+      const parsedAi = parsed.ai && typeof parsed.ai === 'object' ? parsed.ai : {};
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
         ai: {
           ...DEFAULT_SETTINGS.ai,
-          ...(parsed.ai || {}),
+          ...parsedAi,
+          // Backward compatibility: old configs without `transport` always stay on openai-compatible
+          transport: normalizeTransport(parsedAi.transport),
+          codex: sanitizeCodexSettings(parsedAi.codex, DEFAULT_CODEX_SETTINGS),
         },
       };
     } catch {
@@ -81,13 +127,36 @@ export function createSettingsStore(dataDir = DEFAULT_DATA_DIR) {
 
   async function saveSettings(patch) {
     const current = await loadSettings();
-    const nextAi = {
-      ...current.ai,
-      ...(patch.ai || {}),
-    };
-    // Preserve existing API key if UI sends masked placeholder or undefined
-    if (patch.ai && (patch.ai.apiKey === undefined || patch.ai.apiKey === '••••••••')) {
-      nextAi.apiKey = current.ai.apiKey;
+    const patchAi = patch?.ai && typeof patch.ai === 'object' ? patch.ai : null;
+    let nextAi = { ...current.ai };
+
+    if (patchAi) {
+      const nextTransport =
+        patchAi.transport !== undefined
+          ? normalizeTransport(patchAi.transport)
+          : normalizeTransport(current.ai.transport);
+
+      if (nextTransport === 'codex-app-server' && patchAi.transport === 'codex-app-server') {
+        // Switching/saving Codex mode: preserve legacy OpenAI-compatible credentials & URL untouched!
+        nextAi = {
+          ...current.ai,
+          transport: 'codex-app-server',
+          enabled: patchAi.enabled !== undefined ? Boolean(patchAi.enabled) : current.ai.enabled,
+          codex: sanitizeCodexSettings(patchAi.codex, current.ai.codex),
+        };
+      } else {
+        const merged = {
+          ...current.ai,
+          ...patchAi,
+          transport: nextTransport,
+          codex: sanitizeCodexSettings(patchAi.codex, current.ai.codex),
+        };
+        // Preserve existing API key if UI sends masked placeholder or undefined
+        if (patchAi.apiKey === undefined || patchAi.apiKey === '••••••••') {
+          merged.apiKey = current.ai.apiKey;
+        }
+        nextAi = merged;
+      }
     }
 
     const merged = {
@@ -107,11 +176,13 @@ export function createSettingsStore(dataDir = DEFAULT_DATA_DIR) {
       ...settings,
       ai: {
         ...settings.ai,
+        transport: normalizeTransport(settings.ai?.transport),
         apiKey: '',
         hasApiKey,
         apiKeyPreview: hasApiKey
           ? `${settings.ai.apiKey.slice(0, 4)}...${settings.ai.apiKey.slice(-4)}`
           : '',
+        codex: sanitizeCodexSettings(settings.ai?.codex, DEFAULT_CODEX_SETTINGS),
       },
     };
   }

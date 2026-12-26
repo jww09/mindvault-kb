@@ -1,6 +1,6 @@
 import express from 'express';
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -15,23 +15,31 @@ import {
   DEFAULT_VAULT_DIR,
   PORTABLE_SETTINGS_FIELDS,
   createSettingsStore,
+  normalizeCodexSource,
   toPortableSettings,
 } from './config.js';
 import {
   VaultService,
   hasParentTraversalSegment,
+  isDisposableInternalTempName,
   isIncludedVaultEntryRelPath,
   isIndexedNoteRelPath,
+  isStagedOriginalTempName,
   sanitizeFilename,
   toPosix,
 } from './vaultService.js';
 import {
   callChatCompletion,
   chatWithVault,
+  isCodexTransport,
   runNoteAiAction,
   streamChatWithVault,
   testAiConnection,
 } from './aiService.js';
+import {
+  probeCodexStatus,
+  runCodexProbeTurn,
+} from './codexAppServer.js';
 
 export async function createApp(options = {}) {
   const vaultDir = path.resolve(options.vaultDir || DEFAULT_VAULT_DIR);
@@ -946,7 +954,7 @@ export async function createApp(options = {}) {
         return;
       }
       for (const ent of entries) {
-        if (skipDirs.has(ent.name) || ent.name.endsWith('.tmp')) continue;
+        if (skipDirs.has(ent.name) || isDisposableInternalTempName(ent.name)) continue;
         const abs = path.join(cur, ent.name);
         const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
         if (ent.isDirectory()) await walk(abs, nextRel);
@@ -961,6 +969,7 @@ export async function createApp(options = {}) {
     // Use the exact shared indexing rule: skip `.trash`/`node_modules`/dotfiles & ONLY root-level `_templates/`!
     const allVaultFiles = await walkFilesForBackup(vaultDir, new Set(['.trash', 'node_modules']));
     const vaultFiles = allVaultFiles.filter((f) => isIncludedVaultEntryRelPath(f.rel));
+    const stagedOriginals = allVaultFiles.filter((f) => isStagedOriginalTempName(path.posix.basename(f.rel)));
     const existingNotes = vaultFiles.filter((f) => f.rel.toLowerCase().endsWith('.md')).length;
     const existingFiles = vaultFiles.filter((f) => !f.rel.toLowerCase().endsWith('.md')).length;
     const historyDir = path.join(dataDir, 'history');
@@ -969,9 +978,10 @@ export async function createApp(options = {}) {
     return {
       existingNotes,
       existingFiles,
+      existingStagedOriginals: stagedOriginals.length,
       existingHistoryFiles: historyFiles.length,
       hasUserSettings,
-      targetNonEmpty: existingNotes > 0 || existingFiles > 0 || historyFiles.length > 0,
+      targetNonEmpty: existingNotes > 0 || existingFiles > 0 || stagedOriginals.length > 0 || historyFiles.length > 0,
     };
   }
 
@@ -993,7 +1003,7 @@ export async function createApp(options = {}) {
         return;
       }
       for (const ent of entries) {
-        if (skipDirs.has(ent.name) || ent.name.endsWith('.tmp')) continue;
+        if (skipDirs.has(ent.name) || isDisposableInternalTempName(ent.name)) continue;
         const abs = path.join(cur, ent.name);
         const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
         if (ent.isDirectory()) {
@@ -1295,6 +1305,104 @@ export async function createApp(options = {}) {
     }
   });
 
+  async function allocateUniqueDir(parentDir, prefix) {
+    let candidate = path.join(parentDir, `${prefix}-${Date.now()}`);
+    while (existsSync(candidate)) {
+      candidate = path.join(parentDir, `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    }
+    await fs.mkdir(candidate, { recursive: true });
+    return candidate;
+  }
+
+  async function copyDirExclusive(srcDir, dstDir) {
+    await fs.mkdir(dstDir, { recursive: true });
+    let entries = [];
+    try {
+      entries = await fs.readdir(srcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const srcAbs = path.join(srcDir, ent.name);
+      const dstAbs = path.join(dstDir, ent.name);
+      if (ent.isDirectory()) {
+        await copyDirExclusive(srcAbs, dstAbs);
+      } else if (ent.isFile()) {
+        await fs.copyFile(srcAbs, dstAbs, fsConstants.COPYFILE_EXCL);
+      }
+    }
+  }
+
+  async function moveOutEntries(baseDir, dstDir, skipNames = new Set()) {
+    await fs.mkdir(dstDir, { recursive: true });
+    let entries = [];
+    try {
+      entries = await fs.readdir(baseDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const moved = [];
+    for (const ent of entries) {
+      if (skipNames.has(ent.name)) continue;
+      const srcAbs = path.join(baseDir, ent.name);
+      const dstAbs = path.join(dstDir, ent.name);
+      try {
+        await fs.rename(srcAbs, dstAbs);
+      } catch (err) {
+        if (err.code === 'EXDEV') {
+          await copyDirExclusive(srcAbs, dstAbs);
+          await fs.rm(srcAbs, { recursive: true, force: true });
+        } else {
+          throw err;
+        }
+      }
+      moved.push(ent.name);
+    }
+    return moved;
+  }
+
+  async function restoreMovedOutEntriesExclusive(movedDir, targetDir) {
+    await fs.mkdir(targetDir, { recursive: true });
+    const skippedCollisions = [];
+    async function walk(curSrc, curDst, rel) {
+      let entries = [];
+      try {
+        entries = await fs.readdir(curSrc, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        const srcAbs = path.join(curSrc, ent.name);
+        const dstAbs = path.join(curDst, ent.name);
+        const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          await fs.mkdir(dstAbs, { recursive: true });
+          await walk(srcAbs, dstAbs, nextRel);
+        } else if (ent.isFile()) {
+          try {
+            await fs.link(srcAbs, dstAbs);
+          } catch (linkErr) {
+            if (linkErr.code === 'EEXIST') {
+              skippedCollisions.push(nextRel);
+              continue;
+            }
+            try {
+              await fs.copyFile(srcAbs, dstAbs, fsConstants.COPYFILE_EXCL);
+            } catch (cpErr) {
+              if (cpErr.code === 'EEXIST') {
+                skippedCollisions.push(nextRel);
+              } else {
+                throw cpErr;
+              }
+            }
+          }
+        }
+      }
+    }
+    await walk(movedDir, targetDir, '');
+    return { skippedCollisions };
+  }
+
   app.post('/api/backup/restore', uploadBackupZip.single('backup'), async (req, res) => {
     if (!req.file?.buffer) {
       return res.status(400).json({ error: '请选择备份 ZIP 文件', errorCode: 'missing_backup', committed: false, rolledBack: false });
@@ -1313,6 +1421,10 @@ export async function createApp(options = {}) {
     }
     let extractDir = null;
     let safetyBackupDir = null;
+    let externalChangesDir = null;
+    let replacedVaultDir = null;
+    let replacedHistoryDir = null;
+    let driftedPaths = [];
     let committed = false;
     let rolledBack = false;
     let cleanupWarning = null;
@@ -1436,7 +1548,15 @@ export async function createApp(options = {}) {
         await testHooks.afterRestoreSnapshot({ safetyBackupDir, emptyBaseline: !baseline.hasAnyContent });
       }
 
-      // P0-5: Re-verify disk state immediately BEFORE destructive replace/copy so post-snapshot external writes are NEVER lost!
+      // P0-1: Compute SHA-256 of extracted backup files BEFORE final baseline verification
+      // so zero multi-file reads sit between verifyRestoreBaseline and the destructive swap!
+      const extractedVaultHashMap = new Map();
+      for (const vf of extractedVaultFiles) {
+        const buf = await fs.readFile(vf.abs);
+        extractedVaultHashMap.set(vf.rel, crypto.createHash('sha256').update(buf).digest('hex'));
+      }
+
+      // Re-verify disk state immediately BEFORE swap so post-snapshot external writes are aborted cleanly.
       const preSwapDrift = await verifyRestoreBaseline(baseline);
       if (!preSwapDrift.ok) {
         const driftErr = new Error(
@@ -1449,33 +1569,98 @@ export async function createApp(options = {}) {
         throw driftErr;
       }
 
-      // Record SHA-256 of extracted backup files so rollback can distinguish mid-restore EXTERNAL writes!
-      const extractedVaultHashMap = new Map();
-      for (const vf of extractedVaultFiles) {
-        const buf = await fs.readFile(vf.abs);
-        extractedVaultHashMap.set(vf.rel, crypto.createHash('sha256').update(buf).digest('hex'));
+      const ensureSafetyRoot = async () => {
+        if (!safetyBackupDir) {
+          safetyBackupDir = await allocateUniqueDir(dataDir, 'backup-before-restore');
+        }
+        return safetyBackupDir;
+      };
+
+      // Apply restore: NEVER rm(vaultDir/*) in place on replaceAll!
+      // Instead atomically move actual live entries out to `replaced-vault`, verify moved-out bytes against baseline,
+      // and copy incoming files exclusively via COPYFILE_EXCL so late external writes can NEVER be silently deleted!
+      vaultService.markInternalWrite();
+      if (testHooks?.beforeRestoreSwap) {
+        await testHooks.beforeRestoreSwap({ safetyBackupDir });
       }
 
-      // Apply restore with verifiable rollback on ANY mid-operation failure (even on empty targets!)
-      vaultService.markInternalWrite();
       try {
         if (replaceAll) {
-          const curEntries = await fs.readdir(vaultDir);
-          for (const name of curEntries) {
-            if (name === 'node_modules') continue;
-            await fs.rm(path.join(vaultDir, name), { recursive: true, force: true });
+          const rescueRoot = await ensureSafetyRoot();
+          replacedVaultDir = path.join(rescueRoot, 'replaced-vault');
+          await moveOutEntries(vaultDir, replacedVaultDir, new Set(['node_modules']));
+
+          // Audit ACTUAL moved-out live tree against baseline!
+          const movedSnap = await captureDirStateForBackup(replacedVaultDir, new Set(['node_modules']));
+          const movedUserDirs = filterUserDirs(movedSnap.dirs);
+          const swapDriftFiles = [];
+          for (const [rel, sha] of movedSnap.files.entries()) {
+            if (baseline.vaultFiles.get(rel) !== sha) {
+              swapDriftFiles.push(rel);
+            }
           }
+          const deletedBetweenCheckAndSwap = [];
+          for (const rel of baseline.vaultFiles.keys()) {
+            if (!movedSnap.files.has(rel)) deletedBetweenCheckAndSwap.push(rel);
+          }
+          const dirDrift = !setsEqual(baseline.userVaultDirs, movedUserDirs);
+
+          if (swapDriftFiles.length > 0 || deletedBetweenCheckAndSwap.length > 0 || dirDrift) {
+            driftedPaths = [...swapDriftFiles, ...deletedBetweenCheckAndSwap];
+            externalChangesDir = path.join(rescueRoot, 'external-changes');
+            for (const rel of swapDriftFiles) {
+              const rescueAbs = path.join(externalChangesDir, rel);
+              await fs.mkdir(path.dirname(rescueAbs), { recursive: true });
+              await fs.copyFile(path.join(replacedVaultDir, rel), rescueAbs);
+            }
+            // Restore actual moved-out entries back exclusively (never overwrite newly created files in vaultDir!)
+            const { skippedCollisions } = await restoreMovedOutEntriesExclusive(replacedVaultDir, vaultDir);
+            for (const relDir of Array.from(movedSnap.dirs).sort((a, b) => a.length - b.length)) {
+              await fs.mkdir(path.join(vaultDir, relDir), { recursive: true });
+            }
+            await vaultService.rebuildIndex().catch(() => {});
+            if (skippedCollisions.length > 0) {
+              vaultService.restoreFailedLock = true;
+              const colErr = new Error(
+                `恢复切换时检测到并发外部变更（${driftedPaths.join('、')}），且原路径已被新文件占用（${skippedCollisions.join('、')}）；外部副本已保全至 ${externalChangesDir} 与 ${replacedVaultDir}，知识库已锁定待人工核对`
+              );
+              colErr.status = 503;
+              colErr.errorCode = 'restore_external_conflict';
+              throw colErr;
+            }
+            const driftErr = new Error(
+              `恢复切换瞬间检测到外部变更（${driftedPaths.join('、') || '目录结构变化'}），已中止替换并将原样移回工作区，外部副本另存至 ${externalChangesDir}`
+            );
+            driftErr.status = 409;
+            driftErr.conflict = true;
+            driftErr.errorCode = 'external_drift_detected';
+            throw driftErr;
+          }
+
+          await testHooks?.afterRestoreMoveOut?.({ replacedVaultDir, safetyBackupDir });
         }
+
         if (existsSync(extractedVault)) {
-          await fs.cp(extractedVault, vaultDir, { recursive: true, force: true });
+          await copyDirExclusive(extractedVault, vaultDir);
         }
         await testHooks?.onRestoreStage?.('after_vault_copy');
 
         if (replaceAll && existsSync(targetHistDir)) {
-          await fs.rm(targetHistDir, { recursive: true, force: true });
+          const rescueRoot = await ensureSafetyRoot();
+          replacedHistoryDir = path.join(rescueRoot, 'replaced-history');
+          try {
+            await fs.rename(targetHistDir, replacedHistoryDir);
+          } catch (hRenErr) {
+            if (hRenErr.code === 'EXDEV') {
+              await copyDirExclusive(targetHistDir, replacedHistoryDir);
+              await fs.rm(targetHistDir, { recursive: true, force: true });
+            } else {
+              throw hRenErr;
+            }
+          }
         }
         if (existsSync(extractedHistory)) {
-          await fs.cp(extractedHistory, targetHistDir, { recursive: true, force: true });
+          await copyDirExclusive(extractedHistory, targetHistDir);
         }
         await testHooks?.onRestoreStage?.('after_history_copy');
 
@@ -1489,118 +1674,136 @@ export async function createApp(options = {}) {
         await vaultService.rebuildIndex();
         await testHooks?.onRestoreStage?.('after_reindex');
         committed = true;
+
+        // Clean up duplicate replaced-vault / replaced-history only after drift-free verified commit!
+        if (replacedVaultDir) {
+          await fs.rm(replacedVaultDir, { recursive: true, force: true }).catch(() => {});
+          replacedVaultDir = null;
+        }
+        if (replacedHistoryDir) {
+          await fs.rm(replacedHistoryDir, { recursive: true, force: true }).catch(() => {});
+          replacedHistoryDir = null;
+        }
       } catch (applyErr) {
+        if (applyErr.errorCode === 'external_drift_detected' || applyErr.errorCode === 'restore_external_conflict') {
+          throw applyErr;
+        }
         const rescuedExternalPaths = [];
+        const rescuedSet = new Set();
         try {
-          // P0-5: Before wiping vaultDir during rollback, rescue ANY file written externally mid-restore!
+          // Rescue ANY file written externally mid-restore (matches neither baseline nor extracted backup)!
           const curDuringRb = await captureDirStateForBackup(vaultDir, new Set(['node_modules']));
           for (const [rel, sha] of curDuringRb.files.entries()) {
             const matchesBase = baseline.vaultFiles.get(rel) === sha;
             const matchesExtracted = extractedVaultHashMap.get(rel) === sha;
             if (!matchesBase && !matchesExtracted) {
-              if (!safetyBackupDir) {
-                safetyBackupDir = path.join(dataDir, `backup-before-restore-${Date.now()}`);
-              }
-              const rescueAbs = path.join(safetyBackupDir, 'external-changes', rel);
+              const rescueRoot = await ensureSafetyRoot();
+              externalChangesDir = path.join(rescueRoot, 'external-changes');
+              const rescueAbs = path.join(externalChangesDir, rel);
               await fs.mkdir(path.dirname(rescueAbs), { recursive: true });
               await fs.copyFile(path.join(vaultDir, rel), rescueAbs);
               rescuedExternalPaths.push(rel);
+              rescuedSet.add(rel);
             }
           }
 
-          if (safetyBackupDir && existsSync(safetyBackupDir)) {
-            const snapVault = path.join(safetyBackupDir, 'vault');
+          // Remove ONLY files we copied ourselves (whose hash still matches extractedVaultHashMap),
+          // NEVER delete externally written or edited files!
+          for (const [rel, sha] of curDuringRb.files.entries()) {
+            if (rescuedSet.has(rel)) continue;
+            const matchesExtracted = extractedVaultHashMap.get(rel) === sha;
+            const matchesBase = baseline.vaultFiles.get(rel) === sha;
             if (replaceAll) {
-              const curEntries = await fs.readdir(vaultDir);
-              for (const name of curEntries) {
-                if (name === 'node_modules') continue;
-                await fs.rm(path.join(vaultDir, name), { recursive: true, force: true });
-              }
-              if (existsSync(snapVault)) {
-                await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
-              }
-              // Recreate ALL baseline directories (including empty user dirs like 空目录/二级!)
-              for (const relDir of Array.from(baseline.vaultDirs).sort((a, b) => a.length - b.length)) {
-                await fs.mkdir(path.join(vaultDir, relDir), { recursive: true });
-              }
-            } else {
-              // Non-replace rollback: only remove newly added files and restore pre-existing ones (never delete unrelated files!)
-              for (const rel of plannedNewVaultRels) {
+              if (matchesExtracted && !matchesBase) {
                 await fs.rm(path.join(vaultDir, rel), { force: true });
               }
-              if (existsSync(snapVault)) {
-                await fs.cp(snapVault, vaultDir, { recursive: true, force: true });
-              }
-              await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules', '_assets', '_templates']));
-            }
-
-            if (baseline.hadHistoryDir) {
-              const snapHist = path.join(safetyBackupDir, 'history');
-              if (replaceAll) {
-                await fs.rm(targetHistDir, { recursive: true, force: true });
-                if (existsSync(snapHist)) {
-                  await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
-                } else {
-                  await fs.mkdir(targetHistDir, { recursive: true });
-                }
-                for (const relDir of Array.from(baseline.historyDirs).sort((a, b) => a.length - b.length)) {
-                  await fs.mkdir(path.join(targetHistDir, relDir), { recursive: true });
-                }
-              } else {
-                for (const rel of plannedNewHistoryRels) {
-                  await fs.rm(path.join(targetHistDir, rel), { force: true });
-                }
-                if (existsSync(snapHist)) {
-                  await fs.cp(snapHist, targetHistDir, { recursive: true, force: true });
-                }
-                await pruneEmptyDirsNotInBaseline(targetHistDir, baseline.historyDirs);
-              }
-            } else {
-              await fs.rm(targetHistDir, { recursive: true, force: true });
-            }
-
-            const snapSettings = path.join(safetyBackupDir, 'settings.json');
-            if (baseline.hadSettings && existsSync(snapSettings)) {
-              await fs.copyFile(snapSettings, liveSettingsFile);
-            } else if (!baseline.hadSettings && appliedSettings) {
-              await fs.rm(liveSettingsFile, { force: true });
-            }
-          } else {
-            // Empty baseline rollback: strictly remove only files added by this restore + restore empty history/settings absence
-            for (const rel of plannedNewVaultRels) {
+            } else if (plannedNewVaultRels.includes(rel) && matchesExtracted) {
               await fs.rm(path.join(vaultDir, rel), { force: true });
             }
+          }
+
+          const snapVault = safetyBackupDir ? path.join(safetyBackupDir, 'vault') : null;
+          if (replaceAll) {
+            const restoreSourceVault = replacedVaultDir && existsSync(replacedVaultDir)
+              ? replacedVaultDir
+              : (snapVault && existsSync(snapVault) ? snapVault : null);
+            if (restoreSourceVault) {
+              await restoreMovedOutEntriesExclusive(restoreSourceVault, vaultDir);
+            }
             await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules', '_assets', '_templates']));
-            if (!baseline.hadHistoryDir) {
-              await fs.rm(targetHistDir, { recursive: true, force: true });
+            for (const relDir of Array.from(baseline.vaultDirs).sort((a, b) => a.length - b.length)) {
+              await fs.mkdir(path.join(vaultDir, relDir), { recursive: true });
+            }
+          } else {
+            if (snapVault && existsSync(snapVault)) {
+              await restoreMovedOutEntriesExclusive(snapVault, vaultDir);
+            }
+            await pruneEmptyDirsNotInBaseline(vaultDir, baseline.vaultDirs, new Set(['node_modules', '_assets', '_templates']));
+          }
+
+          if (baseline.hadHistoryDir) {
+            const snapHist = safetyBackupDir ? path.join(safetyBackupDir, 'history') : null;
+            if (replaceAll) {
+              const histSrc = replacedHistoryDir && existsSync(replacedHistoryDir)
+                ? replacedHistoryDir
+                : (snapHist && existsSync(snapHist) ? snapHist : null);
+              if (histSrc) {
+                await fs.rm(targetHistDir, { recursive: true, force: true });
+                await fs.cp(histSrc, targetHistDir, { recursive: true, force: true });
+              } else {
+                await fs.mkdir(targetHistDir, { recursive: true });
+              }
+              for (const relDir of Array.from(baseline.historyDirs).sort((a, b) => a.length - b.length)) {
+                await fs.mkdir(path.join(targetHistDir, relDir), { recursive: true });
+              }
             } else {
               for (const rel of plannedNewHistoryRels) {
                 await fs.rm(path.join(targetHistDir, rel), { force: true });
               }
+              if (snapHist && existsSync(snapHist)) {
+                await restoreMovedOutEntriesExclusive(snapHist, targetHistDir);
+              }
               await pruneEmptyDirsNotInBaseline(targetHistDir, baseline.historyDirs);
             }
-            if (!baseline.hadSettings && appliedSettings) {
-              await fs.rm(liveSettingsFile, { force: true });
-            }
+          } else {
+            await fs.rm(targetHistDir, { recursive: true, force: true });
+          }
+
+          const snapSettings = safetyBackupDir ? path.join(safetyBackupDir, 'settings.json') : null;
+          if (baseline.hadSettings && snapSettings && existsSync(snapSettings)) {
+            await fs.copyFile(snapSettings, liveSettingsFile);
+          } else if (!baseline.hadSettings && appliedSettings) {
+            await fs.rm(liveSettingsFile, { force: true });
           }
 
           await vaultService.rebuildIndex();
-          const verified = await verifyRestoreBaseline(baseline);
-          if (!verified.ok) {
-            throw new Error(`回滚后状态核对不一致：${verified.mismatches.join('；')}`);
-          }
           if (rescuedExternalPaths.length > 0) {
             vaultService.restoreFailedLock = true;
             const rescueErr = new Error(
-              `恢复失败且检测到恢复期间外部写入（${rescuedExternalPaths.join('、')}），已将其保全至 ${path.join(safetyBackupDir, 'external-changes')}，知识库已锁定待人工核对`
+              `恢复失败且检测到恢复期间外部写入（${rescuedExternalPaths.join('、')}），已将其保全至 ${externalChangesDir}` +
+                (replacedVaultDir ? `（移出原树：${replacedVaultDir}）` : '') +
+                '，知识库已锁定待人工核对'
             );
             rescueErr.status = 503;
             rescueErr.errorCode = 'restore_external_conflict';
             throw rescueErr;
           }
+          const verified = await verifyRestoreBaseline(baseline);
+          if (!verified.ok) {
+            throw new Error(`回滚后状态核对不一致：${verified.mismatches.join('；')}`);
+          }
+          if (replacedVaultDir) {
+            await fs.rm(replacedVaultDir, { recursive: true, force: true }).catch(() => {});
+            replacedVaultDir = null;
+          }
+          if (replacedHistoryDir) {
+            await fs.rm(replacedHistoryDir, { recursive: true, force: true }).catch(() => {});
+            replacedHistoryDir = null;
+          }
           rolledBack = true;
         } catch (rbErr) {
           vaultService.restoreFailedLock = true;
+          if (rbErr.errorCode === 'restore_external_conflict') throw rbErr;
           const lockErr = new Error(
             `恢复失败且自动回滚或状态核对未通过，知识库已进入故障保护锁定（请人工检查${safetyBackupDir ? `安全快照 ${safetyBackupDir}` : '空库目标目录'}，核对后再重启服务）: ${rbErr.message}`
           );
@@ -1640,12 +1843,15 @@ export async function createApp(options = {}) {
         : (err.status || (err.errorCode === 'temp_dir_unavailable' ? 500 : 500));
       res.status(status).json({
         error: err.message,
-        errorCode: vaultService.restoreFailedLock ? 'restore_failed_lock' : (err.errorCode || 'restore_internal_error'),
+        errorCode: err.errorCode || (vaultService.restoreFailedLock ? 'restore_failed_lock' : 'restore_internal_error'),
         committed: false,
         rolledBack,
         cleanupWarning,
         tempDir: cleanupWarning ? extractDir : null,
         safetyBackupDir,
+        ...(externalChangesDir ? { externalChangesDir } : {}),
+        ...(replacedVaultDir ? { replacedVaultDir } : {}),
+        ...(driftedPaths.length > 0 ? { driftedPaths } : {}),
       });
     } finally {
       await cleanupAndRelease();
@@ -1667,8 +1873,221 @@ export async function createApp(options = {}) {
     if (!res.headersSent && !res.destroyed) res.json(settingsStore.toClientSettings(saved));
   }));
 
-  // AI endpoints
-  app.post('/api/ai/test', async (req, res) => {
+  const codexTransportFactory = options.__codexTransportFactory || undefined;
+  const codexDiscoverCandidates = options.__codexDiscoverCandidates || undefined;
+  const FORBIDDEN_CODEX_OVERRIDE_KEYS = new Set([
+    'executablePath',
+    'codexPath',
+    'binaryPath',
+    'binPath',
+    'command',
+    'args',
+    'installLocation',
+    'path',
+  ]);
+  const VALID_CODEX_SOURCES = new Set(['auto', 'desktop', 'npm']);
+
+  function hasForbiddenCodexOverride(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    return Object.keys(obj).some((k) => FORBIDDEN_CODEX_OVERRIDE_KEYS.has(k));
+  }
+
+  function resolveValidatedCodexSource(raw, fallback) {
+    if (raw === undefined || raw === null || raw === '') {
+      return { ok: true, value: normalizeCodexSource(fallback) };
+    }
+    if (typeof raw !== 'string' || !VALID_CODEX_SOURCES.has(raw)) {
+      return { ok: false, value: null };
+    }
+    return { ok: true, value: raw };
+  }
+
+  function isLoopbackAddress(addr) {
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  }
+
+  function requireLocalAiOrigin(req, res, next) {
+    const remoteAddr = req.socket?.remoteAddress || '';
+    if (remoteAddr && !isLoopbackAddress(remoteAddr)) {
+      return res.status(403).json({
+        error: '出于安全限制，仅允许本机回环地址访问 AI 接口',
+        errorCode: 'origin_forbidden',
+      });
+    }
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      return res.status(403).json({
+        error: '已拒绝跨站请求访问本地 AI 接口',
+        errorCode: 'origin_forbidden',
+      });
+    }
+    const originHeader = req.headers.origin;
+    if (originHeader) {
+      try {
+        const originUrl = new URL(String(originHeader));
+        const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
+        const reqHost = String(req.headers.host || '');
+        if (!allowedHosts.has(originUrl.hostname) || (reqHost && originUrl.host !== reqHost)) {
+          return res.status(403).json({
+            error: '已拒绝非同源网页调用本地 AI 接口',
+            errorCode: 'origin_forbidden',
+          });
+        }
+      } catch {
+        return res.status(403).json({
+          error: '请求来源 Origin 无效',
+          errorCode: 'origin_forbidden',
+        });
+      }
+    }
+    next();
+  }
+
+  function requireCodexClientGuard(req, res, next) {
+    if (req.method === 'POST') {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return res.status(415).json({
+          error: '仅接受 application/json 请求',
+          errorCode: 'invalid_content_type',
+        });
+      }
+      if (String(req.headers['x-grandline-client'] || '') !== '1') {
+        return res.status(403).json({
+          error: '缺少本地客户端防伪标识，已拒绝触发 Codex 调用',
+          errorCode: 'csrf_guard_failed',
+        });
+      }
+    }
+    next();
+  }
+
+  // AI endpoints (strictly guarded against cross-origin browser requests)
+  app.get('/api/ai/codex/status', requireLocalAiOrigin, async (req, res) => {
+    if (hasForbiddenCodexOverride(req.query)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'protocol_error',
+        message: '不接受客户端传入可执行路径或启动参数',
+        errorCode: 'codex_override_forbidden',
+        checkedTurnStart: false,
+      });
+    }
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const saved = await settingsStore.loadSettings();
+      const sourceCheck = resolveValidatedCodexSource(req.query.source, saved.ai?.codex?.source);
+      if (!sourceCheck.ok) {
+        return res.status(400).json({
+          ok: false,
+          status: 'source_unavailable',
+          message: '无效的 Codex 来源参数（仅支持 auto、desktop、npm）',
+          errorCode: 'invalid_codex_source',
+          checkedTurnStart: false,
+        });
+      }
+      const status = await probeCodexStatus({
+        sourcePreference: sourceCheck.value,
+        ...(codexTransportFactory ? { transportFactory: codexTransportFactory } : {}),
+        ...(codexDiscoverCandidates ? { discoverCandidates: codexDiscoverCandidates } : {}),
+        signal: abortController.signal,
+      });
+      if (!res.destroyed && !res.writableEnded) {
+        res.json(status);
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
+        res.status(err.status || 500).json({
+          ok: false,
+          status: err.codexStatus || 'protocol_error',
+          message: err.message,
+          errorCode: err.errorCode || 'codex_error',
+          checkedTurnStart: false,
+        });
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  app.post('/api/ai/codex/probe-turn', requireLocalAiOrigin, requireCodexClientGuard, async (req, res) => {
+    if (hasForbiddenCodexOverride(req.body)) {
+      return res.status(400).json({
+        ok: false,
+        error: '不接受客户端传入可执行路径或启动参数',
+        errorCode: 'codex_override_forbidden',
+      });
+    }
+    if (req.body?.confirmConsume !== true) {
+      return res.status(400).json({
+        ok: false,
+        error: '实际试问可能消耗会员额度，请先显式确认后再发起（confirmConsume=true）。',
+        errorCode: 'confirm_required',
+      });
+    }
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const saved = await settingsStore.loadSettings();
+      const sourceCheck = resolveValidatedCodexSource(req.body?.source, saved.ai?.codex?.source);
+      if (!sourceCheck.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: '无效的 Codex 来源参数（仅支持 auto、desktop、npm）',
+          errorCode: 'invalid_codex_source',
+        });
+      }
+      const result = await runCodexProbeTurn({
+        sourcePreference: sourceCheck.value,
+        model: typeof req.body?.model === 'string' ? req.body.model : '',
+        effort: typeof req.body?.effort === 'string' ? req.body.effort : '',
+        signal: abortController.signal,
+        ...(codexTransportFactory ? { transportFactory: codexTransportFactory } : {}),
+        ...(codexDiscoverCandidates ? { discoverCandidates: codexDiscoverCandidates } : {}),
+      });
+      if (!res.destroyed && !res.writableEnded) {
+        res.json({
+          ok: true,
+          reply: result.reply,
+          sourcePreference: result.sourcePreference,
+          source: result.source,
+          sourceLabel: result.sourceLabel,
+          version: result.version,
+          fallbackNote: result.fallbackNote || null,
+          requestedModel: result.requestedModel,
+          reportedModel: result.reportedModel,
+          requestedEffort: result.requestedEffort,
+          reportedEffort: result.reportedEffort,
+          model: result.model,
+          effort: result.effort,
+          interrupted: Boolean(result.interrupted),
+          replyVerified: Boolean(result.replyVerified),
+          mode: 'codex-app-server',
+        });
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
+        res.status(err.status || 400).json({
+          ok: false,
+          error: err.message,
+          errorCode: err.errorCode || 'codex_error',
+          codexStatus: err.codexStatus || null,
+          ...(err.partialText ? { partialText: err.partialText } : {}),
+        });
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  app.post('/api/ai/test', requireLocalAiOrigin, async (req, res) => {
     const abortController = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) abortController.abort();
@@ -1677,9 +2096,46 @@ export async function createApp(options = {}) {
     try {
       const saved = await settingsStore.loadSettings();
       const incomingAi = req.body?.ai || {};
+      const effectiveTransport =
+        incomingAi.transport !== undefined ? incomingAi.transport : saved.ai?.transport;
+
+      // Branch BEFORE merging legacy apiKey/baseUrl!
+      if (effectiveTransport === 'codex-app-server') {
+        if (hasForbiddenCodexOverride(req.body) || hasForbiddenCodexOverride(incomingAi) || hasForbiddenCodexOverride(incomingAi.codex)) {
+          return res.status(400).json({
+            ok: false,
+            status: 'protocol_error',
+            message: '不接受客户端传入可执行路径或启动参数',
+            errorCode: 'codex_override_forbidden',
+            checkedTurnStart: false,
+          });
+        }
+        const sourceCheck = resolveValidatedCodexSource(incomingAi.codex?.source, saved.ai?.codex?.source);
+        if (!sourceCheck.ok) {
+          return res.status(400).json({
+            ok: false,
+            status: 'source_unavailable',
+            message: '无效的 Codex 来源参数（仅支持 auto、desktop、npm）',
+            errorCode: 'invalid_codex_source',
+            checkedTurnStart: false,
+          });
+        }
+        const status = await probeCodexStatus({
+          sourcePreference: sourceCheck.value,
+          ...(codexTransportFactory ? { transportFactory: codexTransportFactory } : {}),
+          ...(codexDiscoverCandidates ? { discoverCandidates: codexDiscoverCandidates } : {}),
+          signal: abortController.signal,
+        });
+        if (!res.destroyed && !res.writableEnded) {
+          res.status(status.ok ? 200 : 400).json(status);
+        }
+        return;
+      }
+
       const mergedAi = {
         ...saved.ai,
         ...incomingAi,
+        transport: 'openai-compatible',
         apiKey:
           incomingAi.apiKey && incomingAi.apiKey !== '••••••••'
             ? incomingAi.apiKey
@@ -1696,7 +2152,7 @@ export async function createApp(options = {}) {
       }
     } catch (err) {
       if (!abortController.signal.aborted && !err?.isAbort && !res.destroyed && !res.writableEnded) {
-        res.status(400).json({
+        res.status(err.status || 400).json({
           ok: false,
           error: err.message,
           ...(err.requestedModel ? { requestedModel: err.requestedModel } : {}),
@@ -1710,24 +2166,59 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.post('/api/ai/chat', async (req, res) => {
+  app.post('/api/ai/chat', requireLocalAiOrigin, async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
     try {
       const settings = await settingsStore.loadSettings();
-      const { messages, currentNoteId, scope } = req.body || {};
+      if (isCodexTransport(settings?.ai) && String(req.headers['x-grandline-client'] || '') !== '1') {
+        return res.status(403).json({
+          error: '缺少本地客户端防伪标识，已拒绝触发 Codex 调用',
+          errorCode: 'csrf_guard_failed',
+        });
+      }
+      const { messages, currentNoteId, scope, selectedNoteIds, codexConsent } = req.body || {};
       const result = await chatWithVault({
         messages,
         currentNoteId,
         scope,
+        selectedNoteIds,
+        codexConsent: Boolean(codexConsent),
         vaultService,
         settings,
+        signal: abortController.signal,
+        ...(codexTransportFactory ? { codexTransportFactory } : {}),
+        ...(codexDiscoverCandidates ? { codexDiscoverCandidates } : {}),
       });
-      res.json(result);
+      if (!res.destroyed && !res.writableEnded) {
+        res.json(result);
+      }
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      if (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
+        res.status(err.status || 400).json({
+          error: err.message,
+          ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+          ...(err.codexStatus ? { codexStatus: err.codexStatus } : {}),
+          ...(err.partialText ? { partialText: err.partialText } : {}),
+        });
+      }
+    } finally {
+      res.off('close', onClose);
     }
   });
 
-  app.post('/api/ai/chat/stream', async (req, res) => {
+  app.post('/api/ai/chat/stream', requireLocalAiOrigin, async (req, res) => {
+    const settings = await settingsStore.loadSettings();
+    if (isCodexTransport(settings?.ai) && String(req.headers['x-grandline-client'] || '') !== '1') {
+      return res.status(403).json({
+        error: '缺少本地客户端防伪标识，已拒绝触发 Codex 调用',
+        errorCode: 'csrf_guard_failed',
+      });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1746,20 +2237,29 @@ export async function createApp(options = {}) {
     };
 
     try {
-      const settings = await settingsStore.loadSettings();
-      const { messages, currentNoteId, scope } = req.body || {};
+      const { messages, currentNoteId, scope, selectedNoteIds, codexConsent } = req.body || {};
       await streamChatWithVault({
         messages,
         currentNoteId,
         scope,
+        selectedNoteIds,
+        codexConsent: Boolean(codexConsent),
         vaultService,
         settings,
         signal: abortController.signal,
+        ...(codexTransportFactory ? { codexTransportFactory } : {}),
+        ...(codexDiscoverCandidates ? { codexDiscoverCandidates } : {}),
         onEvent: sendEvent,
       });
     } catch (err) {
       if (!abortController.signal.aborted && !err?.isAbort) {
-        sendEvent({ type: 'error', error: err.message || 'AI 流式请求失败' });
+        sendEvent({
+          type: 'error',
+          error: err.message || 'AI 流式请求失败',
+          ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+          ...(err.codexStatus ? { codexStatus: err.codexStatus } : {}),
+          ...(err.partialText ? { partialText: err.partialText } : {}),
+        });
       }
     } finally {
       res.off('close', onClose);
@@ -1767,18 +2267,49 @@ export async function createApp(options = {}) {
     }
   });
 
-  app.post('/api/ai/note-action', async (req, res) => {
+  app.post('/api/ai/note-action', requireLocalAiOrigin, async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
     try {
       const settings = await settingsStore.loadSettings();
-      const { noteId, action, selectedText } = req.body || {};
+      if (isCodexTransport(settings?.ai) && String(req.headers['x-grandline-client'] || '') !== '1') {
+        return res.status(403).json({
+          error: '缺少本地客户端防伪标识，已拒绝触发 Codex 调用',
+          errorCode: 'csrf_guard_failed',
+        });
+      }
+      const { noteId, action, selectedText, codexConsent } = req.body || {};
       const note = vaultService.getNote(noteId);
       if (!note) {
         return res.status(404).json({ error: '笔记不存在' });
       }
-      const result = await runNoteAiAction({ action, note, selectedText, vaultService, settings });
-      res.json(result);
+      const result = await runNoteAiAction({
+        action,
+        note,
+        selectedText,
+        codexConsent: Boolean(codexConsent),
+        vaultService,
+        settings,
+        signal: abortController.signal,
+        ...(codexTransportFactory ? { codexTransportFactory } : {}),
+        ...(codexDiscoverCandidates ? { codexDiscoverCandidates } : {}),
+      });
+      if (!res.destroyed && !res.writableEnded) {
+        res.json(result);
+      }
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      if (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
+        res.status(err.status || 400).json({
+          error: err.message,
+          ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+          ...(err.codexStatus ? { codexStatus: err.codexStatus } : {}),
+        });
+      }
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -1819,6 +2350,10 @@ export async function createApp(options = {}) {
       ...(err.diskContent !== undefined ? { diskContent: err.diskContent } : {}),
       ...(err.diskFileToken ? { diskFileToken: err.diskFileToken } : {}),
       ...(err.diskNote ? { diskNote: err.diskNote } : {}),
+      ...(err.rescuePath ? { rescuePath: err.rescuePath } : {}),
+      ...(err.stagedPath ? { stagedPath: err.stagedPath } : {}),
+      ...(err.restoreError ? { restoreError: err.restoreError } : {}),
+      ...(err.rescueError ? { rescueError: err.rescueError } : {}),
     });
   });
 

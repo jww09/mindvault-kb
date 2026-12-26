@@ -26,6 +26,7 @@ import {
   Save,
   Send,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -165,8 +166,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   const [aiActionResult, setAiActionResult] = useState<{
     action: string;
     text: string;
+    mode?: string;
+    sourceLabel?: string | null;
+    version?: string | null;
     model?: string;
-    requestedModel?: string;
+    requestedModel?: string | null;
+    reportedModel?: string | null;
     fallbackUsed?: boolean;
     fallbackReason?: string;
   } | null>(null);
@@ -175,10 +180,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     Array<{
       role: 'user' | 'assistant';
       content: string;
+      mode?: string;
+      sourceLabel?: string | null;
+      version?: string | null;
       model?: string;
-      requestedModel?: string;
+      requestedModel?: string | null;
+      reportedModel?: string | null;
       fallbackUsed?: boolean;
       fallbackReason?: string;
+      interrupted?: boolean;
     }>
   >([]);
   const aiTokenRef = useRef(0);
@@ -668,8 +678,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       setAiActionResult({
         action,
         text: res.reply,
+        mode: res.mode,
+        sourceLabel: res.sourceLabel ?? null,
+        version: res.version ?? null,
         model: res.model,
-        requestedModel: res.requestedModel,
+        requestedModel: res.requestedModel ?? null,
+        reportedModel: res.reportedModel !== undefined ? res.reportedModel : undefined,
         fallbackUsed: res.fallbackUsed,
         fallbackReason: res.fallbackReason,
       });
@@ -704,10 +718,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     try {
       let streamed = '';
       let fallbackMeta: {
+        mode?: string;
+        sourceLabel?: string | null;
+        version?: string | null;
         model?: string;
-        requestedModel?: string;
+        requestedModel?: string | null;
+        reportedModel?: string | null;
         fallbackUsed?: boolean;
         fallbackReason?: string;
+        interrupted?: boolean;
       } = {};
       setAiMessages([...nextMsgs, { role: 'assistant', content: '' }]);
       await api.aiChatStream(
@@ -727,26 +746,36 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
             streamed += delta;
             setAiMessages([...nextMsgs, { role: 'assistant', content: streamed, ...fallbackMeta }]);
           },
-          onDone: (_mode, model, meta) => {
+          onDone: (mode, model, meta) => {
             if (token !== aiTokenRef.current) return;
-            if (meta?.fallbackUsed) {
-              fallbackMeta = {
-                model: model || fallbackMeta.model,
-                requestedModel: meta.requestedModel || fallbackMeta.requestedModel,
-                fallbackUsed: true,
-                fallbackReason: meta.fallbackReason || fallbackMeta.fallbackReason,
-              };
-            }
+            fallbackMeta = {
+              ...fallbackMeta,
+              mode: mode || fallbackMeta.mode,
+              sourceLabel: meta?.sourceLabel ?? fallbackMeta.sourceLabel,
+              version: meta?.version ?? fallbackMeta.version,
+              model: model || fallbackMeta.model,
+              requestedModel: meta?.requestedModel ?? fallbackMeta.requestedModel,
+              reportedModel: meta?.reportedModel !== undefined ? meta.reportedModel : fallbackMeta.reportedModel,
+              ...(meta?.fallbackUsed
+                ? {
+                    fallbackUsed: true,
+                    fallbackReason: meta.fallbackReason || fallbackMeta.fallbackReason,
+                  }
+                : {}),
+              ...(meta?.interrupted ? { interrupted: true } : {}),
+            };
             setAiMessages([...nextMsgs, { role: 'assistant', content: streamed, ...fallbackMeta }]);
           },
-          onError: (err) => {
+          onError: (err, extra) => {
             if (token !== aiTokenRef.current) return;
+            const partial = extra?.partialText || streamed;
             setAiMessages([
               ...nextMsgs,
               {
                 role: 'assistant',
-                content: streamed ? `${streamed}\n\n> ⚠️ ${err}` : `请求失败：${err}`,
+                content: partial ? `${partial}\n\n> ⚠️ ${err}` : `请求失败：${err}`,
                 ...fallbackMeta,
+                interrupted: Boolean(partial),
               },
             ]);
             onToast(err);
@@ -1943,6 +1972,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                           {aiActionResult.fallbackReason ? `（${aiActionResult.fallbackReason}）` : ''}
                         </div>
                       )}
+                      {aiActionResult.mode === 'codex-app-server' && (aiActionResult.sourceLabel || aiActionResult.requestedModel || aiActionResult.reportedModel !== undefined) && (
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
+                          {aiActionResult.sourceLabel && <span>{aiActionResult.sourceLabel}{aiActionResult.version ? ` (${aiActionResult.version})` : ''}</span>}
+                          <span>请求：{aiActionResult.requestedModel || aiActionResult.model || '默认'}</span>
+                          <span>返回：{aiActionResult.reportedModel || '未单独返回'}</span>
+                        </div>
+                      )}
                       <MarkdownPreview
                         content={aiActionResult.text}
                         isDark={isDark}
@@ -1973,6 +2009,18 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                               {m.fallbackReason ? `（${m.fallbackReason}）` : ''}
                             </div>
                           )}
+                          {m.interrupted && (
+                            <div className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[10px] text-amber-800 dark:text-amber-300">
+                              已中断（保留已生成内容）
+                            </div>
+                          )}
+                          {m.mode === 'codex-app-server' && (m.sourceLabel || m.requestedModel || m.reportedModel !== undefined) && (
+                            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
+                              {m.sourceLabel && <span>{m.sourceLabel}{m.version ? ` (${m.version})` : ''}</span>}
+                              <span>请求：{m.requestedModel || m.model || '默认'}</span>
+                              <span>返回：{m.reportedModel || '未单独返回'}</span>
+                            </div>
+                          )}
                           <MarkdownPreview
                             content={m.content || '...'}
                             isDark={isDark}
@@ -1997,13 +2045,38 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
                     placeholder="针对这篇笔记提问..."
                     className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs focus:outline-none focus:border-violet-500"
                   />
-                  <button
-                    type="submit"
-                    disabled={aiBusy || !aiInput.trim()}
-                    className="p-1.5 rounded-lg bg-violet-600 text-white disabled:opacity-40 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                  </button>
+                  {aiBusy ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        aiTokenRef.current += 1;
+                        aiAbortRef.current?.abort();
+                        aiAbortRef.current = null;
+                        setAiBusy(false);
+                        setAiMessages((prev) => {
+                          if (prev.length === 0) return prev;
+                          const last = prev[prev.length - 1];
+                          if (last.role !== 'assistant') return prev;
+                          return [
+                            ...prev.slice(0, -1),
+                            { ...last, interrupted: true, content: last.content || '（已手动停止生成）' },
+                          ];
+                        });
+                      }}
+                      title="停止生成"
+                      className="p-1.5 rounded-lg bg-amber-600 text-white cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!aiInput.trim()}
+                      className="p-1.5 rounded-lg bg-violet-600 text-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </form>
               </div>
             )}
