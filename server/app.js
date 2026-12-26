@@ -20,6 +20,7 @@ import {
 import {
   VaultService,
   hasParentTraversalSegment,
+  isIncludedVaultEntryRelPath,
   isIndexedNoteRelPath,
   sanitizeFilename,
   toPosix,
@@ -953,7 +954,9 @@ export async function createApp(options = {}) {
   }
 
   async function inspectTargetLibraryState() {
-    const vaultFiles = await walkFilesForBackup(vaultDir, new Set(['.trash', 'node_modules', '_templates']));
+    // Use the exact shared indexing rule: skip `.trash`/`node_modules`/dotfiles & ONLY root-level `_templates/`!
+    const allVaultFiles = await walkFilesForBackup(vaultDir, new Set(['.trash', 'node_modules']));
+    const vaultFiles = allVaultFiles.filter((f) => isIncludedVaultEntryRelPath(f.rel));
     const existingNotes = vaultFiles.filter((f) => f.rel.toLowerCase().endsWith('.md')).length;
     const existingFiles = vaultFiles.filter((f) => !f.rel.toLowerCase().endsWith('.md')).length;
     const historyDir = path.join(dataDir, 'history');
@@ -1175,8 +1178,9 @@ export async function createApp(options = {}) {
       portableSettings = null;
     }
 
-    const noteCount = vaultItems.filter((r) => r.toLowerCase().endsWith('.md') && !r.startsWith('_templates/')).length;
-    const fileCount = vaultItems.filter((r) => !r.toLowerCase().endsWith('.md') && !r.startsWith('_templates/')).length;
+    const indexedVaultItems = vaultItems.filter((r) => isIncludedVaultEntryRelPath(r));
+    const noteCount = indexedVaultItems.filter((r) => r.toLowerCase().endsWith('.md')).length;
+    const fileCount = indexedVaultItems.filter((r) => !r.toLowerCase().endsWith('.md')).length;
     return {
       valid: checksumErrors.length === 0,
       manifest,

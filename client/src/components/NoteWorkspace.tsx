@@ -91,6 +91,8 @@ interface NoteWorkspaceProps {
   onDeleteNote: (id: string) => void;
   onPromoteIssueToSkill?: (issueId: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onSavingChange?: (saving: boolean) => void;
+  saveControllerRef?: React.MutableRefObject<(() => Promise<{ ok: boolean; error?: string }>) | null>;
   projectsList?: string[];
   onToast: (msg: string) => void;
 }
@@ -144,6 +146,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   onDeleteNote,
   onPromoteIssueToSkill,
   onDirtyChange,
+  onSavingChange,
+  saveControllerRef,
   projectsList = [],
   onToast,
 }) => {
@@ -220,11 +224,27 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
   }, [restoreBusy]);
 
   useEffect(() => {
-    onDirtyChange?.(saveState === 'dirty' || saveState === 'saving');
+    onDirtyChange?.(saveState === 'dirty');
+    onSavingChange?.(saveState === 'saving');
     return () => {
-      if (restoreInvalidatedRef.current) onDirtyChange?.(false);
+      if (restoreInvalidatedRef.current) {
+        onDirtyChange?.(false);
+        onSavingChange?.(false);
+      }
     };
-  }, [saveState, onDirtyChange]);
+  }, [saveState, onDirtyChange, onSavingChange]);
+
+  useEffect(() => {
+    if (!saveControllerRef) return;
+    saveControllerRef.current = async () => {
+      if (restoreInvalidatedRef.current) return { ok: false, error: '当前编辑会话已失效' };
+      const ok = await persistBody(bodyDraftRef.current);
+      return ok ? { ok: true } : { ok: false, error: '保存笔记失败，请检查顶部冲突或网络提示' };
+    };
+    return () => {
+      saveControllerRef.current = null;
+    };
+  });
 
   const bumpNoteRev = (id: string) => {
     const next = (revByNoteRef.current.get(id) || 0) + 1;
@@ -313,14 +333,14 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
     nextBody: string,
     fmPatch?: Record<string, unknown>,
     opts?: { overrideExpectedHash?: string; rawContentOverride?: string }
-  ) => {
+  ): Promise<boolean> => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const target = latestNoteRef.current;
     const targetId = target.id;
-    if (restoreInvalidatedRef.current) return;
+    if (restoreInvalidatedRef.current) return false;
     const myRev = revByNoteRef.current.get(targetId) || bumpNoteRev(targetId);
     const expectedHash = opts?.overrideExpectedHash ?? loadedHashRef.current.get(targetId) ?? '';
 
@@ -344,7 +364,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
             };
       const updated = await api.updateNote(payload);
       // Ignore stale responses if this edit session was invalidated by backup restore!
-      if (restoreInvalidatedRef.current) return;
+      if (restoreInvalidatedRef.current) return false;
       if (updated.rawHash) loadedHashRef.current.set(targetId, updated.rawHash);
       clearPersistedDraftIfRev(vaultKeyRef.current, targetId, myRev);
       if (onNotePersistedRef.current) onNotePersistedRef.current(updated);
@@ -358,8 +378,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
         setPendingRecoveredDraft(null);
         setSaveState('saved');
       }
+      return true;
     } catch (err) {
-      if (restoreInvalidatedRef.current) return;
+      if (restoreInvalidatedRef.current) return false;
       const ds = savePersistedDraft(vaultKeyRef.current, targetId, {
         body: nextBody,
         baseHash: loadedHashRef.current.get(targetId),
@@ -378,16 +399,17 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = ({
       if (err instanceof ApiError && err.deletedExternally) {
         if (latestNoteRef.current.id === targetId) setDeletedExternally(true);
         onToast('原文件已被外部删除或移动，未重建原路径（可点击「另存为新笔记」）');
-        return;
+        return false;
       }
       if (err instanceof ApiError && err.conflict && err.diskNote) {
         if (latestNoteRef.current.id === targetId) {
           setConflictState({ diskNote: err.diskNote, diskHash: err.diskHash || '' });
         }
         onToast('检测到外部修改冲突，已保留双方内容（请处理顶部冲突提示）');
-        return;
+        return false;
       }
       onToast(err instanceof Error ? err.message : '保存失败，请确认草稿状态');
+      return false;
     }
   };
 

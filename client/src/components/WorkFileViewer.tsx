@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -50,10 +50,23 @@ export function getFileVisual(kind: WorkFileKind) {
 
 export const WorkFileViewer: React.FC<{
   file: WorkFileItem;
+  restoreBusy?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  onSavingChange?: (saving: boolean) => void;
+  saveControllerRef?: React.MutableRefObject<(() => Promise<{ ok: boolean; error?: string }>) | null>;
   onFileUpdated: (next: WorkFileItem) => void;
   onDeleteFile: (id: string) => void;
   onToast: (msg: string) => void;
-}> = ({ file, onFileUpdated, onDeleteFile, onToast }) => {
+}> = ({
+  file,
+  restoreBusy = false,
+  onDirtyChange,
+  onSavingChange,
+  saveControllerRef,
+  onFileUpdated,
+  onDeleteFile,
+  onToast,
+}) => {
   const { Icon, color, label } = getFileVisual(file.kind);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,6 +77,37 @@ export const WorkFileViewer: React.FC<{
   const [docxHtml, setDocxHtml] = useState<string | null>(null);
 
   const isDirty = file.editable && textDraft !== savedText;
+  const sessionInvalidatedRef = useRef(false);
+  const textDraftRef = useRef(textDraft);
+  textDraftRef.current = textDraft;
+  const fileRef = useRef(file);
+  fileRef.current = file;
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+
+  useEffect(() => {
+    if (restoreBusy) {
+      sessionInvalidatedRef.current = true;
+    } else {
+      sessionInvalidatedRef.current = false;
+    }
+  }, [restoreBusy]);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    onSavingChange?.(saving);
+  }, [saving, onSavingChange]);
+
+  useEffect(() => {
+    return () => {
+      sessionInvalidatedRef.current = true;
+      onDirtyChange?.(false);
+      onSavingChange?.(false);
+    };
+  }, [onDirtyChange, onSavingChange]);
 
   useEffect(() => {
     let active = true;
@@ -77,12 +121,12 @@ export const WorkFileViewer: React.FC<{
       api
         .readTextFile(file.id)
         .then((res) => {
-          if (!active) return;
+          if (!active || sessionInvalidatedRef.current) return;
           setTextDraft(res.content);
           setSavedText(res.content);
         })
         .catch((err) => {
-          if (!active) return;
+          if (!active || sessionInvalidatedRef.current) return;
           setError(err instanceof Error ? err.message : '读取文件失败');
         })
         .finally(() => active && setLoading(false));
@@ -91,11 +135,11 @@ export const WorkFileViewer: React.FC<{
       api
         .getDocxHtml(file.id)
         .then((res) => {
-          if (!active) return;
+          if (!active || sessionInvalidatedRef.current) return;
           setDocxHtml(res.html);
         })
         .catch((err) => {
-          if (!active) return;
+          if (!active || sessionInvalidatedRef.current) return;
           setError(err instanceof Error ? err.message : '解析 Word 文档失败');
         })
         .finally(() => active && setLoading(false));
@@ -106,20 +150,44 @@ export const WorkFileViewer: React.FC<{
     };
   }, [file.id, file.editable, file.ext]);
 
-  const handleSaveText = async () => {
-    if (!file.editable || saving) return;
+  const handleSaveText = async (): Promise<{ ok: boolean; error?: string }> => {
+    const curFile = fileRef.current;
+    if (!curFile.editable) return { ok: true };
+    if (savingRef.current) return { ok: false, error: '当前文件正在保存中，请稍候' };
+    if (sessionInvalidatedRef.current) return { ok: false, error: '当前编辑会话已失效' };
     setSaving(true);
     try {
-      const updated = await api.saveTextFile(file.id, textDraft);
+      const updated = await api.saveTextFile(curFile.id, textDraftRef.current);
+      // Late-returning save after restore started/committed must NEVER pollute the new session!
+      if (sessionInvalidatedRef.current) {
+        return { ok: false, error: '保存返回时编辑会话已失效' };
+      }
       setSavedText(updated.content);
       onFileUpdated(updated);
-      onToast(`已保存 ${file.fileName}`);
+      onToast(`已保存 ${curFile.fileName}`);
+      return { ok: true };
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '保存失败');
+      const msg = err instanceof Error ? err.message : '保存失败';
+      if (!sessionInvalidatedRef.current) {
+        onToast(msg);
+      }
+      return { ok: false, error: msg };
     } finally {
-      setSaving(false);
+      if (!sessionInvalidatedRef.current) {
+        setSaving(false);
+      }
     }
   };
+
+  useEffect(() => {
+    if (!saveControllerRef) return;
+    saveControllerRef.current = handleSaveText;
+    return () => {
+      if (saveControllerRef.current === handleSaveText) {
+        saveControllerRef.current = null;
+      }
+    };
+  });
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(textDraft);

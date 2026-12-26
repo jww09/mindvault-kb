@@ -119,8 +119,13 @@ export default function App() {
   const [vaultEpoch, setVaultEpoch] = useState(0);
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [noteDirty, setNoteDirty] = useState(false);
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [fileDirty, setFileDirty] = useState(false);
+  const [fileSaving, setFileSaving] = useState(false);
   const [noteReloadError, setNoteReloadError] = useState<{ noteId: string; message: string } | null>(null);
   const [fileReloadError, setFileReloadError] = useState<{ fileId: string; message: string } | null>(null);
+  const workFileSaveRef = useRef<(() => Promise<{ ok: boolean; error?: string }>) | null>(null);
+  const noteSaveRef = useRef<(() => Promise<{ ok: boolean; error?: string }>) | null>(null);
   const vaultEpochRef = useRef(0);
   const openSeqRef = useRef(0);
   const restoreBusyRef = useRef(false);
@@ -754,7 +759,11 @@ export default function App() {
     openSeqRef.current += 1;
     setVaultEpoch(vaultEpochRef.current);
     setNoteDirty(false);
+    setNoteSaving(false);
+    setFileDirty(false);
+    setFileSaving(false);
     setActiveNote(null); // Prevent flashing stale A / B+C while fresh B is loading
+    setActiveFile(null); // Prevent flashing stale work file text while fresh file reloads
     if (prevNoteId) {
       forceClearPersistedDraft(vaultKeyRef.current, prevNoteId);
     }
@@ -763,6 +772,16 @@ export default function App() {
     setRestoreBusy(false);
     return res;
   }, [reloadAfterRestore]);
+
+  const handleSaveBeforeRestore = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    if (fileDirty && workFileSaveRef.current) {
+      return workFileSaveRef.current();
+    }
+    if (noteDirty && noteSaveRef.current) {
+      return noteSaveRef.current();
+    }
+    return { ok: true };
+  }, [fileDirty, noteDirty]);
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
@@ -1247,6 +1266,8 @@ export default function App() {
             onDeleteNote={(id) => void handleDeleteNote(id)}
             onPromoteIssueToSkill={(id) => void handlePromoteIssueToSkill(id)}
             onDirtyChange={setNoteDirty}
+            onSavingChange={setNoteSaving}
+            saveControllerRef={noteSaveRef}
             projectsList={overview?.stats.workStats?.projectsList || []}
             onToast={showToast}
           />
@@ -1288,6 +1309,10 @@ export default function App() {
           <WorkFileViewer
             key={`${activeFile.id}:${vaultEpoch}`}
             file={activeFile}
+            restoreBusy={restoreBusy}
+            onDirtyChange={setFileDirty}
+            onSavingChange={setFileSaving}
+            saveControllerRef={workFileSaveRef}
             onFileUpdated={(updated) => {
               setActiveFile(updated);
               void refreshOverview();
@@ -1476,7 +1501,10 @@ export default function App() {
 
       <BackupModal
         open={backupOpen}
-        hasUnsavedChanges={noteDirty}
+        hasUnsavedChanges={noteDirty || fileDirty}
+        hasSavingInFlight={noteSaving || fileSaving}
+        unsavedLabel={fileDirty || fileSaving ? activeFile?.fileName : activeNote?.title}
+        onSaveBeforeRestore={handleSaveBeforeRestore}
         onClose={() => setBackupOpen(false)}
         onBeforeRestore={handleBeforeRestore}
         onRestoreAborted={handleRestoreAborted}

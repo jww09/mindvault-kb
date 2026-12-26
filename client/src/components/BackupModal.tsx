@@ -27,6 +27,9 @@ interface BackupInspectResult {
 interface BackupModalProps {
   open: boolean;
   hasUnsavedChanges?: boolean;
+  hasSavingInFlight?: boolean;
+  unsavedLabel?: string;
+  onSaveBeforeRestore?: () => Promise<{ ok: boolean; error?: string }>;
   onClose: () => void;
   onBeforeRestore?: () => void;
   onRestoreAborted?: () => void;
@@ -47,6 +50,9 @@ interface CommittedState {
 export const BackupModal: React.FC<BackupModalProps> = ({
   open,
   hasUnsavedChanges = false,
+  hasSavingInFlight = false,
+  unsavedLabel,
+  onSaveBeforeRestore,
   onClose,
   onBeforeRestore,
   onRestoreAborted,
@@ -60,6 +66,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [committedState, setCommittedState] = useState<CommittedState | null>(null);
   const [overwrite, setOverwrite] = useState(false);
+  const [discardDraftConfirmed, setDiscardDraftConfirmed] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [busy, setBusy] = useState(false);
 
   if (!open) return null;
@@ -70,6 +78,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     setInspectResult(null);
     setInspectError(null);
     setOverwrite(false);
+    setDiscardDraftConfirmed(false);
     onClose();
   };
 
@@ -79,6 +88,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     setInspectResult(null);
     setInspectError(null);
     setOverwrite(false);
+    setDiscardDraftConfirmed(false);
     setBusy(true);
     try {
       const report = await api.inspectBackup(file);
@@ -88,6 +98,20 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveThenRestore = async () => {
+    if (!onSaveBeforeRestore || savingDraft || busy || committedState) return;
+    setSavingDraft(true);
+    setInspectError(null);
+    const saveRes = await onSaveBeforeRestore();
+    setSavingDraft(false);
+    if (!saveRes.ok) {
+      setInspectError(`保存当前草稿失败，已阻止恢复：${saveRes.error || '未知错误'}`);
+      return;
+    }
+    setDiscardDraftConfirmed(false);
+    await handleRestore(true);
   };
 
   const handleReload = async () => {
@@ -104,8 +128,16 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     }
   };
 
-  const handleRestore = async () => {
-    if (!selectedFile || !inspectResult?.valid || busy || committedState) return;
+  const handleRestore = async (skipDraftCheck = false) => {
+    if (!selectedFile || !inspectResult?.valid || busy || committedState || savingDraft) return;
+    if (hasSavingInFlight) {
+      setInspectError('当前仍有保存请求正在进行，请等待完成后再恢复');
+      return;
+    }
+    if (!skipDraftCheck && hasUnsavedChanges && !discardDraftConfirmed) {
+      setInspectError('请先选择「保存后继续」或勾选「放弃未保存草稿并继续」');
+      return;
+    }
     setBusy(true);
     setInspectError(null);
     onBeforeRestore?.();
@@ -355,12 +387,41 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   校验失败文件：{inspectResult.checksumErrors.join('、')}
                 </div>
               )}
-              {hasUnsavedChanges && (
-                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-                  当前编辑器有未保存草稿，确认恢复将放弃当前编辑会话并重新加载最新磁盘内容。
+              {hasSavingInFlight && (
+                <div className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-800 dark:text-sky-300">
+                  当前{unsavedLabel ? `「${unsavedLabel}」` : '文档'}正在保存中，请等待保存完成后再执行恢复。
                 </div>
               )}
-              {inspectResult.targetNonEmpty && (
+              {hasUnsavedChanges && !hasSavingInFlight && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-900 dark:text-amber-200 space-y-2">
+                  <div>
+                    <strong>检测到未保存草稿</strong>
+                    {unsavedLabel ? `（${unsavedLabel}）` : ''}：恢复前请选择保存草稿、明确放弃，或点击取消返回编辑。
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {onSaveBeforeRestore && (
+                      <button
+                        type="button"
+                        disabled={savingDraft || busy || (Boolean(inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0) && !overwrite)}
+                        onClick={() => void handleSaveThenRestore()}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-40 cursor-pointer"
+                      >
+                        {savingDraft ? '保存中...' : '保存后继续'}
+                      </button>
+                    )}
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={discardDraftConfirmed}
+                        onChange={(e) => setDiscardDraftConfirmed(e.target.checked)}
+                        className="accent-amber-600"
+                      />
+                      <span>放弃未保存草稿并继续恢复</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+              {(inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0) && (
                 <label className="flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-500/8 border border-amber-500/30 rounded-lg p-2.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -380,6 +441,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   onClick={() => {
                     setSelectedFile(null);
                     setInspectResult(null);
+                    setDiscardDraftConfirmed(false);
                   }}
                   className="px-3 py-1 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
@@ -387,11 +449,18 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!inspectResult.valid || busy || (Boolean(inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0) && !overwrite)}
+                  disabled={
+                    !inspectResult.valid ||
+                    busy ||
+                    savingDraft ||
+                    hasSavingInFlight ||
+                    (hasUnsavedChanges && !discardDraftConfirmed) ||
+                    (Boolean(inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0) && !overwrite)
+                  }
                   onClick={() => void handleRestore()}
                   className="px-3.5 py-1 rounded-lg bg-[var(--accent)] text-white font-semibold disabled:opacity-40 cursor-pointer"
                 >
-                  {busy ? '恢复中...' : inspectResult.targetNonEmpty ? '清空并完整替换' : '确认恢复备份'}
+                  {busy ? '恢复中...' : inspectResult.targetNonEmpty || inspectResult.conflictsCount > 0 ? '清空并完整替换' : '确认恢复备份'}
                 </button>
               </div>
             </div>

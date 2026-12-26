@@ -2028,3 +2028,332 @@ test('Round-8 P1 extra: docToken survives restart to block reused path PATCH, an
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Round-9 P0 (sec 2): empty YAML frontmatter never mutates body across horizontal rule on pin or rename', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const rawPin = '---\n---\n# Note\npinned: BODY\n---\nend\n';
+    const rawPinCrlf = '---\r\n---\r\n# Note\r\npinned: BODY\r\n---\r\nend\r\n';
+    const rawRen = '---\n---\n# Doc\ntitle: KEEP\n---\nsecond\n---\nend\n';
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const n1 = await vaultService.createNote({ folder: 'R9Y', title: 'Y', content: rawPin });
+    const n2 = await vaultService.createNote({ folder: 'R9Y', title: 'YCrlf', content: rawPinCrlf });
+    const n3 = await vaultService.createNote({ folder: 'R9Y', title: 'Doc', content: rawRen });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // Pin LF empty-header note
+      const r1 = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: n1.id,
+          patch: { pinned: true },
+          expectedFields: { pinned: '__MISSING__' },
+          expectedDocToken: n1.docToken,
+        }),
+      });
+      assert.equal(r1.status, 200);
+      const after1 = await fs.readFile(path.join(dir, 'R9Y', 'Y.md'), 'utf8');
+      assert.equal(after1.slice(after1.indexOf('# Note')), '# Note\npinned: BODY\n---\nend\n', 'LF body must be byte-for-byte identical');
+      assert.equal(vaultService.getNote(n1.id).pinned, true, 'Parsed frontmatter must have pinned: true');
+
+      // Pin CRLF empty-header note
+      const r2 = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: n2.id,
+          patch: { pinned: true },
+          expectedFields: { pinned: '__MISSING__' },
+          expectedDocToken: n2.docToken,
+        }),
+      });
+      assert.equal(r2.status, 200);
+      const after2 = await fs.readFile(path.join(dir, 'R9Y', 'YCrlf.md'), 'utf8');
+      assert.equal(after2.slice(after2.indexOf('# Note')), '# Note\r\npinned: BODY\r\n---\r\nend\r\n', 'CRLF body must be byte-for-byte identical');
+      assert.doesNotMatch(after2.replace(/\r\n/g, ''), /\n/, 'No bare LF mixed into CRLF');
+      assert.equal(vaultService.getNote(n2.id).pinned, true);
+
+      // Rename empty-header note with `title: KEEP` in body
+      const r3 = await fetch(`${base}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: n3.id, newTitle: 'New' }),
+      });
+      assert.equal(r3.status, 200);
+      const after3 = await fs.readFile(path.join(dir, 'R9Y', 'New.md'), 'utf8');
+      assert.equal(after3.slice(after3.indexOf('# Doc')), '# Doc\ntitle: KEEP\n---\nsecond\n---\nend\n', 'Rename body must stay byte-for-byte identical');
+      assert.equal(vaultService.getNote('R9Y/New.md').frontmatter.title, 'New');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-9 P0 (sec 3.1): case-only rename never overwrites external file appearing after staging and survives history failure', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  const origRename = fs.rename.bind(fs);
+  try {
+    const { vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const n = await vaultService.createNote({ folder: 'R9C', title: 'Case', content: '---\ntitle: Case\n---\nORIGINAL\n' });
+    await vaultService.updateNote(n.id, { body: 'ORIGINAL_V2\n', expectedHash: n.rawHash });
+    const absCase = path.join(dir, 'R9C', 'Case.md');
+    const absLower = path.join(dir, 'R9C', 'case.md');
+
+    // Inject external `case.md` right after original is moved to `.caseold-*`
+    let injected = false;
+    fs.rename = async (src, dst) => {
+      await origRename(src, dst);
+      if (!injected && typeof dst === 'string' && path.basename(dst).startsWith('.caseold-')) {
+        injected = true;
+        await fs.writeFile(absLower, '---\ntitle: case\n---\nEXTERNAL_INTRUDER\n', 'utf8');
+      }
+    };
+    let caughtErr;
+    try {
+      await vaultService.renameOrMoveNote(n.id, { newTitle: 'case' });
+    } catch (err) {
+      caughtErr = err;
+    } finally {
+      fs.rename = origRename;
+    }
+    assert.ok(caughtErr, 'Case-only rename must fail when external file appears at target path');
+    const curLower = await fs.readFile(absLower, 'utf8');
+    assert.match(curLower, /EXTERNAL_INTRUDER/, 'External file created after staging must NOT be overwritten');
+    const filesLeft = await fs.readdir(path.join(dir, 'R9C'));
+    const backupExists = await Promise.all(filesLeft.map(async (f) => {
+      const c = await fs.readFile(path.join(dir, 'R9C', f), 'utf8').catch(() => '');
+      return c.includes('ORIGINAL_V2');
+    }));
+    assert.ok(backupExists.some(Boolean), `Original content must still be recoverable on disk, files=${JSON.stringify(filesLeft)}`);
+    // Clean staged files before history-failure check
+    for (const f of filesLeft) {
+      if (f.startsWith('.caseold-')) await fs.rm(path.join(dir, 'R9C', f), { force: true });
+    }
+
+    // History migration failure keeps recoverable original
+    const n2 = await vaultService.createNote({ folder: 'R9C2', title: 'Hist', content: '---\ntitle: Hist\n---\nHIST_ORIG\n' });
+    await vaultService.updateNote(n2.id, { body: 'HIST_ORIG_V2\n', expectedHash: n2.rawHash });
+    const origMoveHist = vaultService.moveHistoryIdentity.bind(vaultService);
+    vaultService.moveHistoryIdentity = async () => { throw new Error('simulated case history fail'); };
+    try {
+      await assert.rejects(() => vaultService.renameOrMoveNote(n2.id, { newTitle: 'hist' }), /simulated case history fail/);
+    } finally {
+      vaultService.moveHistoryIdentity = origMoveHist;
+    }
+    const r9c2Files = await fs.readdir(path.join(dir, 'R9C2'));
+    const hasHistOrig = await Promise.all(r9c2Files.map(async (f) => (await fs.readFile(path.join(dir, 'R9C2', f), 'utf8')).includes('HIST_ORIG_V2')));
+    assert.ok(hasHistOrig.some(Boolean), 'Recoverable original must remain after case-only history failure');
+  } finally {
+    fs.rename = origRename;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-9 P0 (sec 3.2): normal rename history failure keeps target copy when old path is occupied by external file', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const h = await vaultService.createNote({ folder: 'R9H', title: 'H', content: '---\ntitle: H\n---\nORIGINAL\n' });
+    await vaultService.updateNote(h.id, { body: 'ORIGINAL_V2\n', expectedHash: h.rawHash });
+    await vaultService.createNote({ folder: 'R9H', title: 'Ref', content: '---\ntitle: Ref\n---\n[[H]]\n' });
+
+    const origMoveHist = vaultService.moveHistoryIdentity.bind(vaultService);
+    vaultService.moveHistoryIdentity = async () => {
+      await fs.writeFile(path.join(dir, 'R9H', 'H.md'), '---\ntitle: H\n---\nOTHER_EXTERNAL\n', 'utf8');
+      throw new Error('history failure');
+    };
+    let caught;
+    try {
+      await vaultService.renameOrMoveNote(h.id, { newTitle: 'I' });
+    } catch (err) {
+      caught = err;
+    } finally {
+      vaultService.moveHistoryIdentity = origMoveHist;
+    }
+    assert.ok(caught);
+    assert.match(await fs.readFile(path.join(dir, 'R9H', 'H.md'), 'utf8'), /OTHER_EXTERNAL/, 'External file at H.md must NOT be overwritten');
+    const existsI = await fs.access(path.join(dir, 'R9H', 'I.md')).then(() => true, () => false);
+    assert.equal(existsI, true, 'Target I.md MUST remain as the only surviving copy of ORIGINAL_V2');
+    assert.match(await fs.readFile(path.join(dir, 'R9H', 'I.md'), 'utf8'), /ORIGINAL_V2/);
+    assert.match(caught.message, /I\.md|副本|未完成/);
+    assert.match(await fs.readFile(path.join(dir, 'R9H', 'Ref.md'), 'utf8'), /\[\[I\]\]/, 'Ref must stay pointing to surviving copy I rather than intruder OTHER');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-9 P1 (sec 5): externally moving Z -> ZZ and creating new Z invalidates old docToken while atomic save stays allowed', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const z = await vaultService.createNote({ folder: 'R9Z', title: 'Z', content: '---\ntitle: Z\n---\nOLD_Z\n' });
+    const oldToken = z.docToken;
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      // External move Z -> ZZ + brand-new Z
+      await fs.rename(path.join(dir, 'R9Z', 'Z.md'), path.join(dir, 'R9Z', 'ZZ.md'));
+      await fs.writeFile(path.join(dir, 'R9Z', 'Z.md'), '---\ntitle: Z\n---\nNEW_Z\n', 'utf8');
+      await vaultService.rebuildIndex();
+
+      const rOld = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: z.id,
+          patch: { pinned: true },
+          expectedFields: { pinned: '__MISSING__' },
+          expectedDocToken: oldToken,
+        }),
+      });
+      assert.equal(rOld.status, 409, 'Old docToken after external Z->ZZ + new Z MUST return 409');
+      assert.doesNotMatch(await fs.readFile(path.join(dir, 'R9Z', 'Z.md'), 'utf8'), /pinned:\s*true/);
+
+      // New page token succeeds
+      const newToken = vaultService.getNote(z.id).docToken;
+      const rNew = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: z.id,
+          patch: { pinned: true },
+          expectedFields: { pinned: '__MISSING__' },
+          expectedDocToken: newToken,
+        }),
+      });
+      assert.equal(rNew.status, 200);
+
+      // External atomic save (temp -> rename) on SAME document preserves docToken and allows metadata merge!
+      const tmpSave = path.join(dir, 'R9Z', 'Z.atomic.tmp');
+      await fs.writeFile(tmpSave, '---\ntitle: Z\npinned: true\n---\nNEW_Z UPDATED_ATOMICALLY\n', 'utf8');
+      await fs.rename(tmpSave, path.join(dir, 'R9Z', 'Z.md'));
+      await vaultService.rebuildIndex();
+      const rAtomic = await fetch(`${base}/api/notes/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: z.id,
+          patch: { status: 'growing' },
+          expectedFields: { status: '__MISSING__' },
+          expectedDocToken: newToken,
+        }),
+      });
+      assert.equal(rAtomic.status, 200, 'External atomic save of same doc must keep docToken valid');
+      assert.match(await fs.readFile(path.join(dir, 'R9Z', 'Z.md'), 'utf8'), /UPDATED_ATOMICALLY/);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Round-9 P1 (sec 6): backup inspect targetNonEmpty includes nested _templates while ignoring root _templates', async () => {
+  const srcDir = await makeTempDir();
+  const srcData = await makeTempDir();
+  const dstDir = await makeTempDir();
+  const dstData = await makeTempDir();
+  const rootTplDir = await makeTempDir();
+  const rootTplData = await makeTempDir();
+  try {
+    const sv = new VaultService(srcDir, { dataDir: srcData });
+    await sv.createNote({ folder: 'D/_templates', title: 'Test', content: '---\ntitle: Test\n---\nINCOMING\n' });
+    const zipBuf = await exportFullBackupZipFrom(srcDir, srcData);
+
+    // Target with ONLY nested D/_templates/Test.md -> targetNonEmpty MUST be true and existingNotes === 1!
+    await fs.mkdir(path.join(dstDir, 'D', '_templates'), { recursive: true });
+    await fs.writeFile(path.join(dstDir, 'D', '_templates', 'Test.md'), '---\ntitle: Test\n---\nEXISTING\n', 'utf8');
+    const { app } = await createApp({ vaultDir: dstDir, dataDir: dstData, clientDistDir: null, enableWatcher: false });
+    const srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const f = new FormData();
+      f.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      const inspect = await (await fetch(`http://127.0.0.1:${srv.address().port}/api/backup/inspect`, { method: 'POST', body: f })).json();
+      assert.equal(inspect.targetNonEmpty, true, 'Nested D/_templates/Test.md must make targetNonEmpty=true');
+      assert.equal(inspect.targetSummary.existingNotes, 1);
+      assert.equal(inspect.conflictsCount, 1);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+
+    // Target with ONLY root _templates/Root.md -> targetNonEmpty stays false!
+    await fs.mkdir(path.join(rootTplDir, '_templates'), { recursive: true });
+    await fs.writeFile(path.join(rootTplDir, '_templates', 'Root.md'), '---\ntitle: Root\n---\nROOT_TPL\n', 'utf8');
+    const { app: app2 } = await createApp({ vaultDir: rootTplDir, dataDir: rootTplData, clientDistDir: null, enableWatcher: false });
+    const srv2 = await new Promise((r) => { const s = app2.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const f2 = new FormData();
+      f2.append('backup', new Blob([zipBuf], { type: 'application/zip' }), 'full.zip');
+      const inspect2 = await (await fetch(`http://127.0.0.1:${srv2.address().port}/api/backup/inspect`, { method: 'POST', body: f2 })).json();
+      assert.equal(inspect2.targetNonEmpty, false, 'Root _templates only must NOT count as non-empty user library');
+      assert.equal(inspect2.targetSummary.existingNotes, 0);
+    } finally {
+      await new Promise((r) => srv2.close(r));
+    }
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(srcData, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+    await fs.rm(dstData, { recursive: true, force: true });
+    await fs.rm(rootTplDir, { recursive: true, force: true });
+    await fs.rm(rootTplData, { recursive: true, force: true });
+  }
+});
+
+test('Round-9 P1 (sec 7): pure move rewrites explicit path wikilinks preserving aliases, anchors, code, and same-name notes in other folders', async () => {
+  const dir = await makeTempDir();
+  const dataDir = await makeTempDir();
+  try {
+    const { app, vaultService } = await createApp({ vaultDir: dir, dataDir, clientDistDir: null, enableWatcher: false });
+    const moved = await vaultService.createNote({ folder: 'X', title: 'A', content: '---\ntitle: A\n---\n# A\n\nMOVED\n' });
+    await vaultService.createNote({ folder: 'Y', title: 'A', content: '---\ntitle: A\n---\n# A\n\nOTHER_FOLDER_A\n' });
+    await vaultService.createNote({
+      folder: 'R9L',
+      title: 'L',
+      content:
+        '---\ntitle: L\n---\n' +
+        'Path: [[X/A]]\n' +
+        'Alias: [[X/A|显示名]]\n' +
+        'Anchor: [[X/A#第一节]]\n' +
+        'Both: [[X/A#第一节|节别名]]\n' +
+        'Other: [[Y/A]]\n' +
+        'Inline: `[[X/A]]`\n' +
+        '```\n[[X/A]]\n```\n',
+    });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/notes/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: moved.id, newFolder: 'W' }),
+      });
+      assert.equal(res.status, 200);
+      const lDisk = await fs.readFile(path.join(dir, 'R9L', 'L.md'), 'utf8');
+      assert.match(lDisk, /Path: \[\[W\/A\]\]/);
+      assert.match(lDisk, /Alias: \[\[W\/A\|显示名\]\]/);
+      assert.match(lDisk, /Anchor: \[\[W\/A#第一节\]\]/);
+      assert.match(lDisk, /Both: \[\[W\/A#第一节\|节别名\]\]/);
+      assert.match(lDisk, /Other: \[\[Y\/A\]\]/, 'Same-name note in Y/ must NOT be altered');
+      assert.match(lDisk, /Inline: `\[\[X\/A\]\]`/, 'Inline code must NOT be rewritten');
+      assert.match(lDisk, /```\n\[\[X\/A\]\]\n```/, 'Code fence must NOT be rewritten');
+      assert.ok(vaultService.getNote('W/A.md').backlinks.some((b) => b.sourceId === 'R9L/L.md'));
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

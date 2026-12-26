@@ -20,15 +20,20 @@ export function hasParentTraversalSegment(relPath) {
   return normalized.split('/').some((seg) => seg === '..');
 }
 
-/** Shared rule matching VaultService.rebuildIndex(): skips dotfiles, ignored dirs at any depth, and ONLY root `_templates/`. */
-export function isIndexedNoteRelPath(relPath) {
+/** Shared rule for vault files/notes: skips dotfiles, ignored dirs at any depth, and ONLY root-level `_templates/`. */
+export function isIncludedVaultEntryRelPath(relPath) {
   const normalized = toPosix(relPath);
-  if (!normalized || !normalized.toLowerCase().endsWith('.md')) return false;
+  if (!normalized) return false;
   const parts = normalized.split('/');
   if (parts.some((p) => p.startsWith('.') && p !== '.gitkeep')) return false;
   if (parts.some((p) => IGNORED_DIRS.has(p))) return false;
   if (parts[0] === TEMPLATE_DIR) return false;
   return true;
+}
+
+/** Shared rule matching VaultService.rebuildIndex(): skips dotfiles, ignored dirs at any depth, and ONLY root `_templates/`. */
+export function isIndexedNoteRelPath(relPath) {
+  return isIncludedVaultEntryRelPath(relPath) && toPosix(relPath).toLowerCase().endsWith('.md');
 }
 
 const TEXT_SCRIPT_EXTS = new Set([
@@ -131,6 +136,7 @@ export class VaultService {
     this.historyIndexLock = Promise.resolve();
     this.structuralLock = Promise.resolve();
     this.pathIdentities = new Map();
+    this.knownFileMeta = new Map();
     this.restoreGeneration = 0;
     this.restoreInProgress = false;
     this.restoreFailedLock = false;
@@ -154,6 +160,7 @@ export class VaultService {
   resetPathIdentities() {
     this.restoreGeneration += 1;
     this.pathIdentities.clear();
+    this.knownFileMeta.clear();
   }
 
   async withStructuralLock(fn) {
@@ -639,11 +646,13 @@ export class VaultService {
     const nextFiles = new Map();
     const nextTemplates = [];
     const nextFolders = new Set();
+    const nextFileMeta = new Map();
 
     const walk = async (absDir, relDir) => {
       const entries = await fs.readdir(absDir, { withFileTypes: true });
       for (const entry of entries) {
         if (entry.name.startsWith('.') && entry.name !== '.gitkeep') continue;
+        if (entry.name.endsWith('.tmp')) continue;
         const absChild = path.join(absDir, entry.name);
         const relChild = relDir ? `${relDir}/${entry.name}` : entry.name;
 
@@ -656,12 +665,20 @@ export class VaultService {
           nextFolders.add(relChild);
           await walk(absChild, relChild);
         } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-          const stat = await fs.stat(absChild);
+          const stat = await fs.stat(absChild, { bigint: true });
           const rawContent = await fs.readFile(absChild, 'utf8');
           const baseName = entry.name.replace(/\.md$/i, '');
           const parsed = parseNoteDocument(rawContent, baseName);
           const folder = relDir || '';
           const topCategory = folder.split('/')[0] || '根目录';
+          const rawHash = this.computeRawHash(rawContent);
+          const mtimeMs = Number(stat.mtimeMs);
+          nextFileMeta.set(relChild, {
+            ino: stat.ino !== 0n ? String(stat.ino) : '',
+            birthtimeMs: Number(stat.birthtimeMs),
+            rawHash,
+            title: parsed.title,
+          });
 
           nextNotes.set(relChild, {
             id: relChild,
@@ -669,8 +686,8 @@ export class VaultService {
             baseName,
             folder,
             topCategory,
-            mtimeMs: stat.mtimeMs,
-            mtimeIso: stat.mtime.toISOString(),
+            mtimeMs,
+            mtimeIso: new Date(mtimeMs).toISOString(),
             ...parsed,
           });
         } else if (entry.isFile()) {
@@ -733,7 +750,7 @@ export class VaultService {
     }
 
     const resolveTarget = (target) => {
-      const normalized = toPosix(target).replace(/\.md$/i, '').toLowerCase();
+      const normalized = toPosix(target).replace(/#.*$/, '').replace(/^\.\//, '').replace(/\.md$/i, '').toLowerCase();
       if (!normalized) return null;
       return (
         byIdNoExtLower.get(normalized) ||
@@ -787,6 +804,40 @@ export class VaultService {
     this.folders = Array.from(nextFolders).sort((a, b) => a.localeCompare(b, 'zh-CN'));
     this.backlinks = nextBacklinks;
     this.tags = nextTags;
+    // Detect external move-and-replace (e.g. Z.md moved to ZZ.md, then brand-new Z.md created at Z.md)
+    // Normal external atomic saves replace Z.md without leaving a new sibling path holding Z.md's old inode or content hash.
+    const newlyAppearedInos = new Set();
+    const newlyAppearedHashes = new Set();
+    for (const [id, meta] of nextFileMeta.entries()) {
+      if (!this.knownFileMeta.has(id)) {
+        if (meta.ino) newlyAppearedInos.add(meta.ino);
+        if (meta.rawHash) newlyAppearedHashes.add(meta.rawHash);
+      }
+    }
+    const externallyReplacedPaths = new Set();
+    for (const [id, prevMeta] of this.knownFileMeta.entries()) {
+      if (!nextFileMeta.has(id)) continue;
+      const curMeta = nextFileMeta.get(id);
+      const changedIdentity = Boolean(
+        (prevMeta.ino && curMeta.ino && prevMeta.ino !== curMeta.ino) ||
+          prevMeta.rawHash !== curMeta.rawHash
+      );
+      if (!changedIdentity) continue;
+      const oldMovedElsewhere = Boolean(
+        (prevMeta.ino && newlyAppearedInos.has(prevMeta.ino)) ||
+          (prevMeta.rawHash && curMeta.rawHash !== prevMeta.rawHash && newlyAppearedHashes.has(prevMeta.rawHash))
+      );
+      if (oldMovedElsewhere) {
+        externallyReplacedPaths.add(id);
+      }
+    }
+
+    // Rotate persistent history docId for externally replaced paths so old docToken is rejected even after restart!
+    for (const repId of externallyReplacedPaths) {
+      const freshDocId = await this.registerNewNoteHistoryIdentity(repId);
+      this.pathIdentities.set(repId, `dt-g${this.restoreGeneration}-${freshDocId}`);
+    }
+
     // Prune identities for paths that disappeared; align with persistent history `_index.json` docId so tokens survive restart!
     const historyIndex = await this.readHistoryIndex();
     const byPath = historyIndex.byPath || {};
@@ -794,6 +845,7 @@ export class VaultService {
       if (!nextNotes.has(knownId)) this.pathIdentities.delete(knownId);
     }
     for (const id of nextNotes.keys()) {
+      if (externallyReplacedPaths.has(id)) continue;
       const persistedDocId = byPath[id];
       if (persistedDocId) {
         this.pathIdentities.set(id, `dt-g${this.restoreGeneration}-${persistedDocId}`);
@@ -801,6 +853,7 @@ export class VaultService {
         this.pathIdentities.set(id, this.newDocToken());
       }
     }
+    this.knownFileMeta = nextFileMeta;
     const trashManifest = await this.readTrashManifest();
     this.trashCount = trashManifest.length;
   }
@@ -1582,18 +1635,22 @@ export class VaultService {
         }
 
         // Build wikilink rewrite plan from LIVE disk files (never stale memory cache!)
+        // Handles BOTH title renames AND pure moves that leave explicit path links (e.g. [[X/A#sec|alias]] -> [[W/A#sec|alias]])
         const oldIdNoExt = oldId.replace(/\.md$/i, '');
+        const nextIdNoExt = nextId.replace(/\.md$/i, '');
+        const oldIdNoExtLower = oldIdNoExt.toLowerCase();
         const newTargetName = newTitle?.trim() || sanitizedTitle;
-        const oldCandidates = new Set(
-          [oldId, oldIdNoExt, oldBaseName, liveParsed.title, cachedTitle]
+        const oldTitleOrBaseCandidates = new Set(
+          [oldBaseName, liveParsed.title, cachedTitle]
             .filter(Boolean)
             .map((s) => s.toLowerCase())
         );
-        const shouldRewriteLinks = sanitizedTitle !== oldBaseName || newTargetName !== liveParsed.title;
+        const shouldRewriteTitleLinks = sanitizedTitle !== oldBaseName || newTargetName !== liveParsed.title;
+        const shouldRewritePathLinks = !isSamePath && !isCaseOnlyRename && nextIdNoExt.toLowerCase() !== oldIdNoExtLower;
         const refPlan = [];
         let updatedLinksCount = 0;
 
-        if (shouldRewriteLinks) {
+        if (shouldRewriteTitleLinks || shouldRewritePathLinks) {
           const diskMdPaths = await this.listMarkdownRelPathsOnDisk();
           for (const relRef of diskMdPaths) {
             if (relRef === oldId || relRef === nextId) continue;
@@ -1607,10 +1664,24 @@ export class VaultService {
             }
             let fileLinksChanged = 0;
             const rewritten = rewriteWikiLinksOutsideCode(liveRefRaw, (target, alias) => {
-              const cleanTarget = toPosix(target).replace(/\.md$/i, '').toLowerCase();
-              if (oldCandidates.has(cleanTarget)) {
+              const hashIdx = target.indexOf('#');
+              const targetPart = hashIdx === -1 ? target : target.slice(0, hashIdx);
+              const anchorPart = hashIdx === -1 ? '' : target.slice(hashIdx);
+              const hasPathSep = /[\\/]/.test(targetPart);
+              const cleanTarget = toPosix(targetPart).replace(/^\.\//, '').replace(/\.md$/i, '').toLowerCase();
+
+              if (hasPathSep) {
+                if (cleanTarget === oldIdNoExtLower && (shouldRewritePathLinks || shouldRewriteTitleLinks)) {
+                  fileLinksChanged += 1;
+                  const nextTarget = `${nextIdNoExt}${anchorPart}`;
+                  return alias ? `[[${nextTarget}|${alias}]]` : `[[${nextTarget}]]`;
+                }
+                return null;
+              }
+              if (shouldRewriteTitleLinks && oldTitleOrBaseCandidates.has(cleanTarget)) {
                 fileLinksChanged += 1;
-                return alias ? `[[${newTargetName}|${alias}]]` : `[[${newTargetName}]]`;
+                const nextTarget = `${newTargetName}${anchorPart}`;
+                return alias ? `[[${nextTarget}|${alias}]]` : `[[${nextTarget}]]`;
               }
               return null;
             });
@@ -1710,6 +1781,7 @@ export class VaultService {
           const absTmp = path.join(path.dirname(absOld), tmpName);
           const absStaged = path.join(path.dirname(absOld), stagedName);
           let stagedOld = false;
+          let publishedNew = false;
           try {
             await fs.writeFile(absTmp, updatedRaw, { encoding: 'utf8', flag: 'wx' });
             const checkRaw = await fs.readFile(absOld, 'utf8');
@@ -1718,18 +1790,72 @@ export class VaultService {
             }
             await fs.rename(absOld, absStaged);
             stagedOld = true;
-            await fs.rename(absTmp, absNew);
-            await fs.unlink(absStaged).catch(() => {});
+            // Exclusive publish via hard link (NEVER overwrites an external file created at target path after staging!)
+            try {
+              await fs.link(absTmp, absNew);
+              publishedNew = true;
+            } catch (linkErr) {
+              if (linkErr.code === 'EEXIST') {
+                const existErr = new Error(`目标位置在提交前已被新文件占用，未覆盖外部文件: ${nextId}`);
+                existErr.status = 409;
+                existErr.conflict = true;
+                existErr.errorCode = 'target_exists';
+                throw existErr;
+              }
+              throw linkErr;
+            }
+            // Keep staged original (.caseold-*) safely on disk until AFTER history identity migration succeeds!
             await this.moveHistoryIdentity(oldId, nextId);
+            await fs.unlink(absTmp).catch(() => {});
+            await fs.unlink(absStaged).catch(() => {});
             this.pathIdentities.delete(oldId);
             this.pathIdentities.set(nextId, prevDocToken);
           } catch (err) {
             await fs.unlink(absTmp).catch(() => {});
+            const notes = [];
+            let oldRestored = false;
             if (stagedOld) {
-              await fs.rename(absStaged, absOld).catch(() => {});
+              if (publishedNew) {
+                // Only remove published target if we can exclusively restore original back to oldId first!
+                const canRestoreAfterRemove = await fs.readFile(absNew, 'utf8').then(
+                  (cur) => this.computeRawHash(cur) === updatedRawHash,
+                  () => false
+                );
+                if (canRestoreAfterRemove) {
+                  await fs.unlink(absNew).catch(() => {});
+                  try {
+                    await fs.link(absStaged, absOld);
+                    oldRestored = true;
+                    await fs.unlink(absStaged).catch(() => {});
+                  } catch (restoreErr) {
+                    notes.push(`原路径 ${oldId} 恢复失败（未覆盖外部文件），可恢复原件仍保留于 ${absStaged}：${restoreErr.message}`);
+                  }
+                } else {
+                  notes.push(`目标 ${nextId} 期间被外部修改，未删除；可恢复原件仍保留于 ${absStaged}`);
+                }
+              } else {
+                // Target was NOT published by us -> try exclusive restore back to oldId (never overwrite intruder!)
+                try {
+                  await fs.link(absStaged, absOld);
+                  oldRestored = true;
+                  await fs.unlink(absStaged).catch(() => {});
+                } catch (restoreErr) {
+                  notes.push(`原路径 ${oldId} 已被外部文件占用（未覆盖），可恢复原件仍安全保留于 ${absStaged}`);
+                }
+              }
             }
-            const warnings = await revertAppliedRefs(appliedRefs);
-            if (warnings.length > 0) err.message = `${err.message}（回滚提醒：${warnings.join('；')}）`;
+            if (!stagedOld || oldRestored) {
+              const warnings = await revertAppliedRefs(appliedRefs);
+              notes.push(...warnings);
+            } else if (appliedRefs.length > 0) {
+              notes.push('引用未回滚以避免指向外部新文件，请人工核对');
+            }
+            if (publishedNew && !oldRestored) {
+              notes.push('历史映射未完成迁移');
+            }
+            if (notes.length > 0) {
+              err.message = `${err.message}（${notes.join('；')}）`;
+            }
             throw err;
           }
         } else {
@@ -1768,14 +1894,32 @@ export class VaultService {
           try {
             await this.moveHistoryIdentity(oldId, nextId);
           } catch (histErr) {
-            // Roll back unlink + target + refs safely without clobbering external writes
-            await fs.writeFile(absOld, liveOldRaw, { encoding: 'utf8', flag: 'wx' }).catch(() => {});
-            const targetWarning = await safeRemoveCreatedTarget();
-            const refWarnings = await revertAppliedRefs(appliedRefs);
-            const allWarnings = [...refWarnings, ...(targetWarning ? [targetWarning] : [])];
-            if (allWarnings.length > 0) {
-              histErr.message = `${histErr.message}（回滚提醒：${allWarnings.join('；')}）`;
+            // ONLY delete target copy if we CONFIRMED the original file was exclusively restored to absOld!
+            let oldRestored = false;
+            const rollbackNotes = [];
+            try {
+              await fs.writeFile(absOld, liveOldRaw, { encoding: 'utf8', flag: 'wx' });
+              const verifyOld = await fs.readFile(absOld, 'utf8');
+              if (this.computeRawHash(verifyOld) !== liveOldHash) {
+                throw new Error('回写原件哈希校验不一致');
+              }
+              oldRestored = true;
+            } catch (restoreErr) {
+              rollbackNotes.push(
+                restoreErr.code === 'EEXIST'
+                  ? `原路径 ${oldId} 已被外部新文件占用（未覆盖），已保留目标副本 ${nextId}`
+                  : `原路径 ${oldId} 恢复失败（${restoreErr.message}），已保留目标副本 ${nextId}`
+              );
             }
+            if (oldRestored) {
+              const targetWarning = await safeRemoveCreatedTarget();
+              const refWarnings = await revertAppliedRefs(appliedRefs);
+              rollbackNotes.push(...refWarnings, ...(targetWarning ? [targetWarning] : []));
+            } else if (appliedRefs.length > 0) {
+              rollbackNotes.push('引用未回滚以避免指向外部新文件');
+            }
+            rollbackNotes.push('未完成步骤：历史映射迁移未完成');
+            histErr.message = `${histErr.message}（${rollbackNotes.join('；')}）`;
             throw histErr;
           }
 
@@ -2989,7 +3133,7 @@ export class VaultService {
  * Rewrite [[target]] or [[target|alias]] outside fenced code blocks and inline code.
  */
 function rewriteWikiLinksOutsideCode(markdown, replacer) {
-  const parts = String(markdown || '').split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  const parts = String(markdown || '').split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g);
   return parts
     .map((part, idx) => {
       // Odd indices are code blocks / inline code matched by capturing group

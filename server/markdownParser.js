@@ -311,11 +311,51 @@ export function patchFrontmatterText(rawContent, patchEntries = {}) {
   const raw = String(rawContent ?? '');
   const eol = raw.includes('\r\n') ? '\r\n' : '\n';
 
-  // Match non-empty frontmatter or empty frontmatter strictly preserving original delimiter EOL
-  const nonEmptyMatch = raw.match(/^(---(\r?\n))([\s\S]*?)(\r?\n)(---(\r?\n|$))/);
-  const emptyMatch = !nonEmptyMatch ? raw.match(/^(---(\r?\n))(---(\r?\n|$))/) : null;
+  // Parse frontmatter strictly line-by-line so an empty `---\n---` header NEVER crosses into body `---` rules!
+  let headerOpen = '';
+  let headerEol = eol;
+  let fmText = '';
+  let closingPrefix = '';
+  let closingFence = '';
+  let restBody = raw;
+  let hasFrontmatter = false;
 
-  if (!nonEmptyMatch && !emptyMatch) {
+  const openLineMatch = raw.match(/^---(\r?\n)/);
+  if (openLineMatch) {
+    headerOpen = openLineMatch[0];
+    headerEol = openLineMatch[1];
+    let pos = headerOpen.length;
+    let firstLine = true;
+    while (pos <= raw.length) {
+      const nlIdx = raw.indexOf('\n', pos);
+      const lineEnd = nlIdx === -1 ? raw.length : nlIdx + 1;
+      const lineRaw = raw.slice(pos, lineEnd);
+      const lineNoEol = lineRaw.replace(/\r?\n$/, '');
+      const lineEol = lineRaw.slice(lineNoEol.length);
+      if (/^---[ \t]*$/.test(lineNoEol)) {
+        hasFrontmatter = true;
+        if (firstLine) {
+          // Immediately closed empty header (`---\n---`)
+          fmText = '';
+          closingPrefix = '';
+        } else {
+          // Previous line ended before pos; keep its EOL inside closingPrefix
+          const prevContent = raw.slice(headerOpen.length, pos);
+          const prevEolMatch = prevContent.match(/(\r?\n)$/);
+          closingPrefix = prevEolMatch ? prevEolMatch[1] : headerEol;
+          fmText = prevEolMatch ? prevContent.slice(0, -closingPrefix.length) : prevContent;
+        }
+        closingFence = `${lineNoEol}${lineEol}`;
+        restBody = raw.slice(lineEnd);
+        break;
+      }
+      if (nlIdx === -1) break;
+      pos = lineEnd;
+      firstLine = false;
+    }
+  }
+
+  if (!hasFrontmatter) {
     const parsed = matter(raw);
     const nextFm = { ...(parsed.data || {}) };
     for (const [k, v] of entries) {
@@ -325,14 +365,6 @@ export function patchFrontmatterText(rawContent, patchEntries = {}) {
     const serialized = serializeNoteDocument(nextFm, parsed.content);
     return eol === '\r\n' ? serialized.replace(/\r?\n/g, '\r\n') : serialized;
   }
-
-  const headerOpen = nonEmptyMatch ? nonEmptyMatch[1] : emptyMatch[1];
-  const headerEol = nonEmptyMatch ? nonEmptyMatch[2] : emptyMatch[2];
-  const fmText = nonEmptyMatch ? nonEmptyMatch[3] : '';
-  const closingPrefix = nonEmptyMatch ? nonEmptyMatch[4] : '';
-  const closingFence = nonEmptyMatch ? nonEmptyMatch[5] : emptyMatch[3];
-  const matchLen = (nonEmptyMatch || emptyMatch)[0].length;
-  const restBody = raw.slice(matchLen);
 
   // Check if any patched value requires complex YAML serialization
   const needsFallback = entries.some(
